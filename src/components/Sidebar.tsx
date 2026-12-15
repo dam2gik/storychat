@@ -5,6 +5,7 @@ import {
   EyeOff,
   Image as ImageIcon,
   MessageSquareText,
+  Palette,
   Plus,
   Settings,
   Sparkles,
@@ -12,14 +13,20 @@ import {
 } from "lucide-react";
 import type { AgyStatus, Book } from "../types";
 import { toAssetUrl } from "../api";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 
 interface SidebarProps {
   books: Book[];
   selectedBookId: string | null;
+  isImageStudioMode: boolean;
+  studioImageCount: number;
   agyStatus: AgyStatus | null;
-  blurAdultMedia: boolean;
-  onToggleBlurAdult: () => void;
+  blurMedia: boolean;
+  onToggleBlurMedia: () => void;
   onSelectBook: (bookId: string) => void;
+  onOpenImageStudio: () => void;
   onNewBook: () => void;
   onDeleteBook: (book: Book) => void;
   onOpenSettings: () => void;
@@ -44,25 +51,42 @@ function gradientForId(id: string) {
 export const Sidebar: React.FC<SidebarProps> = ({
   books,
   selectedBookId,
+  isImageStudioMode,
+  studioImageCount,
   agyStatus,
-  blurAdultMedia,
-  onToggleBlurAdult,
+  blurMedia,
+  onToggleBlurMedia,
   onSelectBook,
+  onOpenImageStudio,
   onNewBook,
   onDeleteBook,
   onOpenSettings,
 }) => {
   return (
     <aside className="w-[248px] shrink-0 h-full bg-[#121214] border-r border-white/[0.07] flex flex-col select-none">
-      {/* Top Action */}
-      <div className="p-3 border-b border-white/[0.06]">
-        <button
-          onClick={onNewBook}
-          className="w-full h-9 px-3 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[13px] flex items-center justify-center gap-1.5 transition cursor-pointer"
-        >
+      {/* Top Actions */}
+      <div className="p-3 border-b border-white/[0.06] space-y-1.5">
+        <Button onClick={onNewBook} className="w-full h-9 text-[13px]">
           <Plus className="w-4 h-4 stroke-[2.2]" />
           <span>새 책 만들기</span>
-        </button>
+        </Button>
+
+        <Button
+          variant={isImageStudioMode ? "amber" : "outline"}
+          size="sm"
+          onClick={onOpenImageStudio}
+          className="w-full justify-between px-3 text-[12.5px]"
+        >
+          <span className="flex items-center gap-1.5">
+            <Palette className="w-3.5 h-3.5 text-amber-300" />
+            <span>이미지 스튜디오</span>
+          </span>
+          {studioImageCount > 0 && (
+            <Badge variant={isImageStudioMode ? "amber" : "secondary"}>
+              {studioImageCount}
+            </Badge>
+          )}
+        </Button>
       </div>
 
       {/* Bookshelf Header */}
@@ -70,28 +94,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <span className="text-[11px] font-medium text-zinc-500">
           내 서재 · {books.length}
         </span>
-        {books.some((b) => b.isAdult) && (
-          <button
-            onClick={onToggleBlurAdult}
-            title={blurAdultMedia ? "19+ 이미지 가림 해제" : "19+ 이미지 블러 보호"}
-            className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-1 border transition cursor-pointer ${
-              blurAdultMedia
-                ? "bg-rose-500/15 border-rose-500/35 text-rose-300"
-                : "bg-transparent border-white/[0.08] text-zinc-500 hover:text-zinc-300"
-            }`}
-          >
-            {blurAdultMedia ? (
-              <EyeOff className="w-3 h-3" />
-            ) : (
-              <Eye className="w-3 h-3" />
-            )}
-            <span>19 가림</span>
-          </button>
-        )}
+        <Button
+          size="xs"
+          variant={blurMedia ? "amber" : "ghost"}
+          onClick={onToggleBlurMedia}
+          title={blurMedia ? "이미지 블러 처리 끄기" : "이미지 블러 처리 켜기"}
+          className={cn(
+            "h-5 px-1.5 text-[10px]",
+            !blurMedia && "border border-white/[0.08] text-zinc-500 hover:text-zinc-300"
+          )}
+        >
+          {blurMedia ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+          <span>블러</span>
+        </Button>
       </div>
 
       {/* Book List */}
-      <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
+      <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-0.5">
         {books.length === 0 ? (
           <div className="mt-6 mx-1.5 px-4 py-6 rounded-xl border border-dashed border-white/[0.08] text-center">
             <p className="text-[12px] text-zinc-500 leading-relaxed">
@@ -102,31 +121,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         ) : (
           books.map((book) => {
-            const active = book.id === selectedBookId;
+            const active = !isImageStudioMode && book.id === selectedBookId;
             const coverUrl = toAssetUrl(book.coverImagePath);
             return (
               <div
                 key={book.id}
                 onClick={() => onSelectBook(book.id)}
-                className={`group relative flex items-center gap-2.5 p-2 rounded-lg transition cursor-pointer ${
+                className={cn(
+                  "group relative flex items-center gap-2.5 p-2 rounded-lg transition cursor-pointer",
                   active
                     ? "bg-white/[0.09] text-white"
                     : "text-zinc-300 hover:bg-white/[0.04]"
-                }`}
+                )}
               >
                 {/* Compact Cover */}
                 <div
-                  className={`relative w-9 h-12 rounded-md overflow-hidden shrink-0 border border-white/[0.08] bg-gradient-to-br ${gradientForId(
-                    book.id
-                  )} flex items-center justify-center`}
+                  className={cn(
+                    "relative w-9 h-12 rounded-md overflow-hidden shrink-0 border border-white/[0.08] bg-gradient-to-br flex items-center justify-center",
+                    gradientForId(book.id)
+                  )}
                 >
                   {coverUrl ? (
                     <img
                       src={coverUrl}
                       alt={book.title}
-                      className={`w-full h-full object-cover transition ${
-                        book.isAdult && blurAdultMedia ? "blur-sm scale-110" : ""
-                      }`}
+                      className={cn(
+                        "w-full h-full object-cover transition",
+                        blurMedia && "blur-sm scale-110"
+                      )}
                     />
                   ) : (
                     <BookOpen className="w-3.5 h-3.5 text-zinc-400/70" />
@@ -162,16 +184,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </div>
                 </div>
 
-                <button
+                <Button
+                  size="icon-xs"
+                  variant="destructive-ghost"
                   onClick={(e) => {
                     e.stopPropagation();
                     onDeleteBook(book);
                   }}
                   title="책 삭제"
-                  className="opacity-0 group-hover:opacity-100 p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition cursor-pointer"
+                  className="opacity-0 group-hover:opacity-100"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                </Button>
               </div>
             );
           })
@@ -179,16 +203,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Footer Status & Settings */}
-      <div className="px-3.5 h-10 border-t border-white/[0.06] flex items-center justify-between gap-2">
+      <div className="px-3.5 h-10 border-t border-white/[0.06] flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+            className={cn(
+              "w-1.5 h-1.5 rounded-full shrink-0",
               agyStatus?.available
                 ? "bg-emerald-400"
                 : agyStatus === null
                 ? "bg-amber-400 animate-pulse"
                 : "bg-rose-500"
-            }`}
+            )}
           />
           <span className="text-[11px] text-zinc-400 truncate">
             {agyStatus?.available
@@ -199,13 +224,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </span>
         </div>
 
-        <button
+        <Button
+          size="icon-sm"
+          variant="ghost"
           onClick={onOpenSettings}
           title="설정"
-          className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition cursor-pointer"
         >
           <Settings className="w-3.5 h-3.5" />
-        </button>
+        </Button>
       </div>
     </aside>
   );

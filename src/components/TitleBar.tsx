@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowDownCircle,
   BookOpen,
   Image as ImageIcon,
   Maximize2,
@@ -10,22 +11,31 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import type { Book, WorkspaceTab } from "../types";
+import type { Book, UpdateInfo, WorkspaceTab } from "../types";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface TitleBarProps {
   selectedBook: Book | null;
+  isImageStudioMode: boolean;
   activeTab: WorkspaceTab;
   imageCount: number;
   workCount: number;
+  updateInfo: UpdateInfo | null;
   onSelectTab: (tab: WorkspaceTab) => void;
+  onOpenUpdateModal: () => void;
 }
 
 export const TitleBar: React.FC<TitleBarProps> = ({
   selectedBook,
+  isImageStudioMode,
   activeTab,
   imageCount,
   workCount,
+  updateInfo,
   onSelectTab,
+  onOpenUpdateModal,
 }) => {
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -93,88 +103,100 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </span>
         </div>
 
-        {selectedBook && (
+        {isImageStudioMode ? (
           <>
             <span className="text-zinc-700 text-xs">/</span>
-            <div
+            <span
               data-tauri-drag-region
-              className="flex items-center gap-2 min-w-0"
+              className="text-[13px] font-medium text-amber-200 truncate"
             >
-              {selectedBook.isAdult && (
-                <span className="inline-flex items-center justify-center px-1.5 h-4 rounded bg-rose-600 text-[9px] font-bold text-white shrink-0">
-                  19
-                </span>
-              )}
-              <span
-                data-tauri-drag-region
-                className="text-[13px] font-medium text-zinc-200 truncate"
-              >
-                {selectedBook.title}
-              </span>
-              <span className="hidden md:inline-flex px-1.5 py-0.5 rounded bg-white/[0.05] text-[10px] text-zinc-400 shrink-0">
-                {selectedBook.genre}
-              </span>
-            </div>
+              이미지 스튜디오
+            </span>
           </>
+        ) : (
+          selectedBook && (
+            <>
+              <span className="text-zinc-700 text-xs">/</span>
+              <div
+                data-tauri-drag-region
+                className="flex items-center gap-2 min-w-0"
+              >
+                {selectedBook.isAdult && (
+                  <Badge variant="rose-solid" className="h-4 px-1.5 text-[9px] shrink-0">
+                    19
+                  </Badge>
+                )}
+                <span
+                  data-tauri-drag-region
+                  className="text-[13px] font-medium text-zinc-200 truncate"
+                >
+                  {selectedBook.title}
+                </span>
+                <Badge
+                  variant="secondary"
+                  className="hidden md:inline-flex shrink-0"
+                >
+                  {selectedBook.genre}
+                </Badge>
+              </div>
+            </>
+          )
         )}
       </div>
 
       {/* Center: Compact Workspace Tabs */}
-      {selectedBook && (
-        <nav className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#1A1A1E] border border-white/[0.06] shrink-0">
-          <button
-            onClick={() => onSelectTab("chat")}
-            className={`px-3 h-7 rounded-md text-[12px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              activeTab === "chat"
-                ? "bg-white/[0.11] text-white"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <MessageSquareText className="w-3.5 h-3.5" />
-            <span>이야기</span>
-          </button>
-          <button
-            onClick={() => onSelectTab("library")}
-            className={`px-3 h-7 rounded-md text-[12px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              activeTab === "library"
-                ? "bg-white/[0.11] text-white"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <ImageIcon className="w-3.5 h-3.5" />
-            <span>삽화 보관함</span>
-            {imageCount > 0 && (
-              <span className="text-[10px] text-zinc-400 font-normal">
-                {imageCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => onSelectTab("studio")}
-            className={`px-3 h-7 rounded-md text-[12px] font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              activeTab === "studio"
-                ? "bg-white/[0.11] text-white"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>작품 만들기</span>
-            {workCount > 0 && (
-              <span className="text-[10px] text-zinc-400 font-normal">
-                {workCount}
-              </span>
-            )}
-          </button>
-        </nav>
+      {!isImageStudioMode && selectedBook && (
+        <Tabs
+          value={activeTab}
+          onValueChange={(val) => onSelectTab(val as WorkspaceTab)}
+          className="shrink-0"
+        >
+          <TabsList>
+            <TabsTrigger value="chat">
+              <MessageSquareText className="w-3.5 h-3.5" />
+              <span>이야기</span>
+            </TabsTrigger>
+            <TabsTrigger value="library">
+              <ImageIcon className="w-3.5 h-3.5" />
+              <span>삽화 보관함</span>
+              {imageCount > 0 && (
+                <span className="text-[10px] text-zinc-400 font-normal">
+                  {imageCount}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="studio">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>작품 만들기</span>
+              {workCount > 0 && (
+                <span className="text-[10px] text-zinc-400 font-normal">
+                  {workCount}
+                </span>
+              )}
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
       )}
 
-      {/* Right: Custom Windows Controls */}
+      {/* Right: Update Pill & Custom Windows Controls */}
       <div
         data-tauri-drag-region
-        className="flex items-center justify-end flex-1 h-full"
+        className="flex items-center justify-end gap-2 flex-1 h-full"
       >
+        {updateInfo?.hasUpdate && (
+          <Button
+            size="xs"
+            variant="amber"
+            onClick={onOpenUpdateModal}
+            className="rounded-full px-2.5"
+          >
+            <ArrowDownCircle className="w-3 h-3" />
+            <span>업데이트 v{updateInfo.latestVersion}</span>
+          </Button>
+        )}
         <div className="flex items-center h-full">
           <button
+            type="button"
             onClick={handleMinimize}
             title="최소화"
             className="w-11 h-full flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition cursor-pointer"
@@ -182,6 +204,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             <Minus className="w-3.5 h-3.5" />
           </button>
           <button
+            type="button"
             onClick={handleToggleMaximize}
             title={isMaximized ? "이전 크기로" : "최대화"}
             className="w-11 h-full flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition cursor-pointer"
@@ -193,6 +216,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             )}
           </button>
           <button
+            type="button"
             onClick={handleClose}
             title="닫기"
             className="w-11 h-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-rose-600 transition cursor-pointer"

@@ -1,22 +1,31 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, BookOpen, Plus, X } from "lucide-react";
 import { api } from "./api";
 import { BookModal } from "./components/BookModal";
 import { ChatStage } from "./components/ChatStage";
 import { ImageLibrary } from "./components/ImageLibrary";
+import { ImageStudio } from "./components/ImageStudio";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import { UpdateModal } from "./components/UpdateModal";
 import { WorkStudio } from "./components/WorkStudio";
+import { Button } from "@/components/ui/button";
 import type {
   AgyStatus,
   AppSettings,
   Book,
+  CharacterProfile,
   CreateBookInput,
+  GenerateStudioImageInput,
   LibraryImage,
   Message,
   SaveSettingsInput,
+  StudioImage,
   UpdateBookInput,
+  UpdateInfo,
+  UpdateProgressPayload,
+  UpsertCharacterInput,
   Work,
   WorkFormat,
   WorkspaceTab,
@@ -25,20 +34,42 @@ import type {
 export const App: React.FC = () => {
   const [books, setBooks] = useState<Book[]>([]);
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
+  const selectedBookIdRef = useRef<string | null>(null);
+  selectedBookIdRef.current = selectedBookId;
+  const [isImageStudioMode, setIsImageStudioMode] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [images, setImages] = useState<LibraryImage[]>([]);
   const [works, setWorks] = useState<Work[]>([]);
+  const [characters, setCharacters] = useState<CharacterProfile[]>([]);
+  const [generatingCharIds, setGeneratingCharIds] = useState<Record<string, boolean>>({});
+
+  const [studioImages, setStudioImages] = useState<StudioImage[]>([]);
+  const [isGeneratingStudioImg, setIsGeneratingStudioImg] = useState(false);
+  const [studioImgProgress, setStudioImgProgress] = useState("");
 
   const [agyStatus, setAgyStatus] = useState<AgyStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const [bookModalOpen, setBookModalOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<Book | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [previewImage, setPreviewImage] = useState<LibraryImage | null>(null);
-  const [blurAdultMedia, setBlurAdultMedia] = useState(true);
+  const [blurMedia, setBlurMedia] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("storychat_blur_media") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [useImageBackground, setUseImageBackground] = useState<boolean>(() => {
     try {
       return localStorage.getItem("storychat_use_img_bg") === "1";
@@ -97,14 +128,16 @@ export const App: React.FC = () => {
   const refreshBookData = useCallback(
     async (bookId: string) => {
       try {
-        const [msgs, imgs, wrks] = await Promise.all([
+        const [msgs, imgs, wrks, chars] = await Promise.all([
           api.listMessages(bookId),
           api.listImages(bookId),
           api.listWorks(bookId),
+          api.listCharacters(bookId),
         ]);
         setMessages(msgs);
         setImages(imgs);
         setWorks(wrks);
+        setCharacters(chars);
       } catch (e) {
         reportError(e);
       }
@@ -120,29 +153,89 @@ export const App: React.FC = () => {
       setAgyStatus({
         available: false,
         agyPath: "agy",
-        message: "AI 연결 상태를 확인해 주세요.",
+        message: "연결 상태를 확인해 주세요.",
       });
     }
   }, []);
+
+  const checkForUpdates = useCallback(async (openIfFound = false) => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await api.checkForUpdates();
+      setUpdateInfo(info);
+      if (openIfFound && info.hasUpdate) {
+        setUpdateModalOpen(true);
+      }
+    } catch (e) {
+      if (openIfFound) {
+        reportError(e);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [reportError]);
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.assetDownloadUrl || !updateInfo.assetName || isInstallingUpdate) {
+      return;
+    }
+    setIsInstallingUpdate(true);
+    setUpdateError(null);
+    setUpdateProgress({
+      status: "downloading",
+      downloadedBytes: 0,
+      totalBytes: updateInfo.assetSize,
+      percent: 0,
+      detail: "새 버전 설치 파일을 내려받고 있어요...",
+    });
+    try {
+      await api.downloadAndInstallUpdate(
+        updateInfo.assetDownloadUrl,
+        updateInfo.assetName
+      );
+    } catch (e) {
+      setUpdateError(
+        typeof e === "string"
+          ? e
+          : "업데이트를 진행하지 못했어요. 잠시 후 다시 시도해 주세요."
+      );
+      setIsInstallingUpdate(false);
+    }
+  };
+
+  const handleOpenExternalUrl = async (url: string) => {
+    try {
+      await api.openExternalUrl(url);
+    } catch (e) {
+      reportError(e);
+    }
+  };
 
   useEffect(() => {
     void (async () => {
       await refreshBooks();
       try {
-        const s = await api.getSettings();
+        const [s, studioList] = await Promise.all([
+          api.getSettings(),
+          api.listStudioImages(),
+        ]);
         setSettings(s);
+        setStudioImages(studioList);
       } catch (e) {
         reportError(e);
       }
       await recheckAgy();
+      void checkForUpdates(false);
     })();
-  }, [refreshBooks, recheckAgy, reportError]);
+  }, [refreshBooks, recheckAgy, checkForUpdates, reportError]);
 
   useEffect(() => {
     if (!selectedBookId) {
       setMessages([]);
       setImages([]);
       setWorks([]);
+      setCharacters([]);
       return;
     }
     void refreshBookData(selectedBookId);
@@ -152,6 +245,7 @@ export const App: React.FC = () => {
     let unlistenChat: (() => void) | undefined;
     let unlistenWork: (() => void) | undefined;
     let unlistenImg: (() => void) | undefined;
+    let unlistenUpdate: (() => void) | undefined;
 
     void api
       .onChatStream((payload) => {
@@ -185,6 +279,17 @@ export const App: React.FC = () => {
 
     void api
       .onImageProgress((payload) => {
+        if (payload.messageId === "studio") {
+          if (payload.status === "generating") {
+            setStudioImgProgress(payload.detail);
+          } else {
+            setStudioImgProgress("");
+          }
+          return;
+        }
+        if (payload.messageId?.startsWith("char:")) {
+          return;
+        }
         if (!payload.messageId) return;
         const mid = payload.messageId;
         if (payload.status === "generating") {
@@ -201,10 +306,19 @@ export const App: React.FC = () => {
         unlistenImg = fn;
       });
 
+    void api
+      .onUpdateProgress((payload) => {
+        setUpdateProgress(payload);
+      })
+      .then((fn) => {
+        unlistenUpdate = fn;
+      });
+
     return () => {
       unlistenChat?.();
       unlistenWork?.();
       unlistenImg?.();
+      unlistenUpdate?.();
     };
   }, [selectedBookId]);
 
@@ -212,6 +326,7 @@ export const App: React.FC = () => {
     try {
       const created = await api.createBook(input);
       await refreshBooks();
+      setIsImageStudioMode(false);
       setSelectedBookId(created.id);
       setActiveTab("chat");
     } catch (e) {
@@ -223,8 +338,88 @@ export const App: React.FC = () => {
     try {
       await api.updateBook(input);
       await refreshBooks();
+      if (selectedBookId === input.id) {
+        const chars = await api.listCharacters(input.id);
+        setCharacters(chars);
+      }
     } catch (e) {
       reportError(e);
+    }
+  };
+
+  const handleUpsertCharacter = async (
+    input: UpsertCharacterInput
+  ): Promise<CharacterProfile | null> => {
+    try {
+      const saved = await api.upsertCharacter(input);
+      setCharacters((prev) => {
+        const exists = prev.some((c) => c.id === saved.id);
+        return exists ? prev.map((c) => (c.id === saved.id ? saved : c)) : [...prev, saved];
+      });
+      return saved;
+    } catch (e) {
+      reportError(e);
+      return null;
+    }
+  };
+
+  const handleDeleteCharacter = async (characterId: string) => {
+    const ok = window.confirm("이 등장인물 프로필을 삭제할까요?");
+    if (!ok) return;
+    try {
+      await api.deleteCharacter(characterId);
+      setCharacters((prev) => prev.filter((c) => c.id !== characterId));
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleGenerateCharacterDesign = async (
+    characterId: string
+  ): Promise<CharacterProfile | null> => {
+    if (!selectedBook) return null;
+    try {
+      const updated = await api.generateCharacterDesign(selectedBook.id, characterId);
+      setCharacters((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      return updated;
+    } catch (e) {
+      reportError(e);
+      return null;
+    }
+  };
+
+  const handleGenerateCharacterAvatar = async (
+    characterId: string,
+    randomizeSeed = false
+  ): Promise<CharacterProfile | null> => {
+    if (!selectedBook) return null;
+    setGeneratingCharIds((prev) => ({ ...prev, [characterId]: true }));
+    setErrorBanner(null);
+    try {
+      const updated = await api.generateCharacterAvatar(
+        selectedBook.id,
+        characterId,
+        randomizeSeed
+      );
+      setCharacters((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      return updated;
+    } catch (e) {
+      reportError(e);
+      return null;
+    } finally {
+      setGeneratingCharIds((prev) => {
+        const next = { ...prev };
+        delete next[characterId];
+        return next;
+      });
+    }
+  };
+
+  const handleGenerateAllMissingAvatars = async () => {
+    if (!selectedBook) return;
+    const missing = characters.filter((c) => !c.avatarImagePath);
+    for (const ch of missing) {
+      await handleGenerateCharacterAvatar(ch.id, false);
     }
   };
 
@@ -262,7 +457,9 @@ export const App: React.FC = () => {
           caption: message.sceneTitle || `장면 ${message.turnIndex} 삽화`,
           turnIndex: message.turnIndex,
         });
-        setImages((prev) => [img, ...prev]);
+        if (selectedBookIdRef.current === bookId) {
+          setImages((prev) => (prev.some((i) => i.id === img.id) ? prev : [img, ...prev]));
+        }
         await refreshBooks();
       } catch (e) {
         reportError(e);
@@ -465,6 +662,33 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleGenerateStudioImage = async (input: GenerateStudioImageInput) => {
+    if (isGeneratingStudioImg) return;
+    setIsGeneratingStudioImg(true);
+    setStudioImgProgress("이미지를 준비하고 있어요...");
+    setErrorBanner(null);
+    try {
+      const created = await api.generateStudioImage(input);
+      setStudioImages((prev) => [created, ...prev]);
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setIsGeneratingStudioImg(false);
+      setStudioImgProgress("");
+    }
+  };
+
+  const handleDeleteStudioImage = async (imageId: string) => {
+    const ok = window.confirm("이 이미지를 삭제할까요?");
+    if (!ok) return;
+    try {
+      await api.deleteStudioImage(imageId);
+      setStudioImages((prev) => prev.filter((i) => i.id !== imageId));
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   const handleTransformWork = async (params: {
     title: string;
     format: WorkFormat;
@@ -532,6 +756,15 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleBlurMedia = (next: boolean) => {
+    setBlurMedia(next);
+    try {
+      localStorage.setItem("storychat_blur_media", next ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  };
+
   const handleToggleImageBackground = (next: boolean) => {
     setUseImageBackground(next);
     try {
@@ -572,10 +805,13 @@ export const App: React.FC = () => {
       {/* Custom Frameless Integrated Titlebar */}
       <TitleBar
         selectedBook={selectedBook}
+        isImageStudioMode={isImageStudioMode}
         activeTab={activeTab}
         imageCount={images.length}
         workCount={works.length}
+        updateInfo={updateInfo}
         onSelectTab={setActiveTab}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
       />
 
       {/* Body Split */}
@@ -583,11 +819,18 @@ export const App: React.FC = () => {
         <Sidebar
           books={books}
           selectedBookId={selectedBookId}
+          isImageStudioMode={isImageStudioMode}
+          studioImageCount={studioImages.length}
           agyStatus={agyStatus}
-          blurAdultMedia={blurAdultMedia}
-          onToggleBlurAdult={() => setBlurAdultMedia((v) => !v)}
+          blurMedia={blurMedia}
+          onToggleBlurMedia={() => handleToggleBlurMedia(!blurMedia)}
           onSelectBook={(id) => {
+            setIsImageStudioMode(false);
             setSelectedBookId(id);
+            setErrorBanner(null);
+          }}
+          onOpenImageStudio={() => {
+            setIsImageStudioMode(true);
             setErrorBanner(null);
           }}
           onNewBook={() => {
@@ -614,18 +857,33 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {selectedBook ? (
+          {isImageStudioMode ? (
+            <ImageStudio
+              settings={settings}
+              images={studioImages}
+              isGenerating={isGeneratingStudioImg}
+              progressText={studioImgProgress}
+              blurMedia={blurMedia}
+              onToggleBlurMedia={handleToggleBlurMedia}
+              onGenerate={handleGenerateStudioImage}
+              onDelete={handleDeleteStudioImage}
+              onOpenInExplorer={handleOpenInExplorer}
+            />
+          ) : selectedBook ? (
             <>
               {activeTab === "chat" && (
                 <ChatStage
                   book={selectedBook}
                   messages={messages}
                   images={images}
+                  characters={characters}
+                  generatingCharIds={generatingCharIds}
                   isStreamingChat={isStreamingChat}
                   streamingText={streamingChatText}
                   isRefreshingChoices={isRefreshingChoices}
                   generatingImageMsgIds={generatingImageMsgIds}
-                  blurAdultMedia={blurAdultMedia}
+                  blurMedia={blurMedia}
+                  onToggleBlurMedia={handleToggleBlurMedia}
                   useImageBackground={useImageBackground}
                   pinnedBackgroundImageId={pinnedBgByBook[selectedBook.id] ?? null}
                   onToggleImageBackground={handleToggleImageBackground}
@@ -655,6 +913,11 @@ export const App: React.FC = () => {
                     setActiveTab("library");
                   }}
                   onGoToStudio={() => setActiveTab("studio")}
+                  onUpsertCharacter={handleUpsertCharacter}
+                  onDeleteCharacter={handleDeleteCharacter}
+                  onGenerateCharacterDesign={handleGenerateCharacterDesign}
+                  onGenerateCharacterAvatar={handleGenerateCharacterAvatar}
+                  onGenerateAllMissingAvatars={handleGenerateAllMissingAvatars}
                 />
               )}
 
@@ -664,7 +927,7 @@ export const App: React.FC = () => {
                   images={images}
                   previewImage={previewImage}
                   isGeneratingStandalone={isGeneratingStandaloneImg}
-                  blurAdultMedia={blurAdultMedia}
+                  blurMedia={blurMedia}
                   pinnedBackgroundImageId={pinnedBgByBook[selectedBook.id] ?? null}
                   onSetPreview={setPreviewImage}
                   onGenerateStandalone={handleGenerateStandaloneImage}
@@ -716,16 +979,16 @@ export const App: React.FC = () => {
                   </p>
                 </div>
                 <div className="pt-1">
-                  <button
+                  <Button
+                    size="lg"
                     onClick={() => {
                       setEditingBook(null);
                       setBookModalOpen(true);
                     }}
-                    className="h-10 px-5 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[13px] inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     <Plus className="w-4 h-4 stroke-[2.2]" />
                     <span>첫 번째 책 만들기</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -746,10 +1009,25 @@ export const App: React.FC = () => {
         open={settingsOpen}
         settings={settings}
         agyStatus={agyStatus}
+        updateInfo={updateInfo}
+        checkingUpdate={checkingUpdate}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
         onRecheckAgy={recheckAgy}
+        onCheckUpdate={() => checkForUpdates(true)}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
         onOpenDataDir={handleOpenInExplorer}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        updateInfo={updateInfo}
+        progress={updateProgress}
+        isInstalling={isInstallingUpdate}
+        error={updateError}
+        onClose={() => setUpdateModalOpen(false)}
+        onInstall={handleInstallUpdate}
+        onOpenReleasePage={handleOpenExternalUrl}
       />
     </div>
   );

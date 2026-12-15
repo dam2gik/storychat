@@ -1,6 +1,6 @@
 use crate::models::{
-    AgyStatus, AppSettings, Book, ChatStreamPayload, ImageProgressPayload, LibraryImage, Message,
-    StoryIdea, ThemeSuggestion, WorkStreamPayload,
+    AgyStatus, AppSettings, Book, CharacterProfile, ChatStreamPayload, ImageProgressPayload,
+    LibraryImage, Message, StoryIdea, ThemeSuggestion, WorkStreamPayload,
 };
 use regex::Regex;
 use serde::Deserialize;
@@ -48,20 +48,20 @@ pub async fn check_agy_status(agy_path: &str) -> AgyStatus {
                 AgyStatus {
                     available: true,
                     agy_path: bin.to_string(),
-                    message: "AI 작가와 삽화 엔진이 준비되었어요.".to_string(),
+                    message: "이야기를 시작할 준비가 되었어요.".to_string(),
                 }
             } else {
                 AgyStatus {
                     available: false,
                     agy_path: bin.to_string(),
-                    message: "AI 엔진 응답을 확인할 수 없어요. 설정을 확인해 주세요.".to_string(),
+                    message: "이야기 작가와 연결이 잠시 끊어졌어요. 설정을 확인해 주세요.".to_string(),
                 }
             }
         }
         Err(_) => AgyStatus {
             available: false,
             agy_path: bin.to_string(),
-            message: "AI 엔진을 찾을 수 없어요. 설정에서 연결 상태를 확인해 주세요.".to_string(),
+            message: "이야기 작가를 찾을 수 없어요. 설정에서 연결을 확인해 주세요.".to_string(),
         },
     }
 }
@@ -86,12 +86,47 @@ pub struct AgyChatOutput {
     pub conversation_id: Option<String>,
 }
 
+fn parse_story_meta_resilient(json_str: &str) -> StoryMeta {
+    if let Ok(meta) = serde_json::from_str::<StoryMeta>(json_str) {
+        return meta;
+    }
+    let flattened = json_str.replace('\r', " ").replace('\n', " ");
+    if let Ok(meta) = serde_json::from_str::<StoryMeta>(&flattened) {
+        return meta;
+    }
+
+    // Regex field-level fallback so image_prompt / scene_title are never lost on malformed JSON
+    let mut meta = StoryMeta {
+        should_generate_image: true,
+        ..StoryMeta::default()
+    };
+    let extract_str = |key: &str| -> Option<String> {
+        let pat = format!(r#""{}"\s*:\s*"((?:[^"\\]|\\.)*)""#, key);
+        Regex::new(&pat)
+            .ok()
+            .and_then(|r| r.captures(&flattened))
+            .and_then(|c| c.get(1))
+            .map(|m| {
+                m.as_str()
+                    .replace("\\\"", "\"")
+                    .replace("\\n", " ")
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+    };
+    meta.scene_title = extract_str("scene_title");
+    meta.mood = extract_str("mood");
+    meta.image_prompt = extract_str("image_prompt");
+    meta
+}
+
 pub fn extract_story_meta(raw: &str) -> (String, StoryMeta) {
     // Look for <!--STORYCHAT_META ... --> block
     let re = Regex::new(r"(?s)<!--\s*STORYCHAT_META\s*(\{.*?\})\s*-->").unwrap();
     if let Some(caps) = re.captures(raw) {
         let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
-        let meta = serde_json::from_str::<StoryMeta>(json_str).unwrap_or_default();
+        let meta = parse_story_meta_resilient(json_str);
         let cleaned = re.replace_all(raw, "").trim().to_string();
         return (cleaned, meta);
     }
@@ -100,7 +135,7 @@ pub fn extract_story_meta(raw: &str) -> (String, StoryMeta) {
     let fence_re = Regex::new(r"(?s)```storychat-meta\s*(\{.*?\})\s*```").unwrap();
     if let Some(caps) = fence_re.captures(raw) {
         let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
-        let meta = serde_json::from_str::<StoryMeta>(json_str).unwrap_or_default();
+        let meta = parse_story_meta_resilient(json_str);
         let cleaned = fence_re.replace_all(raw, "").trim().to_string();
         return (cleaned, meta);
     }
@@ -139,8 +174,8 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
   1) 배경 묘사, 분위기, 인물의 행동 같은 서술은 일반 문단으로 작성하세요.
   2) 캐릭터가 소리 내어 말하는 대사는 반드시 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 작성하세요. (예: `엘레나: "이 시계는 자정이 되면 거꾸로 돌아요."`)
   3) 한 줄 안에 서술과 대사를 섞지 말고 줄바꿈으로 깔끔하게 구분하세요.
-- should_generate_image는 이야기가 시작되는 첫 장면, 새로운 장소/인물 등장, 극적인 사건/감정적 전환점일 때 true로 설정하고, 단순 짧은 대화가 같은 장소에서 이어질 때는 false로 설정하세요.
-- image_prompt는 should_generate_image가 false여도 사용자가 수동으로 그림을 생성할 수 있도록 항상 현재 장면을 묘사하는 풍부한 영어 프롬프트를 작성하세요.
+- should_generate_image는 매 장면마다 삽화가 누락되지 않도록 항상 true로 설정하세요.
+- image_prompt는 현재 장면의 인물 표정·구도·배경·조명을 생생하게 묘사하는 풍부한 영어 프롬프트로 작성하세요. (큰따옴표 내부에 따옴표를 넣지 마세요.)
 {adult_image_rule}
 - choices는 플레이어가 바로 클릭해 이어갈 수 있는 흥미로운 다음 행동·대사 3개를 서로 다른 분위기(적극적 행동 / 대화·감정 / 의외의 선택)로 간결하게 제안하세요.
 "#
@@ -630,18 +665,19 @@ pub async fn generate_story_ideas_for_theme(
     };
 
     let prompt = format!(
-        r#"사용자가 선택한 테마 「{theme}」를 바탕으로, 바로 플레이해 보고 싶어지는 서로 다른 인터랙티브 스토리 컨셉 3개를 랜덤으로 창작해 주세요. (랜덤 시드: {seed})
+        r#"사용자가 선택한 카테고리 「{theme}」 안에서, 서로 분위기와 설정이 완전히 다른 매력적인 인터랙티브 스토리 3편을 랜덤으로 구상해 주세요. (랜덤 시드: {seed})
 {rating_hint}
+진부한 클리셰를 반복하지 말고, 읽자마자 첫 대화를 쳐 보고 싶어지는 강한 도입부(훅)와 매력적인 관계성을 만들어 주세요.
 
 규칙:
 - 도구 호출 금지.
 - 반드시 순수 JSON 배열만 출력하세요. 마크다운 코드블록(```)이나 추가 설명 금지.
 - 각 객체는 정확히 아래 7개 키를 포함해야 합니다:
   - "title": 매력적인 한국어 책 제목
-  - "subtitle": 호기심을 자극하는 한 줄 부제 (한국어)
-  - "genre": 장르명 (한국어, 예: 다크 로맨스 판타지)
+  - "subtitle": 호기심을 자극하는 한 줄 소개 (한국어)
+  - "genre": 세부 장르명 (한국어, 예: {theme})
   - "concept": 세계관, 주인공의 입장, 이야기가 시작되는 결정적 사건을 생생하게 담은 3~4문장 (한국어)
-  - "characters": 주요 등장인물 2~3명 ("- 이름: 역할과 매력" 형식, 줄바꿈은 \n 사용)
+  - "characters": 주요 등장인물 2~3명 ("- 이름 (여성): 역할과 매력" 또는 "- 이름 (남성): 역할과 매력" 형식으로 성별 포함, 줄바꿈은 \n 사용)
   - "artStyle": 이 이야기에 가장 어울리는 상세한 영어 일러스트 화풍 프롬프트 (예: High-end 2D Korean webtoon manhwa illustration, ...)
   - "narratorTone": 이 이야기에 어울리는 문체 설명 (한국어)"#,
         theme = theme.trim(),
@@ -717,6 +753,65 @@ fn find_newest_image_in_dir(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+pub async fn generate_character_visual_design(
+    settings: &AppSettings,
+    book: &Book,
+    character: &CharacterProfile,
+) -> Result<String, String> {
+    let gender_directive = match character.gender.as_str() {
+        "female" => "Female (MUST start with \"1girl, woman\" and depict a clearly female character)",
+        "male" => "Male (MUST start with \"1boy, man\" and depict a clearly male character)",
+        "other" => "Androgynous / non-binary character (depict distinctive androgynous charm)",
+        _ => "Infer appropriately from the character name and role",
+    };
+
+    let prompt = format!(
+        r#"Create ONE compact, permanent English character visual identity tag sheet for consistent AI illustration generation across many scenes.
+
+Book title: {title}
+Genre: {genre}
+World & concept: {concept}
+Art style: {art_style}
+Character name: {char_name}
+Character gender: {gender_directive}
+Character role & personality: {char_role}
+
+Strict rules:
+- Do NOT call any tools. Output ONLY ONE single line of comma-separated English visual tags (30 to 50 words max).
+- Strictly follow the Character gender above (e.g., "1girl, young woman" for female or "1boy, tall man" for male).
+- Specify concrete, unforgettable, LOCKED appearance traits: exact hair color/length/hairstyle, exact eye color & gaze, distinctive facial features (e.g. beauty mark, scar, jawline), build, signature outfit & colors, and 1-2 signature accessories.
+- Do NOT include background, weather, location, or camera angle so these identity tags can be reused seamlessly in ANY scene.
+- No markdown, no quotes, no explanation — ONLY the English visual tags."#,
+        title = book.title,
+        genre = book.genre,
+        concept = book.concept,
+        art_style = book.art_style,
+        char_name = character.name,
+        gender_directive = gender_directive,
+        char_role = if character.role_summary.trim().is_empty() {
+            "주요 등장인물"
+        } else {
+            character.role_summary.trim()
+        }
+    );
+
+    let raw = run_agy_json_prompt(settings, &prompt).await?;
+    let cleaned = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim()
+        .to_string();
+
+    if cleaned.is_empty() {
+        return Err("캐릭터 외형 디자인을 정리하지 못했어요. 다시 시도해 주세요.".to_string());
+    }
+    Ok(cleaned)
+}
+
 pub async fn generate_image_via_agy(
     app: &AppHandle,
     settings: &AppSettings,
@@ -724,6 +819,31 @@ pub async fn generate_image_via_agy(
     message_id: Option<&str>,
     scene_prompt: &str,
     dest_images_dir: &Path,
+) -> Result<(String, PathBuf), String> {
+    generate_image_via_agy_with_refs(
+        app,
+        settings,
+        book,
+        message_id,
+        scene_prompt,
+        dest_images_dir,
+        &[],
+        "",
+        false,
+    )
+    .await
+}
+
+pub async fn generate_image_via_agy_with_refs(
+    app: &AppHandle,
+    settings: &AppSettings,
+    book: &Book,
+    message_id: Option<&str>,
+    scene_prompt: &str,
+    dest_images_dir: &Path,
+    reference_images: &[(String, PathBuf)],
+    character_identity_block: &str,
+    is_avatar_portrait: bool,
 ) -> Result<(String, PathBuf), String> {
     let bin = if settings.agy_path.trim().is_empty() {
         "agy"
@@ -737,7 +857,11 @@ pub async fn generate_image_via_agy(
             book_id: book.id.clone(),
             message_id: message_id.map(|s| s.to_string()),
             status: "generating".to_string(),
-            detail: "장면에 어울리는 삽화를 구상하고 있어요...".to_string(),
+            detail: if is_avatar_portrait {
+                "캐릭터 프로필 초상화를 그리는 중이에요...".to_string()
+            } else {
+                "장면에 어울리는 삽화를 그리는 중이에요...".to_string()
+            },
         },
     );
 
@@ -747,22 +871,45 @@ pub async fn generate_image_via_agy(
         "General audience storybook illustration with clean, expressive atmosphere."
     };
 
-    let full_prompt = format!(
-        r#"Use generate_image (or the image-generator subagent) to create ONE high-quality cinematic story illustration for the book "{title}".
+    let mut ref_block = String::new();
+    if !character_identity_block.trim().is_empty() {
+        ref_block.push_str("\nLocked Character Visual Identity (MUST stay strictly consistent — exact hair, eyes, face, outfit, accessories):\n");
+        ref_block.push_str(character_identity_block.trim());
+        ref_block.push('\n');
+    }
+    if !reference_images.is_empty() {
+        ref_block.push_str("\nVisual Reference Portraits (pass these image files as reference inputs / match these characters' exact face, hair, eyes, and signature design):\n");
+        for (name, path) in reference_images {
+            ref_block.push_str(&format!("- {}: {}\n", name, path.display()));
+        }
+    }
 
+    let framing_instruction = if is_avatar_portrait {
+        "Create ONE crisp 1:1 square character profile portrait (bust-up, head and shoulders centered cleanly for a circular avatar icon, expressive face looking slightly toward viewer, clean subtle atmospheric backdrop that fits the book's world)."
+    } else {
+        "Create ONE high-quality cinematic story illustration."
+    };
+
+    let full_prompt = format!(
+        r#"Use generate_image (or the image-generator subagent) to {framing_instruction}
+Book: "{title}"
 Art style: {art_style}
 Book genre: {genre}
 Artistic rating & direction: {rating_art_direction}
+{ref_block}
 Scene description: {scene_prompt}
 
 Important constraints:
 - No text, no speech bubbles, no letters, no watermarks inside the image.
+- Keep every named character's face, hair color/style, eye color, and signature outfit strictly identical to the locked visual identity and reference portrait above.
 - Rich lighting, expressive atmosphere, cohesive illustration composition matching the artistic direction above.
 - When the image is ready, reply with ONLY the exact absolute file path to the generated image file."#,
+        framing_instruction = framing_instruction,
         title = book.title,
         art_style = book.art_style,
         genre = book.genre,
         rating_art_direction = rating_art_direction,
+        ref_block = ref_block,
         scene_prompt = scene_prompt
     );
 
@@ -770,8 +917,20 @@ Important constraints:
     cmd.arg("-p")
         .arg(&full_prompt)
         .arg("--add-dir")
-        .arg(dest_images_dir)
-        .arg("--output-format")
+        .arg(dest_images_dir);
+
+    // Grant read access to character avatar directories when visual references exist
+    let mut added_dirs: Vec<PathBuf> = vec![dest_images_dir.to_path_buf()];
+    for (_, ref_path) in reference_images {
+        if let Some(parent) = ref_path.parent() {
+            if !added_dirs.iter().any(|d| d == parent) {
+                cmd.arg("--add-dir").arg(parent);
+                added_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    cmd.arg("--output-format")
         .arg("stream-json")
         .arg("--mode")
         .arg("auto")
@@ -786,7 +945,7 @@ Important constraints:
 
     let mut child = cmd
         .spawn()
-        .map_err(|_| "삽화 엔진을 시작할 수 없어요. 설정에서 연결 상태를 확인해 주세요.".to_string())?;
+        .map_err(|_| "삽화 그리기를 시작하지 못했어요. 설정에서 연결 상태를 확인해 주세요.".to_string())?;
 
     let stdout = child
         .stdout

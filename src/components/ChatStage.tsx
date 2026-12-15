@@ -4,33 +4,61 @@ import remarkGfm from "remark-gfm";
 import {
   ArrowUp,
   BookOpen,
+  Compass,
+  EyeOff,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
-  MessageCircle,
+  Lock,
+  Palette,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  UserRound,
+  Users,
   Wallpaper,
   Wand2,
   X,
 } from "lucide-react";
-import type { Book, LibraryImage, Message } from "../types";
+import type {
+  Book,
+  CharacterProfile,
+  LibraryImage,
+  Message,
+  UpsertCharacterInput,
+} from "../types";
 import { toAssetUrl } from "../api";
 import { parseStorySegments, speakerPalette } from "../utils/storyParser";
+import { CharacterSheetDialog } from "./CharacterSheetDialog";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import { Separator } from "@/components/ui/separator";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "@/components/ui/accordion";
 
 interface ChatStageProps {
   book: Book;
   messages: Message[];
   images: LibraryImage[];
+  characters: CharacterProfile[];
+  generatingCharIds: Record<string, boolean>;
   isStreamingChat: boolean;
   streamingText: string;
   isRefreshingChoices: boolean;
   generatingImageMsgIds: Record<string, string>;
-  blurAdultMedia: boolean;
+  blurMedia: boolean;
+  onToggleBlurMedia: (next: boolean) => void;
   useImageBackground: boolean;
   pinnedBackgroundImageId: string | null;
   onToggleImageBackground: (next: boolean) => void;
@@ -46,12 +74,52 @@ interface ChatStageProps {
   onEditBook: () => void;
   onSelectImagePreview: (img: LibraryImage) => void;
   onGoToStudio: () => void;
+  onUpsertCharacter: (input: UpsertCharacterInput) => Promise<CharacterProfile | null>;
+  onDeleteCharacter: (characterId: string) => Promise<void>;
+  onGenerateCharacterDesign: (characterId: string) => Promise<CharacterProfile | null>;
+  onGenerateCharacterAvatar: (
+    characterId: string,
+    randomizeSeed?: boolean
+  ) => Promise<CharacterProfile | null>;
+  onGenerateAllMissingAvatars: () => Promise<void>;
+}
+
+function findMatchingCharacter(
+  speaker: string | undefined,
+  characters: CharacterProfile[]
+): CharacterProfile | null {
+  if (!speaker || characters.length === 0) return null;
+  const s = speaker.trim().toLowerCase();
+  if (!s) return null;
+
+  // 1. Exact match
+  for (const c of characters) {
+    if (c.name.trim().toLowerCase() === s) return c;
+  }
+  // 2. Substring or token match (e.g. "엘레나" <-> "엘레나 폰 하르트")
+  for (const c of characters) {
+    const cnLower = c.name.trim().toLowerCase();
+    if (!cnLower) continue;
+    if (cnLower.includes(s) || s.includes(cnLower)) return c;
+    const tokens = cnLower.split(/\s+/).filter((t) => t.length >= 2);
+    if (tokens.some((t) => s.includes(t))) return c;
+  }
+  return null;
 }
 
 const StorySceneContent: React.FC<{
   content: string;
   overBackground: boolean;
-}> = ({ content, overBackground }) => {
+  characters: CharacterProfile[];
+  generatingCharIds: Record<string, boolean>;
+  onClickSpeakerAvatar: (matched: CharacterProfile | null, speakerName?: string) => void;
+}> = ({
+  content,
+  overBackground,
+  characters,
+  generatingCharIds,
+  onClickSpeakerAvatar,
+}) => {
   const segments = useMemo(() => parseStorySegments(content), [content]);
 
   return (
@@ -61,9 +129,10 @@ const StorySceneContent: React.FC<{
           return (
             <div
               key={idx}
-              className={`px-1 text-[13.5px] leading-[1.82] chat-prose ${
+              className={cn(
+                "px-1 text-[13.5px] leading-[1.82] chat-prose",
                 overBackground ? "text-zinc-200" : "text-zinc-400"
-              }`}
+              )}
             >
               <ReactMarkdown remarkPlugins={[remarkGfm]}>{seg.text}</ReactMarkdown>
             </div>
@@ -71,30 +140,63 @@ const StorySceneContent: React.FC<{
         }
 
         const palette = speakerPalette(seg.speaker);
-        const initial = seg.speaker ? seg.speaker.charAt(0) : "";
+        const matchedChar = findMatchingCharacter(seg.speaker, characters);
+        const avatarUrl = toAssetUrl(matchedChar?.avatarImagePath);
+        const isGeneratingThis = matchedChar ? Boolean(generatingCharIds[matchedChar.id]) : false;
 
         return (
           <div key={idx} className="flex items-start gap-2.5 max-w-[88%]">
-            {/* Speaker Avatar Badge */}
-            <div
-              className={`w-7 h-7 rounded-full border flex items-center justify-center shrink-0 mt-0.5 text-[11px] font-semibold ${palette.avatar}`}
+            <button
+              type="button"
+              onClick={() => onClickSpeakerAvatar(matchedChar, seg.speaker)}
+              title={
+                matchedChar
+                  ? `${matchedChar.name} 프로필 · 고정 디자인 보기`
+                  : seg.speaker
+                  ? `${seg.speaker} 프로필 이미지 만들기`
+                  : "등장인물 프로필 설정"
+              }
+              className={cn(
+                "group/av relative w-9 h-9 rounded-full overflow-hidden border flex items-center justify-center shrink-0 mt-0.5 transition cursor-pointer shadow-sm",
+                avatarUrl
+                  ? "border-white/[0.18] bg-[#141418] hover:ring-2 hover:ring-amber-400/50"
+                  : cn(palette.avatar, "hover:brightness-125")
+              )}
             >
-              {initial || <MessageCircle className="w-3.5 h-3.5" />}
-            </div>
+              {isGeneratingThis ? (
+                <Loader2 className="w-4 h-4 text-amber-300 animate-spin" />
+              ) : avatarUrl ? (
+                <img
+                  src={avatarUrl}
+                  alt={matchedChar?.name || seg.speaker || ""}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <>
+                  <UserRound className="w-4 h-4 transition group-hover/av:opacity-0" />
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300 absolute opacity-0 group-hover/av:opacity-100 transition" />
+                </>
+              )}
+            </button>
 
-            {/* Speech Bubble */}
             <div className="min-w-0">
               {seg.speaker && (
-                <div className={`text-[11px] font-semibold mb-1 ml-1 ${palette.name}`}>
-                  {seg.speaker}
+                <div className="flex items-center gap-1.5 mb-1 ml-1">
+                  <span className={cn("text-[11px] font-semibold", palette.name)}>
+                    {seg.speaker}
+                  </span>
+                  {matchedChar?.lockDesign && matchedChar.visualDesign.trim() && (
+                    <Lock className="w-2.5 h-2.5 text-amber-300/70" />
+                  )}
                 </div>
               )}
               <div
-                className={`relative px-4 py-2.5 rounded-2xl rounded-tl-[4px] border text-[14px] leading-[1.68] shadow-sm ${
+                className={cn(
+                  "relative px-4 py-2.5 rounded-2xl rounded-tl-[4px] border text-[14px] leading-[1.68] shadow-sm",
                   overBackground
                     ? "bg-black/75 border-white/[0.14] text-white"
                     : "bg-[#1C1D22] border-white/[0.09] text-zinc-100"
-                }`}
+                )}
               >
                 <span className="whitespace-pre-wrap break-keep">“{seg.text}”</span>
               </div>
@@ -110,11 +212,14 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   book,
   messages,
   images,
+  characters,
+  generatingCharIds,
   isStreamingChat,
   streamingText,
   isRefreshingChoices,
   generatingImageMsgIds,
-  blurAdultMedia,
+  blurMedia,
+  onToggleBlurMedia,
   useImageBackground,
   pinnedBackgroundImageId,
   onToggleImageBackground,
@@ -130,12 +235,37 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   onEditBook,
   onSelectImagePreview,
   onGoToStudio,
+  onUpsertCharacter,
+  onDeleteCharacter,
+  onGenerateCharacterDesign,
+  onGenerateCharacterAvatar,
+  onGenerateAllMissingAvatars,
 }) => {
   const [input, setInput] = useState("");
   const [showInfoPanel, setShowInfoPanel] = useState(true);
   const [promptEditMsgId, setPromptEditMsgId] = useState<string | null>(null);
   const [customPromptDraft, setCustomPromptDraft] = useState("");
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [activeCharId, setActiveCharId] = useState<string | null>(null);
+  const [newCharInitialName, setNewCharInitialName] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  const activeCharacter = useMemo(
+    () => (activeCharId ? characters.find((c) => c.id === activeCharId) ?? null : null),
+    [characters, activeCharId]
+  );
+
+  const missingAvatarCount = useMemo(
+    () => characters.filter((c) => !c.avatarImagePath).length,
+    [characters]
+  );
+  const anyCharGenerating = Object.values(generatingCharIds).some(Boolean);
+
+  const openCharacterSheet = (char: CharacterProfile | null, initialName = "") => {
+    setActiveCharId(char?.id ?? null);
+    setNewCharInitialName(initialName);
+    setSheetOpen(true);
+  };
 
   const imagesByMessage = useMemo(() => {
     const map: Record<string, LibraryImage[]> = {};
@@ -211,11 +341,10 @@ export const ChatStage: React.FC<ChatStageProps> = ({
             <img
               src={activeBackgroundUrl}
               alt=""
-              className={`w-full h-full object-cover transition-all duration-700 ${
-                book.isAdult && blurAdultMedia
-                  ? "blur-2xl scale-110 brightness-75"
-                  : "scale-[1.02] brightness-90"
-              }`}
+              className={cn(
+                "w-full h-full object-cover transition-all duration-700",
+                blurMedia ? "blur-2xl scale-110 brightness-75" : "scale-[1.02] brightness-90"
+              )}
             />
             <div className="absolute inset-0 bg-gradient-to-b from-black/50 via-black/35 to-black/65" />
           </div>
@@ -223,46 +352,46 @@ export const ChatStage: React.FC<ChatStageProps> = ({
 
         {/* Minimal Utility Strip */}
         <div
-          className={`relative z-10 h-9 px-5 border-b border-white/[0.06] flex items-center justify-between gap-3 shrink-0 ${
-            hasActiveBg ? "bg-black/55 backdrop-blur-md" : ""
-          }`}
+          className={cn(
+            "relative z-10 h-10 px-5 border-b border-white/[0.06] flex items-center justify-between gap-3 shrink-0",
+            hasActiveBg ? "bg-black/55 backdrop-blur-md" : "bg-[#0F0F11]/80"
+          )}
         >
-          <p className="text-[12px] text-zinc-300 truncate">
+          <p className="text-[12px] text-zinc-400 truncate">
             {book.subtitle || book.concept}
           </p>
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
+            <Button
+              size="xs"
+              variant={useImageBackground ? "secondary" : "ghost"}
               onClick={() => onToggleImageBackground(!useImageBackground)}
               title="생성된 삽화를 채팅 배경으로 사용"
-              className={`h-6 px-2 rounded-md border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                useImageBackground
-                  ? "bg-white/[0.15] border-white/[0.28] text-white"
-                  : "bg-white/[0.04] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
-              }`}
+              className={cn(
+                useImageBackground &&
+                  "bg-white/[0.14] border-white/[0.24] text-white"
+              )}
             >
               <Wallpaper className="w-3 h-3" />
               <span>배경 {useImageBackground ? "ON" : "OFF"}</span>
-            </button>
+            </Button>
             {messages.length >= 2 && (
-              <button
-                onClick={onGoToStudio}
-                className="h-6 px-2.5 rounded-md bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/30 text-[11px] font-medium text-amber-200 flex items-center gap-1 transition cursor-pointer"
-              >
+              <Button size="xs" variant="amber" onClick={onGoToStudio}>
                 <Sparkles className="w-3 h-3" />
                 <span>작품으로 엮기</span>
-              </button>
+              </Button>
             )}
-            <button
+            <Button
+              size="icon-xs"
+              variant="ghost"
               onClick={() => setShowInfoPanel((v) => !v)}
               title={showInfoPanel ? "이야기 설정 닫기" : "이야기 설정 열기"}
-              className="p-1 rounded-md text-zinc-300 hover:text-white hover:bg-white/[0.08] transition cursor-pointer"
             >
               {showInfoPanel ? (
                 <PanelRightClose className="w-3.5 h-3.5" />
               ) : (
                 <PanelRightOpen className="w-3.5 h-3.5" />
               )}
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -271,7 +400,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
           <div className="max-w-[700px] mx-auto space-y-6">
             {/* Empty State */}
             {messages.length === 0 && !isStreamingChat && (
-              <div className="my-10 p-7 rounded-2xl bg-[#151518] border border-white/[0.07] text-center">
+              <div className="my-10 p-7 rounded-2xl bg-[#151518] border border-white/[0.07] text-center shadow-lg">
                 <div className="w-10 h-10 rounded-xl bg-amber-400/12 border border-amber-400/25 flex items-center justify-center mx-auto mb-3.5">
                   <BookOpen className="w-5 h-5 text-amber-300" />
                 </div>
@@ -281,26 +410,19 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 {book.subtitle && (
                   <p className="text-[13px] text-zinc-400 mt-1">{book.subtitle}</p>
                 )}
-                <p className="text-[13px] text-zinc-300 leading-relaxed max-w-lg mx-auto mt-4 p-3.5 rounded-xl bg-[#101012] border border-white/[0.05] text-left">
+                <p className="text-[13px] text-zinc-300 leading-relaxed max-w-lg mx-auto mt-4 p-3.5 rounded-xl bg-[#101012] border border-white/[0.06] text-left whitespace-pre-wrap">
                   {book.concept}
                 </p>
 
                 <div className="mt-5 flex items-center justify-center gap-2">
-                  <button
-                    onClick={onStartOpening}
-                    disabled={isStreamingChat}
-                    className="h-9 px-4 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[13px] flex items-center gap-1.5 transition cursor-pointer"
-                  >
+                  <Button onClick={onStartOpening} disabled={isStreamingChat}>
                     <Wand2 className="w-3.5 h-3.5" />
                     <span>첫 장면 시작하기</span>
-                  </button>
-                  <button
-                    onClick={onEditBook}
-                    className="h-9 px-3.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-zinc-200 text-[12px] font-medium flex items-center gap-1.5 transition cursor-pointer"
-                  >
+                  </Button>
+                  <Button variant="secondary" onClick={onEditBook}>
                     <Pencil className="w-3.5 h-3.5" />
                     <span>설정 수정</span>
-                  </button>
+                  </Button>
                 </div>
                 <p className="text-[11px] text-zinc-500 mt-3.5">
                   아래 입력창에 주인공의 첫 대사나 행동을 바로 입력하셔도 좋아요.
@@ -313,24 +435,21 @@ export const ChatStage: React.FC<ChatStageProps> = ({
               if (msg.role === "system") {
                 return (
                   <div key={msg.id} className="flex items-center justify-center gap-3 py-1">
-                    <div
-                      className={`h-px flex-1 ${
-                        hasActiveBg ? "bg-white/20" : "bg-white/[0.06]"
-                      }`}
+                    <Separator
+                      className={cn("flex-1", hasActiveBg && "bg-white/20")}
                     />
                     <span
-                      className={`text-[11px] px-2.5 py-0.5 rounded-full ${
+                      className={cn(
+                        "text-[11px] px-2.5 py-0.5 rounded-full shrink-0",
                         hasActiveBg
                           ? "bg-black/60 text-zinc-200 backdrop-blur-sm"
                           : "text-zinc-500"
-                      }`}
+                      )}
                     >
                       {msg.content}
                     </span>
-                    <div
-                      className={`h-px flex-1 ${
-                        hasActiveBg ? "bg-white/20" : "bg-white/[0.06]"
-                      }`}
+                    <Separator
+                      className={cn("flex-1", hasActiveBg && "bg-white/20")}
                     />
                   </div>
                 );
@@ -340,20 +459,20 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 return (
                   <div key={msg.id} className="flex flex-col items-end">
                     <span
-                      className={`text-[10px] mb-1 mr-1 ${
-                        hasActiveBg
-                          ? "text-zinc-200 drop-shadow"
-                          : "text-zinc-500"
-                      }`}
+                      className={cn(
+                        "text-[10px] mb-1 mr-1",
+                        hasActiveBg ? "text-zinc-200 drop-shadow" : "text-zinc-500"
+                      )}
                     >
                       나
                     </span>
                     <div
-                      className={`max-w-[78%] px-4 py-2.5 rounded-2xl rounded-tr-[4px] border text-[13.5px] leading-relaxed whitespace-pre-wrap shadow-md ${
+                      className={cn(
+                        "max-w-[78%] px-4 py-2.5 rounded-2xl rounded-tr-[4px] border text-[13.5px] leading-relaxed whitespace-pre-wrap shadow-md",
                         hasActiveBg
                           ? "bg-black/72 backdrop-blur-md border-amber-400/35 text-amber-50"
                           : "bg-[#2B2620] border-amber-400/20 text-[#F7F1E8]"
-                      }`}
+                      )}
                     >
                       {msg.content}
                     </div>
@@ -367,7 +486,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
 
               return (
                 <section key={msg.id} className="space-y-3.5">
-                  {/* Text & Dialogue Region (Semi-transparent black backdrop when background image is active) */}
+                  {/* Text & Dialogue Region */}
                   <div
                     className={
                       hasActiveBg
@@ -375,60 +494,73 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                         : "space-y-3.5"
                     }
                   >
-                    {/* Subtle Scene Header Divider */}
+                    {/* Scene Header Bar */}
                     <div
-                      className={`flex items-center justify-between gap-2 ${
+                      className={cn(
+                        "flex items-center justify-between gap-2",
                         hasActiveBg
                           ? "pb-2 border-b border-white/[0.08]"
-                          : "pt-1 border-t border-white/[0.06]"
-                      }`}
+                          : "pt-1.5 border-t border-white/[0.06]"
+                      )}
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <span
-                          className={`text-[11.5px] font-semibold truncate ${
+                          className={cn(
+                            "text-[11.5px] font-semibold truncate",
                             hasActiveBg ? "text-zinc-100" : "text-zinc-300"
-                          }`}
+                          )}
                         >
                           {msg.sceneTitle || `${msg.turnIndex}번째 장면`}
                         </span>
                         {msg.mood && (
-                          <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-[10px] text-zinc-300 shrink-0">
+                          <Badge variant="default" className="shrink-0">
                             {msg.mood}
-                          </span>
+                          </Badge>
                         )}
                       </div>
 
                       <div className="flex items-center gap-0.5 shrink-0">
-                        <button
+                        <Button
+                          size="xs"
+                          variant="ghost"
                           disabled={Boolean(imgStatus)}
                           onClick={() => void onGenerateImageForMessage(msg)}
-                          className="h-6 px-2 rounded-md hover:bg-white/[0.09] disabled:opacity-40 text-[11px] text-zinc-300 hover:text-white flex items-center gap-1 transition cursor-pointer"
+                          className="text-zinc-300 hover:text-white"
                         >
                           <ImagePlus className="w-3 h-3 text-amber-300" />
                           <span>{attachedImages.length > 0 ? "삽화 다시" : "삽화 그리기"}</span>
-                        </button>
-                        <button
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
                           disabled={Boolean(imgStatus)}
                           onClick={() => openCustomPromptEditor(msg)}
-                          className="h-6 px-2 rounded-md hover:bg-white/[0.09] text-[11px] text-zinc-400 hover:text-zinc-100 transition cursor-pointer"
                         >
                           설명 수정
-                        </button>
+                        </Button>
                         {isLatest && !isStreamingChat && (
-                          <button
+                          <Button
+                            size="xs"
+                            variant="ghost"
                             onClick={() => void onRegenerateLastTurn()}
                             title="이 장면 새롭게 다시 쓰기"
-                            className="h-6 px-2 rounded-md hover:bg-white/[0.09] text-[11px] text-zinc-400 hover:text-zinc-100 flex items-center gap-1 transition cursor-pointer"
                           >
                             <RotateCcw className="w-3 h-3" />
                             <span>다시 쓰기</span>
-                          </button>
+                          </Button>
                         )}
                       </div>
                     </div>
 
-                    {/* Narration on the Floor + Dialogue in Speech Bubbles */}
-                    <StorySceneContent content={msg.content} overBackground={hasActiveBg} />
+                    <StorySceneContent
+                      content={msg.content}
+                      overBackground={hasActiveBg}
+                      characters={characters}
+                      generatingCharIds={generatingCharIds}
+                      onClickSpeakerAvatar={(matched, speaker) =>
+                        openCharacterSheet(matched, speaker || "")
+                      }
+                    />
                   </div>
 
                   {/* Scene Illustrations placed BELOW the scene text */}
@@ -443,16 +575,15 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                           <figure
                             key={img.id}
                             onClick={() => onSelectImagePreview(img)}
-                            className="group relative rounded-xl overflow-hidden border border-white/[0.1] bg-black/70 cursor-pointer shadow-lg"
+                            className="group relative rounded-xl overflow-hidden border border-white/[0.1] bg-black/70 cursor-pointer shadow-lg hover:border-white/[0.2] transition"
                           >
                             <img
                               src={url}
                               alt={img.caption}
-                              className={`w-full max-h-[380px] object-cover transition duration-300 ${
-                                book.isAdult && blurAdultMedia
-                                  ? "blur-xl group-hover:blur-none"
-                                  : ""
-                              }`}
+                              className={cn(
+                                "w-full max-h-[380px] object-cover transition duration-300",
+                                blurMedia && "blur-xl group-hover:blur-none"
+                              )}
                             />
                             <figcaption className="px-3 py-1.5 bg-black/80 backdrop-blur-sm border-t border-white/[0.08] flex items-center justify-between gap-2 text-[11px]">
                               <span className="text-zinc-200 truncate">
@@ -466,11 +597,12 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                                     onPinBackgroundImage(img.id);
                                     onToggleImageBackground(true);
                                   }}
-                                  className={`px-2 py-0.5 rounded text-[10.5px] flex items-center gap-1 transition cursor-pointer ${
+                                  className={cn(
+                                    "px-2 py-0.5 rounded text-[10.5px] flex items-center gap-1 transition cursor-pointer",
                                     isActiveBgImg
                                       ? "bg-amber-400/20 text-amber-200"
                                       : "bg-white/[0.08] hover:bg-white/[0.16] text-zinc-200"
-                                  }`}
+                                  )}
                                 >
                                   <Wallpaper className="w-3 h-3" />
                                   <span>{isActiveBgImg ? "배경 적용됨" : "배경으로 쓰기"}</span>
@@ -493,37 +625,39 @@ export const ChatStage: React.FC<ChatStageProps> = ({
 
                   {/* Custom Illustration Prompt Drawer */}
                   {promptEditMsgId === msg.id && (
-                    <div className="p-3 rounded-xl bg-black/80 backdrop-blur-md border border-white/[0.14] space-y-2">
+                    <div className="p-3.5 rounded-xl bg-black/80 backdrop-blur-md border border-white/[0.14] space-y-2.5">
                       <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-medium text-zinc-200">
+                        <span className="text-[11.5px] font-medium text-zinc-200">
                           그림 설명 수정하기
                         </span>
-                        <button
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
                           onClick={() => setPromptEditMsgId(null)}
-                          className="text-zinc-400 hover:text-zinc-100 cursor-pointer"
                         >
                           <X className="w-3.5 h-3.5" />
-                        </button>
+                        </Button>
                       </div>
-                      <textarea
+                      <Textarea
                         rows={2}
                         value={customPromptDraft}
                         onChange={(e) => setCustomPromptDraft(e.target.value)}
-                        className="w-full px-2.5 py-2 rounded-md bg-[#101012] border border-white/[0.1] text-[12px] text-zinc-200 focus:outline-none focus:border-zinc-400 resize-y"
+                        className="text-[12px]"
                       />
                       <div className="flex justify-end gap-1.5">
-                        <button
+                        <Button
+                          size="xs"
+                          variant="ghost"
                           onClick={() => setPromptEditMsgId(null)}
-                          className="px-2.5 py-1 rounded-md text-[11px] text-zinc-400 hover:text-zinc-100 cursor-pointer"
                         >
                           취소
-                        </button>
-                        <button
+                        </Button>
+                        <Button
+                          size="xs"
                           onClick={() => void submitCustomPrompt(msg)}
-                          className="px-3 py-1 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[11px] cursor-pointer"
                         >
                           이 설명으로 그리기
-                        </button>
+                        </Button>
                       </div>
                     </div>
                   )}
@@ -539,39 +673,43 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2 mb-2">
                         <span
-                          className={`text-[11px] ${
+                          className={cn(
+                            "text-[11px]",
                             hasActiveBg ? "text-zinc-300" : "text-zinc-500"
-                          }`}
+                          )}
                         >
                           다음 행동 추천
                         </span>
-                        <button
+                        <Button
+                          size="xs"
+                          variant="secondary"
                           disabled={isRefreshingChoices}
                           onClick={() => void onRefreshChoices(msg.id)}
-                          className="h-6 px-2 rounded-md bg-white/[0.07] hover:bg-white/[0.14] disabled:opacity-45 border border-white/[0.09] text-[11px] text-zinc-200 flex items-center gap-1 transition cursor-pointer"
                         >
                           <RefreshCw
-                            className={`w-3 h-3 ${isRefreshingChoices ? "animate-spin" : ""}`}
+                            className={cn("w-3 h-3", isRefreshingChoices && "animate-spin")}
                           />
                           <span>{isRefreshingChoices ? "새 추천 만드는 중..." : "추천 다시하기"}</span>
-                        </button>
+                        </Button>
                       </div>
 
                       {msg.choices.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {msg.choices.map((choice, idx) => (
-                            <button
+                            <Button
                               key={idx}
+                              variant="outline"
+                              size="sm"
                               disabled={isRefreshingChoices}
                               onClick={() => void onSendMessage(choice)}
-                              className={`px-3 py-1.5 rounded-lg disabled:opacity-50 border text-[12px] text-left transition cursor-pointer ${
-                                hasActiveBg
-                                  ? "bg-black/65 hover:bg-white/[0.16] border-white/[0.14] text-zinc-100"
-                                  : "bg-[#17171B] hover:bg-white/[0.1] border-white/[0.08] text-zinc-200"
-                              }`}
+                              className={cn(
+                                "h-auto py-1.5 px-3 whitespace-normal text-left font-normal leading-snug",
+                                hasActiveBg &&
+                                  "bg-black/65 hover:bg-white/[0.16] border-white/[0.14] text-zinc-100"
+                              )}
                             >
                               {choice}
-                            </button>
+                            </Button>
                           ))}
                         </div>
                       )}
@@ -597,7 +735,15 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                   </span>
                 </div>
                 {streamingText ? (
-                  <StorySceneContent content={streamingText} overBackground={hasActiveBg} />
+                  <StorySceneContent
+                    content={streamingText}
+                    overBackground={hasActiveBg}
+                    characters={characters}
+                    generatingCharIds={generatingCharIds}
+                    onClickSpeakerAvatar={(matched, speaker) =>
+                      openCharacterSheet(matched, speaker || "")
+                    }
+                  />
                 ) : (
                   <p className="text-[13px] text-zinc-400 px-1">
                     이야기를 구상하는 중...
@@ -613,11 +759,12 @@ export const ChatStage: React.FC<ChatStageProps> = ({
         {/* Sleek Composer */}
         <form
           onSubmit={handleSubmit}
-          className={`relative z-10 px-5 py-3 border-t border-white/[0.08] ${
+          className={cn(
+            "relative z-10 px-5 py-3 border-t border-white/[0.08]",
             hasActiveBg ? "bg-black/72 backdrop-blur-md" : "bg-[#121214]"
-          }`}
+          )}
         >
-          <div className="max-w-[700px] mx-auto flex items-end gap-2 bg-[#1A1A1E] border border-white/[0.09] focus-within:border-white/[0.22] rounded-xl px-3 py-2 transition">
+          <div className="max-w-[700px] mx-auto flex items-end gap-2 bg-[#1A1A1E] border border-white/[0.09] focus-within:border-white/[0.24] rounded-xl px-3 py-2 transition">
             <textarea
               rows={1}
               value={input}
@@ -627,182 +774,423 @@ export const ChatStage: React.FC<ChatStageProps> = ({
               placeholder="다음 대사나 행동을 입력하세요... (Enter 전송, Shift+Enter 줄바꿈)"
               className="flex-1 bg-transparent py-1 text-[13.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none resize-none max-h-32 leading-relaxed"
             />
-            <button
+            <Button
               type="submit"
+              size="icon"
               disabled={isStreamingChat || !input.trim()}
-              className="w-8 h-8 rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-30 text-zinc-950 flex items-center justify-center transition shrink-0 cursor-pointer"
               title="보내기"
+              className="shrink-0"
             >
               {isStreamingChat ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
                 <ArrowUp className="w-4 h-4 stroke-[2.2]" />
               )}
-            </button>
+            </Button>
           </div>
         </form>
       </div>
 
-      {/* Collapsible Right Story Settings Panel */}
+      {/* Right Story Settings Panel: Scrollable Top + Pinned Recent Illustrations Bottom */}
       {showInfoPanel && (
-        <aside className="w-[264px] shrink-0 border-l border-white/[0.07] bg-[#121214] overflow-y-auto p-3.5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-[11px] font-semibold text-zinc-400">이야기 설정</h3>
-            <button
-              onClick={onEditBook}
-              className="text-[11px] text-zinc-400 hover:text-zinc-100 flex items-center gap-1 cursor-pointer"
-            >
+        <aside className="w-[276px] shrink-0 h-full border-l border-white/[0.07] bg-[#121214] flex flex-col overflow-hidden">
+          {/* Fixed Panel Header */}
+          <div className="h-10 px-3.5 border-b border-white/[0.06] flex items-center justify-between shrink-0">
+            <h3 className="text-[11.5px] font-semibold text-zinc-300 tracking-tight">
+              이야기 설정
+            </h3>
+            <Button size="xs" variant="ghost" onClick={onEditBook}>
               <Pencil className="w-3 h-3" />
               <span>수정</span>
-            </button>
+            </Button>
           </div>
 
-          <div className="space-y-2.5 text-[12px]">
-            <div className="p-3 rounded-lg bg-[#18181C] border border-white/[0.06]">
-              <div className="text-[10px] text-zinc-500 mb-1">세계관 & 컨셉</div>
-              <p className="text-zinc-300 leading-relaxed whitespace-pre-wrap">
-                {book.concept}
-              </p>
-            </div>
-
-            {book.characters && (
-              <div className="p-3 rounded-lg bg-[#18181C] border border-white/[0.06]">
-                <div className="text-[10px] text-zinc-500 mb-1">등장인물</div>
-                <p className="text-zinc-300 leading-relaxed whitespace-pre-wrap">
-                  {book.characters}
-                </p>
-              </div>
-            )}
-
-            <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#18181C] border border-white/[0.06] cursor-pointer">
-              <div>
-                <div className="text-[12px] font-medium text-zinc-200">
-                  자동 삽화 그리기
-                </div>
-                <div className="text-[10px] text-zinc-500">장면 전환 시 자동 생성</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={book.autoImage}
-                onChange={(e) => void onToggleAutoImage(e.target.checked)}
-                className="w-3.5 h-3.5 accent-amber-400 cursor-pointer"
-              />
-            </label>
-
-            <label
-              className={`flex items-center justify-between p-2.5 rounded-lg border transition cursor-pointer ${
-                useImageBackground
-                  ? "bg-amber-500/12 border-amber-400/35"
-                  : "bg-[#18181C] border-white/[0.06]"
-              }`}
+          {/* Scrollable Settings & Collapsible Story Accordions */}
+          <div className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-3">
+            <Accordion
+              type="multiple"
+              defaultValue={["concept", "characters"]}
+              className="space-y-2"
             >
-              <div className="flex items-center gap-2">
-                <ImageIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                <div>
-                  <div className="text-[12px] font-medium text-zinc-200">
-                    삽화를 배경으로 사용
+              <AccordionItem value="concept">
+                <AccordionTrigger>
+                  <Compass className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span>세계관 · 컨셉</span>
+                </AccordionTrigger>
+                <AccordionContent>
+                  <p className="pt-2 text-[12px] text-zinc-300 leading-relaxed whitespace-pre-wrap">
+                    {book.concept}
+                  </p>
+                </AccordionContent>
+              </AccordionItem>
+
+              <AccordionItem value="characters">
+                <AccordionTrigger>
+                  <Users className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                  <span>등장인물</span>
+                  <Badge variant="secondary" className="ml-auto mr-1 text-[10px]">
+                    {characters.length}명
+                  </Badge>
+                </AccordionTrigger>
+                <AccordionContent>
+                  <div className="pt-2 space-y-2">
+                    {characters.length === 0 ? (
+                      <div className="py-3 px-2.5 rounded-lg border border-dashed border-white/[0.08] text-center text-[11px] text-zinc-500">
+                        등장인물을 추가하면 프로필 이미지와 고정 외형을 설정할 수 있어요.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {characters.map((ch) => {
+                          const avUrl = toAssetUrl(ch.avatarImagePath);
+                          const isGen = Boolean(generatingCharIds[ch.id]);
+                          const isLocked = ch.lockDesign && Boolean(ch.visualDesign.trim());
+                          return (
+                            <div
+                              key={ch.id}
+                              onClick={() => openCharacterSheet(ch)}
+                              className="group flex items-center gap-2.5 p-2 rounded-lg bg-[#131317] hover:bg-[#1C1C22] border border-white/[0.06] hover:border-white/[0.14] transition cursor-pointer"
+                            >
+                              <div className="relative w-9 h-9 rounded-full overflow-hidden border border-white/[0.12] bg-[#0D0D10] flex items-center justify-center shrink-0">
+                                {isGen ? (
+                                  <Loader2 className="w-4 h-4 text-amber-300 animate-spin" />
+                                ) : avUrl ? (
+                                  <img
+                                    src={avUrl}
+                                    alt={ch.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <UserRound className="w-4 h-4 text-zinc-500" />
+                                )}
+                              </div>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-[12px] font-semibold text-zinc-100 truncate">
+                                    {ch.name}
+                                  </span>
+                                  {ch.gender === "female" && (
+                                    <Badge
+                                      variant="rose"
+                                      className="px-1 py-0 text-[9px] shrink-0"
+                                    >
+                                      여
+                                    </Badge>
+                                  )}
+                                  {ch.gender === "male" && (
+                                    <Badge
+                                      variant="outline"
+                                      className="px-1 py-0 text-[9px] border-sky-400/40 bg-sky-500/15 text-sky-200 shrink-0"
+                                    >
+                                      남
+                                    </Badge>
+                                  )}
+                                  {ch.gender === "other" && (
+                                    <Badge
+                                      variant="secondary"
+                                      className="px-1 py-0 text-[9px] shrink-0"
+                                    >
+                                      기타
+                                    </Badge>
+                                  )}
+                                  {isLocked && (
+                                    <Lock
+                                      className="w-2.5 h-2.5 text-amber-300 shrink-0"
+                                      aria-label="외형 디자인 고정됨"
+                                    />
+                                  )}
+                                </div>
+                                <p className="text-[10.5px] text-zinc-400 truncate mt-0.5">
+                                  {ch.roleSummary || "눌러서 프로필 · 외형 설정"}
+                                </p>
+                              </div>
+
+                              {!avUrl && !isGen && (
+                                <Button
+                                  size="icon-xs"
+                                  variant="amber"
+                                  title={`${ch.name} 프로필 바로 만들기`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void onGenerateCharacterAvatar(ch.id, false);
+                                  }}
+                                  className="shrink-0"
+                                >
+                                  <Wand2 className="w-3 h-3" />
+                                </Button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => openCharacterSheet(null)}
+                        className="flex-1 h-7 text-[11px]"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>인물 추가</span>
+                      </Button>
+                      {missingAvatarCount > 0 && (
+                        <Button
+                          size="xs"
+                          variant="amber"
+                          disabled={anyCharGenerating}
+                          onClick={() => void onGenerateAllMissingAvatars()}
+                          className="flex-1 h-7 text-[11px]"
+                        >
+                          {anyCharGenerating ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3 h-3" />
+                          )}
+                          <span>프로필 일괄 생성</span>
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-[10px] text-zinc-500">
-                    반투명 검은 텍스트 영역으로 가독성 유지
+                </AccordionContent>
+              </AccordionItem>
+
+              {(book.narratorTone || book.artStyle) && (
+                <AccordionItem value="style">
+                  <AccordionTrigger>
+                    <Palette className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                    <span>문체 · 화풍</span>
+                  </AccordionTrigger>
+                  <AccordionContent>
+                    <div className="pt-2 space-y-2 text-[11.5px]">
+                      {book.narratorTone && (
+                        <div>
+                          <div className="text-[10px] text-zinc-500 mb-0.5">문체</div>
+                          <p className="text-zinc-300 leading-relaxed">{book.narratorTone}</p>
+                        </div>
+                      )}
+                      {book.artStyle && (
+                        <div>
+                          <div className="text-[10px] text-zinc-500 mb-0.5">화풍</div>
+                          <p className="text-zinc-400 leading-relaxed break-words">
+                            {book.artStyle}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  </AccordionContent>
+                </AccordionItem>
+              )}
+            </Accordion>
+
+            <Separator />
+
+            {/* Clean Switch Option Controls */}
+            <div className="space-y-2">
+              <div className="px-0.5 text-[10.5px] font-medium text-zinc-500">
+                연출 · 화면 옵션
+              </div>
+
+              <div className="flex items-center justify-between gap-2.5 p-2.5 rounded-lg bg-[#17171B] border border-white/[0.06]">
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium text-zinc-200">
+                    자동 삽화 그리기
+                  </div>
+                  <div className="text-[10px] text-zinc-500">장면 전환 시 자동 생성</div>
+                </div>
+                <Switch
+                  checked={book.autoImage}
+                  onCheckedChange={(checked) => void onToggleAutoImage(checked)}
+                />
+              </div>
+
+              <div
+                className={cn(
+                  "flex items-center justify-between gap-2.5 p-2.5 rounded-lg border transition-colors",
+                  useImageBackground
+                    ? "bg-amber-500/10 border-amber-400/35"
+                    : "bg-[#17171B] border-white/[0.06]"
+                )}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <ImageIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-zinc-200">
+                      삽화를 배경으로 사용
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      글이 잘 보이도록 어둡게 받쳐줘요
+                    </div>
                   </div>
                 </div>
+                <Switch
+                  checked={useImageBackground}
+                  onCheckedChange={onToggleImageBackground}
+                />
               </div>
-              <input
-                type="checkbox"
-                checked={useImageBackground}
-                onChange={(e) => onToggleImageBackground(e.target.checked)}
-                className="w-3.5 h-3.5 accent-amber-400 cursor-pointer"
-              />
-            </label>
 
-            {useImageBackground && pinnedBackgroundImageId && (
-              <button
-                type="button"
-                onClick={() => onPinBackgroundImage(null)}
-                className="w-full py-1.5 px-2.5 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-[10.5px] text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+              {useImageBackground && pinnedBackgroundImageId && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => onPinBackgroundImage(null)}
+                  className="w-full h-7 bg-white/[0.04] hover:bg-white/[0.08] text-[10.5px] text-zinc-400"
+                >
+                  고정 배경 해제 (최신 장면 자동 적용)
+                </Button>
+              )}
+
+              <div
+                className={cn(
+                  "flex items-center justify-between gap-2.5 p-2.5 rounded-lg border transition-colors",
+                  book.isAdult
+                    ? "bg-rose-950/35 border-rose-500/35"
+                    : "bg-[#17171B] border-white/[0.06]"
+                )}
               >
-                고정 배경 해제 (최신 장면 삽화 자동 따라가기)
-              </button>
-            )}
-
-            <label
-              className={`flex items-center justify-between p-2.5 rounded-lg border transition cursor-pointer ${
-                book.isAdult
-                  ? "bg-rose-950/35 border-rose-500/35"
-                  : "bg-[#18181C] border-white/[0.06]"
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-rose-600 text-[9px] font-bold text-white shrink-0">
-                  19
-                </span>
-                <div>
-                  <div className="text-[12px] font-medium text-zinc-200">
-                    19+ 성인 콘텐츠
-                  </div>
-                  <div className="text-[10px] text-zinc-500">
-                    강렬한 서사·삽화 연출 및 가림 보호
+                <div className="flex items-center gap-2 min-w-0">
+                  <Badge
+                    variant="rose-solid"
+                    className="w-4 h-4 p-0 rounded-full justify-center text-[9px] shrink-0"
+                  >
+                    19
+                  </Badge>
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-zinc-200">
+                      19+ 성인 콘텐츠
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      선정적·자극적인 서사와 과감한 삽화
+                    </div>
                   </div>
                 </div>
+                <Switch
+                  tone="rose"
+                  checked={book.isAdult}
+                  onCheckedChange={(checked) => void onToggleIsAdult(checked)}
+                />
               </div>
-              <input
-                type="checkbox"
-                checked={book.isAdult}
-                onChange={(e) => void onToggleIsAdult(e.target.checked)}
-                className="w-3.5 h-3.5 accent-rose-500 cursor-pointer"
-              />
-            </label>
-          </div>
 
-          {/* Recent Illustrations */}
-          <div>
-            <div className="text-[11px] font-medium text-zinc-500 mb-2">
-              최근 삽화 ({images.length})
-            </div>
-            {images.length === 0 ? (
-              <div className="p-3.5 rounded-lg border border-dashed border-white/[0.07] text-center text-[11px] text-zinc-500">
-                장면이 전개되면 삽화가 여기에 모여요.
+              <div
+                className={cn(
+                  "flex items-center justify-between gap-2.5 p-2.5 rounded-lg border transition-colors",
+                  blurMedia
+                    ? "bg-amber-500/10 border-amber-400/35"
+                    : "bg-[#17171B] border-white/[0.06]"
+                )}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <EyeOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-zinc-200">
+                      이미지 블러 처리
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      삽화를 흐리게 가려요 (마우스 올리면 표시)
+                    </div>
+                  </div>
+                </div>
+                <Switch
+                  checked={blurMedia}
+                  onCheckedChange={onToggleBlurMedia}
+                />
               </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-1.5">
-                {images.slice(0, 6).map((img) => {
-                  const url = toAssetUrl(img.filePath);
-                  if (!url) return null;
-                  return (
-                    <button
-                      key={img.id}
-                      onClick={() => onSelectImagePreview(img)}
-                      className="group relative aspect-[4/3] rounded-md overflow-hidden border border-white/[0.08] hover:border-white/[0.25] transition cursor-pointer"
-                    >
-                      <img
-                        src={url}
-                        alt={img.caption}
-                        className={`w-full h-full object-cover transition duration-300 ${
-                          book.isAdult && blurAdultMedia
-                            ? "blur-md group-hover:blur-none"
-                            : ""
-                        }`}
-                      />
-                    </button>
-                  );
-                })}
+            </div>
+
+            {messages.length > 0 && (
+              <div className="pt-1">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={onResetChat}
+                  className="w-full h-8 bg-white/[0.03] hover:bg-rose-950/35 border border-white/[0.06] hover:border-rose-500/30 text-[11px] text-zinc-400 hover:text-rose-300"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>이야기 처음부터 다시 시작</span>
+                </Button>
               </div>
             )}
           </div>
 
-          {messages.length > 0 && (
-            <div className="pt-2 border-t border-white/[0.06]">
-              <button
-                onClick={onResetChat}
-                className="w-full py-2 px-3 rounded-lg bg-white/[0.03] hover:bg-rose-950/35 border border-white/[0.06] hover:border-rose-500/30 text-[11px] text-zinc-400 hover:text-rose-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
+          {/* Pinned Bottom Section: Collapsible Recent Illustrations */}
+          <div className="shrink-0 border-t border-white/[0.08] bg-[#101012]/95">
+            <Accordion type="single" collapsible defaultValue="recent">
+              <AccordionItem
+                value="recent"
+                className="border-0 rounded-none bg-transparent"
               >
-                <RotateCcw className="w-3 h-3" />
-                <span>이야기 처음부터 다시 시작</span>
-              </button>
-            </div>
-          )}
+                <AccordionTrigger className="px-3.5 py-2.5 hover:bg-white/[0.04] [&[data-state=closed]>svg.accordion-chevron]:rotate-180 [&[data-state=open]>svg.accordion-chevron]:rotate-0">
+                  <ImageIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="text-[11.5px] font-medium text-zinc-300">
+                    최근 삽화
+                  </span>
+                  <Badge variant="secondary" className="text-[10px] ml-auto mr-1">
+                    {images.length}장
+                  </Badge>
+                </AccordionTrigger>
+
+                <AccordionContent className="px-3.5 pb-3 pt-2 border-t border-white/[0.05]">
+                  {images.length === 0 ? (
+                    <div className="py-4 px-3 rounded-lg border border-dashed border-white/[0.08] bg-[#141417]/60 text-center text-[11px] text-zinc-500">
+                      장면이 전개되면 삽화가 여기에 모여요.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-1.5 max-h-[192px] overflow-y-auto pr-0.5">
+                      {images.slice(0, 8).map((img) => {
+                        const url = toAssetUrl(img.filePath);
+                        if (!url) return null;
+                        return (
+                          <button
+                            key={img.id}
+                            type="button"
+                            onClick={() => onSelectImagePreview(img)}
+                            className="group relative aspect-[4/3] rounded-lg overflow-hidden border border-white/[0.08] hover:border-amber-400/45 transition cursor-pointer bg-[#0B0B0D]"
+                          >
+                            <img
+                              src={url}
+                              alt={img.caption}
+                              className={cn(
+                                "w-full h-full object-cover group-hover:scale-[1.04] transition duration-300",
+                                blurMedia && "blur-md group-hover:blur-none"
+                              )}
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </AccordionContent>
+              </AccordionItem>
+            </Accordion>
+          </div>
         </aside>
       )}
+
+      {/* Character Design & Profile Portrait Sheet Dialog */}
+      <CharacterSheetDialog
+        open={sheetOpen}
+        bookId={book.id}
+        character={activeCharacter}
+        initialName={newCharInitialName}
+        isGeneratingAvatar={
+          activeCharacter ? Boolean(generatingCharIds[activeCharacter.id]) : false
+        }
+        onClose={() => setSheetOpen(false)}
+        onSave={async (input) => {
+          const saved = await onUpsertCharacter(input);
+          if (saved) {
+            setActiveCharId(saved.id);
+          }
+          return saved;
+        }}
+        onDelete={async (charId) => {
+          await onDeleteCharacter(charId);
+          setActiveCharId(null);
+        }}
+        onGenerateDesign={onGenerateCharacterDesign}
+        onGenerateAvatar={onGenerateCharacterAvatar}
+      />
     </div>
   );
 };

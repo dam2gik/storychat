@@ -9,6 +9,10 @@ export interface Book {
   narratorTone: string;
   autoImage: boolean;
   isAdult: boolean;
+  imageProvider: string | null;
+  imageModel: string | null;
+  chatProvider: string | null;
+  chatModel: string | null;
   agyConversationId: string | null;
   agyModel: string | null;
   coverImageId: string | null;
@@ -30,6 +34,10 @@ export interface CreateBookInput {
   narratorTone?: string;
   autoImage?: boolean;
   isAdult?: boolean;
+  imageProvider?: string;
+  imageModel?: string;
+  chatProvider?: string;
+  chatModel?: string;
   agyModel?: string;
 }
 
@@ -44,6 +52,10 @@ export interface UpdateBookInput {
   narratorTone?: string;
   autoImage?: boolean;
   isAdult?: boolean;
+  imageProvider?: string;
+  imageModel?: string;
+  chatProvider?: string;
+  chatModel?: string;
   agyModel?: string;
   coverImageId?: string;
 }
@@ -99,6 +111,11 @@ export interface AppSettings {
   defaultModel: string;
   defaultEffort: string;
   dataDir: string;
+  chatProvider: "agy" | "openai_compat" | string;
+  llmBaseUrl: string;
+  llmApiKey: string;
+  llmModel: string;
+  llmTemperature: number;
   imageProvider: "agy" | "comfyui" | string;
   comfyuiUrl: string;
   comfyuiCheckpoint: string;
@@ -113,6 +130,11 @@ export interface SaveSettingsInput {
   agyPath: string;
   defaultModel: string;
   defaultEffort: string;
+  chatProvider: "agy" | "openai_compat";
+  llmBaseUrl: string;
+  llmApiKey: string;
+  llmModel: string;
+  llmTemperature: number;
   imageProvider: "agy" | "comfyui";
   comfyuiUrl: string;
   comfyuiCheckpoint: string;
@@ -130,6 +152,13 @@ export interface ComfyUiStatus {
   checkpoints: string[];
 }
 
+export interface LlmStatus {
+  available: boolean;
+  baseUrl: string;
+  message: string;
+  models: string[];
+}
+
 export interface ThemeSuggestion {
   name: string;
   tagline: string;
@@ -144,6 +173,197 @@ export interface StoryIdea {
   artStyle: string;
   narratorTone: string;
 }
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  assetName: string | null;
+  assetDownloadUrl: string | null;
+  assetSize: number;
+  message: string;
+}
+
+export interface UpdateProgressPayload {
+  status: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  detail: string;
+}
+
+export interface LocalArtEngineStatus {
+  installed: boolean;
+  running: boolean;
+  installDir: string;
+  checkpointsDir: string;
+  installedModels: string[];
+  message: string;
+}
+
+export interface ModelDownloadProgressPayload {
+  modelId: string;
+  fileName: string;
+  status: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  detail: string;
+}
+
+export interface EngineInstallProgressPayload {
+  status: string;
+  step: string;
+  detail: string;
+}
+
+export interface StudioImage {
+  id: string;
+  filePath: string;
+  prompt: string;
+  negativePrompt: string;
+  provider: string;
+  modelName: string;
+  width: number;
+  height: number;
+  createdAt: string;
+}
+
+export interface GenerateStudioImageInput {
+  prompt: string;
+  negativePrompt?: string;
+  provider: "agy" | "comfyui";
+  modelName?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  cfg?: number;
+}
+
+export type CharacterGender = "" | "female" | "male" | "other";
+
+export interface CharacterProfile {
+  id: string;
+  bookId: string;
+  name: string;
+  gender: CharacterGender;
+  roleSummary: string;
+  visualDesign: string;
+  seed: number;
+  lockDesign: boolean;
+  avatarImagePath: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertCharacterInput {
+  id?: string | null;
+  bookId: string;
+  name: string;
+  gender?: CharacterGender;
+  roleSummary?: string;
+  visualDesign?: string;
+  seed?: number;
+  lockDesign?: boolean;
+}
+
+export interface CuratedImageModel {
+  id: string;
+  name: string;
+  provider: "agy" | "comfyui";
+  fileName?: string;
+  matchKeywords?: string[];
+  styleTag: string;
+  summary: string;
+  previewImage: string;
+  directDownloadUrl?: string;
+  pageUrl?: string;
+  sizeLabel?: string;
+}
+
+export const CURATED_IMAGE_MODELS: CuratedImageModel[] = [
+  {
+    id: "default-ai",
+    name: "기본 삽화",
+    provider: "agy",
+    styleTag: "설치 불필요 · 즉시 사용",
+    summary: "동화·판타지·로맨스 등 어떤 장르든 자연스럽게 그려줘요",
+    previewImage: "/model-previews/default_ai.jpg",
+  },
+  {
+    id: "animagine-xl-4",
+    name: "Animagine XL 4.0",
+    provider: "comfyui",
+    fileName: "animagine-xl-4.0-opt.safetensors",
+    matchKeywords: ["animagine"],
+    styleTag: "2D 애니 · 웹툰",
+    summary: "밝고 선명한 2D 애니메이션·청량한 웹툰 화풍",
+    previewImage: "/model-previews/animagine.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors",
+    pageUrl: "https://huggingface.co/cagliostrolab/animagine-xl-4.0",
+    sizeLabel: "6.5 GB",
+  },
+  {
+    id: "wai-illustrious",
+    name: "WAI-Illustrious v17",
+    provider: "comfyui",
+    fileName: "waiIllustriousSDXL_v170.safetensors",
+    matchKeywords: ["wai"],
+    styleTag: "화려한 로판 · 다크 로맨스",
+    summary: "입체적인 광원과 화려한 2D 로판·성인 일러스트",
+    previewImage: "/model-previews/wai_illustrious.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170/resolve/main/waiIllustriousSDXL_v170.safetensors",
+    pageUrl: "https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170",
+    sizeLabel: "6.5 GB",
+  },
+  {
+    id: "hassaku-xl",
+    name: "Hassaku XL v3.0",
+    provider: "comfyui",
+    fileName: "hassakuXLIllustrious_v30.safetensors",
+    matchKeywords: ["hassaku"],
+    styleTag: "깔끔한 2D 만화 · 표정",
+    summary: "또렷한 선화와 섬세한 표정이 살아있는 만화·라노벨 화풍",
+    previewImage: "/model-previews/hassaku.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/misri/hassakuXLIllustrious_v30/resolve/main/hassakuXLIllustrious_v30.safetensors",
+    pageUrl: "https://huggingface.co/misri/hassakuXLIllustrious_v30",
+    sizeLabel: "6.5 GB",
+  },
+  {
+    id: "noobai-xl",
+    name: "NoobAI-XL 1.1",
+    provider: "comfyui",
+    fileName: "NoobAI-XL-v1.1.safetensors",
+    matchKeywords: ["noobai"],
+    styleTag: "다크 판타지 · 극적인 구도",
+    summary: "어둡고 강렬한 명암과 폭넓은 연출 표현에 강한 화풍",
+    previewImage: "/model-previews/noobai_dark.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/Laxhar/noobai-XL-1.1/resolve/main/NoobAI-XL-v1.1.safetensors",
+    pageUrl: "https://huggingface.co/Laxhar/noobai-XL-1.1",
+    sizeLabel: "6.5 GB",
+  },
+  {
+    id: "juggernaut-xl",
+    name: "Juggernaut XL",
+    provider: "comfyui",
+    fileName: "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors",
+    matchKeywords: ["juggernaut"],
+    styleTag: "영화적 실사 · 느와르",
+    summary: "영화 스틸컷 같은 묵직한 질감과 사실적인 느와르 분위기",
+    previewImage: "/model-previews/juggernaut_noir.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9/resolve/main/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors",
+    pageUrl: "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9",
+    sizeLabel: "6.6 GB",
+  },
+];
 
 export interface AgyStatus {
   available: boolean;
@@ -254,38 +474,30 @@ export const BOOK_PRESETS: BookPreset[] = [
   },
 ];
 
-export const GENERAL_THEME_POOL: ThemeSuggestion[] = [
-  { name: "안개 항구 미스터리", tagline: "자정마다 사라진 배가 돌아오는 항구의 비밀" },
-  { name: "사이버펑크 누아르", tagline: "네온 빗속에서 기억을 추적하는 근미래 탐정극" },
-  { name: "궁중 로맨스 판타지", tagline: "황궁의 암투 속에서 피어나는 아슬아슬한 사랑" },
-  { name: "심야 힐링 판타지", tagline: "밤에만 문을 여는 마법 같은 작은 가게의 손님들" },
-  { name: "마법학교 비밀 결사", tagline: "금지된 서고에서 시작되는 학생들의 위험한 탐험" },
-  { name: "타임루프 추리극", tagline: "같은 하루를 반복하며 진범을 찾아내는 두뇌전" },
-  { name: "현대 퇴마 오컬트", tagline: "서울 골목 깊숙한 곳, 기이한 사건을 쫓는 퇴마사" },
-  { name: "우주 정거장 서바이벌", tagline: "신호가 끊긴 심우주 기지에서 살아남기" },
-  { name: "무협 복수극", tagline: "멸문된 문파의 유일한 생존자가 걷는 강호의 길" },
-  { name: "조선 기담 스릴러", tagline: "한양 도성 밤거리에 퍼지는 기묘한 소문과 진실" },
-  { name: "이세계 던전 탐험", tagline: "미지의 미궁 속에서 동료를 모아 전설을 쓰는 모험" },
-  { name: "해적과 저주받은 바다", tagline: "사라진 황금 섬을 향한 범선 위의 모험과 배신" },
-  { name: "재벌가 상속 전쟁", tagline: "화려한 저택 뒤편에서 벌어지는 치밀한 심리전" },
-  { name: "청춘 밴드 성장극", tagline: "폐부 직전 옥상 연습실에서 시작되는 뜨거운 여름" },
-  { name: "폐허 아포칼립스", tagline: "문명이 무너진 뒤 남겨진 사람들의 생존과 연대" },
-  { name: "성좌와 도서관", tagline: "쓰이지 않은 운명의 책을 복원하는 서기관의 여정" },
+export const GENERAL_CATEGORIES: string[] = [
+  "로맨스",
+  "로맨스 판타지",
+  "판타지",
+  "현대 판타지",
+  "무협",
+  "미스터리 · 추리",
+  "스릴러 · 호러",
+  "SF · 사이버펑크",
+  "현대 드라마",
+  "시대극 · 사극",
 ];
 
-export const ADULT_THEME_POOL: ThemeSuggestion[] = [
-  { name: "다크 로맨스 · 집착", tagline: "도망칠 수 없는 위험한 계약과 치명적인 유혹" },
-  { name: "블러드 고딕 호러", tagline: "핏빛 달 아래 저주받은 저택에서 벌어지는 잔혹극" },
-  { name: "하드보일드 범죄 느와르", tagline: "배신과 총성이 오가는 뒷골목 조직의 생존 싸움" },
-  { name: "금지된 궁정 스캔들", tagline: "권력과 욕망이 뒤엉킨 황실의 은밀한 밤" },
-  { name: "뱀파이어 현대 느와르", tagline: "붉은 와인잔 너머로 이어지는 영생자의 위험한 거래" },
-  { name: "피폐 다크 판타지", tagline: "구원 없는 전장에서 상처 입은 기사들의 처절한 서사" },
-  { name: "심리 스릴러 · 밀실", tagline: "비밀을 숨긴 채 갇힌 이들의 광기와 의심" },
-  { name: "퇴폐 사교계 드라마", tagline: "가면 무도회 뒤편에서 얽히는 치명적 욕망과 복수" },
-  { name: "악마와의 계약", tagline: "영혼을 대가로 소원을 이루려는 위험한 거래" },
-  { name: "무법지대 용병전", tagline: "피와 화약 냄새가 가시지 않는 국경의 냉혹한 싸움" },
-  { name: "감금 · 역전 스릴러", tagline: "포식자와 사냥감의 위치가 뒤바뀌는 숨 막히는 대치" },
-  { name: "금기의 신전과 이단", tagline: "타락한 성직자와 이단 심문관의 위태로운 대립" },
+export const ADULT_CATEGORIES: string[] = [
+  "성인 로맨스",
+  "다크 로맨스 · 집착",
+  "19+ 로맨스 판타지",
+  "피폐 판타지",
+  "느와르 · 범죄",
+  "궁정 스캔들",
+  "심리 스릴러",
+  "블러드 · 호러",
+  "오컬트 · 퇴마",
+  "하드보일드 SF",
 ];
 
 export const ART_STYLE_PRESETS = [

@@ -27,6 +27,11 @@ import {
   type WorkFormat,
 } from "../types";
 import { toAssetUrl } from "../api";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface WorkStudioProps {
   book: Book;
@@ -180,9 +185,10 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
               />
               {caption && (
                 <figcaption
-                  className={`mt-2 text-[12px] ${
+                  className={cn(
+                    "mt-2 text-[12px]",
                     isParchment ? "text-[#6E6357]" : "text-zinc-500"
-                  }`}
+                  )}
                 >
                   {caption}
                 </figcaption>
@@ -201,20 +207,22 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
       {/* Left Works List */}
       <aside className="w-[232px] shrink-0 border-r border-white/[0.07] bg-[#121214] flex flex-col">
         <div className="p-3 border-b border-white/[0.06]">
-          <button
+          <Button
+            size="sm"
+            variant="secondary"
             onClick={() => setCreatingNew(true)}
-            className="w-full h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.13] text-zinc-100 font-medium text-[12px] flex items-center justify-center gap-1.5 transition cursor-pointer"
+            className="w-full"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>새 작품으로 엮기</span>
-          </button>
+          </Button>
         </div>
 
         <div className="px-3.5 pt-3 pb-1.5 text-[11px] font-medium text-zinc-500">
           완성된 작품 · {works.length}
         </div>
 
-        <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
+        <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-0.5">
           {works.map((work) => {
             const active = !creatingNew && selectedWorkId === work.id;
             return (
@@ -224,11 +232,12 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                   setSelectedWorkId(work.id);
                   setCreatingNew(false);
                 }}
-                className={`group p-2.5 rounded-lg transition cursor-pointer ${
+                className={cn(
+                  "group p-2.5 rounded-lg transition cursor-pointer",
                   active
                     ? "bg-white/[0.09] text-white"
                     : "text-zinc-300 hover:bg-white/[0.04]"
-                }`}
+                )}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -242,16 +251,18 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                       {new Date(work.updatedAt).toLocaleDateString("ko-KR")}
                     </div>
                   </div>
-                  <button
+                  <Button
+                    size="icon-xs"
+                    variant="destructive-ghost"
                     onClick={(e) => {
                       e.stopPropagation();
                       void onDeleteWork(work.id);
                     }}
                     title="작품 삭제"
-                    className="opacity-0 group-hover:opacity-100 p-1 rounded text-zinc-500 hover:text-rose-400 cursor-pointer"
+                    className="opacity-0 group-hover:opacity-100"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  </Button>
                 </div>
               </div>
             );
@@ -313,12 +324,12 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                 <label className="block text-[12px] font-medium text-zinc-300 mb-1.5">
                   작품 제목
                 </label>
-                <input
+                <Input
                   type="text"
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder={`${book.title}`}
-                  className="w-full h-9 px-3.5 rounded-lg bg-[#151518] border border-white/[0.09] text-[13px] text-zinc-100 focus:outline-none focus:border-zinc-400"
+                  className="bg-[#151518]"
                 />
               </div>
 
@@ -334,11 +345,12 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                         key={fmt.id}
                         type="button"
                         onClick={() => setSelectedFormat(fmt.id)}
-                        className={`text-left p-3 rounded-lg border transition cursor-pointer ${
+                        className={cn(
+                          "text-left p-3 rounded-lg border transition cursor-pointer",
                           active
                             ? "bg-white/[0.1] border-white/[0.28] text-white"
                             : "bg-[#151518] border-white/[0.06] text-zinc-300 hover:border-white/[0.15]"
-                        }`}
+                        )}
                       >
                         <div className="text-[13px] font-semibold">{fmt.label}</div>
                         <p className="text-[11px] text-zinc-400 mt-1 leading-snug">
@@ -354,33 +366,29 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                 <label className="block text-[12px] font-medium text-zinc-300 mb-1.5">
                   추가로 원하는 스타일 (선택)
                 </label>
-                <textarea
+                <Textarea
                   rows={2}
                   value={customInstruction}
                   onChange={(e) => setCustomInstruction(e.target.value)}
                   placeholder="예: 1인칭 시점으로 서술하고, 마지막에는 여운이 남는 에필로그를 넣어 주세요."
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#151518] border border-white/[0.09] text-[12.5px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-400 resize-y leading-relaxed"
+                  className="bg-[#151518] text-[12.5px]"
                 />
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-1">
                 {works.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setCreatingNew(false)}
-                    className="h-9 px-3.5 rounded-lg text-[12px] text-zinc-400 hover:text-zinc-100 cursor-pointer"
-                  >
+                  <Button variant="ghost" onClick={() => setCreatingNew(false)}>
                     기존 작품 보기
-                  </button>
+                  </Button>
                 )}
-                <button
+                <Button
                   type="submit"
                   disabled={isTransforming || messageCount === 0}
-                  className="h-9 px-5 rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-35 text-zinc-950 font-semibold text-[13px] flex items-center gap-1.5 transition cursor-pointer"
+                  className="px-5"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>작품 완성하기</span>
-                </button>
+                </Button>
               </div>
             </form>
           </div>
@@ -389,37 +397,30 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
             {/* Compact Reader / Editor Toolbar */}
             <div className="px-5 h-11 border-b border-white/[0.06] bg-[#121214] flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2">
-                <div className="inline-flex rounded-lg bg-[#1A1A1E] p-0.5 border border-white/[0.06]">
-                  <button
-                    onClick={() => setViewMode("reader")}
-                    className={`px-2.5 h-6 rounded-md text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                      viewMode === "reader"
-                        ? "bg-white/[0.12] text-white"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <Eye className="w-3 h-3" />
-                    <span>읽기</span>
-                  </button>
-                  <button
-                    onClick={() => setViewMode("editor")}
-                    className={`px-2.5 h-6 rounded-md text-[11.5px] font-medium flex items-center gap-1 transition cursor-pointer ${
-                      viewMode === "editor"
-                        ? "bg-white/[0.12] text-white"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <Edit3 className="w-3 h-3" />
-                    <span>편집</span>
-                  </button>
-                </div>
+                <Tabs
+                  value={viewMode}
+                  onValueChange={(v) => setViewMode(v as "reader" | "editor")}
+                >
+                  <TabsList>
+                    <TabsTrigger value="reader" className="h-6 px-2.5 text-[11.5px]">
+                      <Eye className="w-3 h-3" />
+                      <span>읽기</span>
+                    </TabsTrigger>
+                    <TabsTrigger value="editor" className="h-6 px-2.5 text-[11.5px]">
+                      <Edit3 className="w-3 h-3" />
+                      <span>편집</span>
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
 
                 {viewMode === "reader" && (
-                  <button
+                  <Button
+                    size="xs"
+                    variant="secondary"
                     onClick={() =>
                       setPaperMode((m) => (m === "parchment" ? "dark" : "parchment"))
                     }
-                    className="h-7 px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-[11.5px] text-zinc-300 flex items-center gap-1.5 cursor-pointer"
+                    className="h-7 px-2.5"
                   >
                     {paperMode === "parchment" ? (
                       <>
@@ -432,36 +433,41 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                         <span>종이책 배경</span>
                       </>
                     )}
-                  </button>
+                  </Button>
                 )}
 
                 {viewMode === "editor" && (
-                  <button
+                  <Button
+                    size="xs"
                     onClick={() => void handleSaveEditor()}
                     disabled={savingEdit}
-                    className="h-7 px-3 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-[11.5px] flex items-center gap-1 cursor-pointer"
+                    className="h-7 px-3"
                   >
                     <Save className="w-3 h-3" />
                     <span>{savingEdit ? "저장 중..." : "저장"}</span>
-                  </button>
+                  </Button>
                 )}
               </div>
 
               <div className="flex items-center gap-1.5">
-                <button
+                <Button
+                  size="xs"
+                  variant="secondary"
                   onClick={() => void handleExport("html")}
-                  className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[11.5px] text-zinc-200 flex items-center gap-1.5 transition cursor-pointer"
+                  className="h-7 px-2.5"
                 >
                   <FileCode2 className="w-3.5 h-3.5 text-amber-300" />
                   <span>전자책으로 저장</span>
-                </button>
-                <button
+                </Button>
+                <Button
+                  size="xs"
+                  variant="secondary"
                   onClick={() => void handleExport("markdown")}
-                  className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-[11.5px] text-zinc-200 flex items-center gap-1.5 transition cursor-pointer"
+                  className="h-7 px-2.5"
                 >
                   <FileText className="w-3.5 h-3.5 text-amber-300" />
                   <span>문서+삽화 폴더</span>
-                </button>
+                </Button>
               </div>
             </div>
 
@@ -470,45 +476,54 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                 <div className="flex items-center gap-2 text-emerald-200 min-w-0">
                   <Download className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">
-                    저장 완료: <strong className="font-normal text-emerald-100">{lastExport.filePath}</strong>
+                    저장 완료:{" "}
+                    <strong className="font-normal text-emerald-100">
+                      {lastExport.filePath}
+                    </strong>
                   </span>
                 </div>
-                <button
+                <Button
+                  size="xs"
+                  variant="secondary"
                   onClick={() => void onOpenInExplorer(lastExport.filePath)}
-                  className="px-2.5 py-1 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 text-[11px] text-emerald-100 flex items-center gap-1 shrink-0 cursor-pointer"
+                  className="bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/30 text-emerald-100 shrink-0"
                 >
                   <FolderOpen className="w-3 h-3" />
                   <span>폴더 열기</span>
-                </button>
+                </Button>
               </div>
             )}
 
             {viewMode === "reader" ? (
               <div
-                className={`flex-1 overflow-y-auto px-6 py-8 transition-colors ${
+                className={cn(
+                  "flex-1 overflow-y-auto px-6 py-8 transition-colors",
                   paperMode === "parchment" ? "bg-[#ECE5D8]" : "bg-[#0F0F11]"
-                }`}
+                )}
               >
                 <article
-                  className={`max-w-[700px] mx-auto rounded-xl px-9 py-10 shadow-xl border ${
+                  className={cn(
+                    "max-w-[700px] mx-auto rounded-xl px-9 py-10 shadow-xl border",
                     paperMode === "parchment"
                       ? "bg-[#FAF7F0] text-[#221E1A] border-[#E3DAC8] parchment-prose"
                       : "bg-[#151518] text-zinc-100 border-white/[0.07]"
-                  }`}
+                  )}
                 >
                   <header
-                    className={`text-center pb-7 mb-8 border-b ${
+                    className={cn(
+                      "text-center pb-7 mb-8 border-b",
                       paperMode === "parchment"
                         ? "border-[#E6DEC9]"
                         : "border-white/[0.08]"
-                    }`}
+                    )}
                   >
                     <div
-                      className={`text-[11px] tracking-[0.14em] mb-2 font-medium ${
+                      className={cn(
+                        "text-[11px] tracking-[0.14em] mb-2 font-medium",
                         paperMode === "parchment"
                           ? "text-[#8F571B]"
                           : "text-amber-300/80"
-                      }`}
+                      )}
                     >
                       {book.isAdult ? "[19+] " : ""}
                       {book.genre} · {formatLabel(selectedWork.format)}
@@ -517,11 +532,12 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                       {selectedWork.title}
                     </h1>
                     <p
-                      className={`text-[12.5px] mt-1.5 ${
+                      className={cn(
+                        "text-[12.5px] mt-1.5",
                         paperMode === "parchment"
                           ? "text-[#7A6F62]"
                           : "text-zinc-500"
-                      }`}
+                      )}
                     >
                       {book.title}
                     </p>
@@ -535,11 +551,12 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                   </div>
 
                   <footer
-                    className={`mt-10 pt-5 border-t text-center text-[11px] flex items-center justify-center gap-1.5 ${
+                    className={cn(
+                      "mt-10 pt-5 border-t text-center text-[11px] flex items-center justify-center gap-1.5",
                       paperMode === "parchment"
                         ? "border-[#E6DEC9] text-[#8A7E70]"
                         : "border-white/[0.07] text-zinc-600"
-                    }`}
+                    )}
                   >
                     <BookOpen className="w-3 h-3" />
                     <span>StoryChat</span>
@@ -548,11 +565,11 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
               </div>
             ) : (
               <div className="flex-1 min-h-0 flex flex-col p-5 gap-3 overflow-hidden">
-                <input
+                <Input
                   type="text"
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
-                  className="h-10 px-3.5 rounded-lg bg-[#151518] border border-white/[0.09] text-[15px] font-semibold text-zinc-100 focus:outline-none focus:border-zinc-400"
+                  className="h-10 bg-[#151518] text-[15px] font-semibold"
                 />
 
                 {images.length > 0 && (
@@ -562,22 +579,23 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                       <span>삽화 넣기:</span>
                     </span>
                     {images.map((img) => (
-                      <button
+                      <Button
                         key={img.id}
-                        type="button"
+                        size="xs"
+                        variant="outline"
                         onClick={() => insertImageMarkdown(img)}
-                        className="px-2.5 py-1 rounded-md bg-[#1A1A1E] hover:bg-white/[0.1] border border-white/[0.07] text-[11px] text-zinc-300 shrink-0 cursor-pointer"
+                        className="shrink-0"
                       >
                         + {img.sceneTitle || "삽화"}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 )}
 
-                <textarea
+                <Textarea
                   value={editMarkdown}
                   onChange={(e) => setEditMarkdown(e.target.value)}
-                  className="flex-1 w-full p-4 rounded-xl bg-[#141417] border border-white/[0.08] text-[13.5px] text-zinc-200 leading-relaxed focus:outline-none focus:border-zinc-400 resize-none"
+                  className="flex-1 p-4 rounded-xl bg-[#141417] text-[13.5px] text-zinc-200 resize-none"
                 />
               </div>
             )}

@@ -3,9 +3,18 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 const host = process.env.TAURI_DEV_HOST;
+const srcDir = decodeURIComponent(new URL("./src", import.meta.url).pathname).replace(
+  /^\/([A-Za-z]:)/,
+  "$1"
+);
 
 export default defineConfig(async () => ({
   plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: {
+      "@": srcDir,
+    },
+  },
   clearScreen: false,
   server: {
     port: 1420,

@@ -1,6 +1,6 @@
 use crate::models::{
-    AppSettings, Book, CreateBookInput, LibraryImage, Message, SaveSettingsInput, UpdateBookInput,
-    Work,
+    AppSettings, Book, CharacterProfile, CreateBookInput, LibraryImage, Message, SaveSettingsInput,
+    StudioImage, UpdateBookInput, UpsertCharacterInput, Work,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -40,6 +40,10 @@ impl Database {
                 narrator_tone TEXT NOT NULL DEFAULT '몰입감 있고 서정적인 인터랙티브 스토리텔링',
                 auto_image INTEGER NOT NULL DEFAULT 1,
                 is_adult INTEGER NOT NULL DEFAULT 0,
+                image_provider TEXT,
+                image_model TEXT,
+                chat_provider TEXT,
+                chat_model TEXT,
                 agy_conversation_id TEXT,
                 agy_model TEXT,
                 cover_image_id TEXT,
@@ -101,13 +105,51 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS studio_images (
+                id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                negative_prompt TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'agy',
+                model_name TEXT NOT NULL DEFAULT '',
+                width INTEGER NOT NULL DEFAULT 768,
+                height INTEGER NOT NULL DEFAULT 1024,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS book_characters (
+                id TEXT PRIMARY KEY,
+                book_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                gender TEXT NOT NULL DEFAULT '',
+                role_summary TEXT NOT NULL DEFAULT '',
+                visual_design TEXT NOT NULL DEFAULT '',
+                seed INTEGER NOT NULL DEFAULT 0,
+                lock_design INTEGER NOT NULL DEFAULT 1,
+                avatar_image_path TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_book_characters_book
+                ON book_characters(book_id, created_at);
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
 
-        // Lightweight migration for existing databases created before is_adult was added
+        // Lightweight migrations for existing databases
         let _ = conn.execute(
             "ALTER TABLE books ADD COLUMN is_adult INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE books ADD COLUMN image_provider TEXT", []);
+        let _ = conn.execute("ALTER TABLE books ADD COLUMN image_model TEXT", []);
+        let _ = conn.execute("ALTER TABLE books ADD COLUMN chat_provider TEXT", []);
+        let _ = conn.execute("ALTER TABLE books ADD COLUMN chat_model TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE book_characters ADD COLUMN gender TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -132,6 +174,20 @@ impl Database {
         Ok(dir)
     }
 
+    pub fn book_characters_dir(&self, book_id: &str) -> Result<PathBuf, String> {
+        let dir = self.book_dir(book_id).join("characters");
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create book characters dir: {e}"))?;
+        Ok(dir)
+    }
+
+    pub fn studio_images_dir(&self) -> Result<PathBuf, String> {
+        let dir = self.data_dir.join("studio_images");
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create studio images dir: {e}"))?;
+        Ok(dir)
+    }
+
     pub fn get_settings(&self) -> Result<AppSettings, String> {
         let get_val = |key: &str, default: &str| -> String {
             self.conn
@@ -149,6 +205,11 @@ impl Database {
             default_model: get_val("default_model", ""),
             default_effort: get_val("default_effort", "medium"),
             data_dir: self.data_dir.to_string_lossy().to_string(),
+            chat_provider: get_val("chat_provider", "agy"),
+            llm_base_url: get_val("llm_base_url", "http://127.0.0.1:11434/v1"),
+            llm_api_key: get_val("llm_api_key", ""),
+            llm_model: get_val("llm_model", ""),
+            llm_temperature: get_val("llm_temperature", "0.85").parse().unwrap_or(0.85),
             image_provider: get_val("image_provider", "agy"),
             comfyui_url: get_val("comfyui_url", "http://127.0.0.1:8188"),
             comfyui_checkpoint: get_val("comfyui_checkpoint", ""),
@@ -169,6 +230,45 @@ impl Database {
             ("agy_path", input.agy_path.trim().to_string()),
             ("default_model", input.default_model.trim().to_string()),
             ("default_effort", input.default_effort.trim().to_string()),
+            (
+                "chat_provider",
+                input
+                    .chat_provider
+                    .unwrap_or(current.chat_provider)
+                    .trim()
+                    .to_string(),
+            ),
+            (
+                "llm_base_url",
+                input
+                    .llm_base_url
+                    .unwrap_or(current.llm_base_url)
+                    .trim()
+                    .to_string(),
+            ),
+            (
+                "llm_api_key",
+                input
+                    .llm_api_key
+                    .unwrap_or(current.llm_api_key)
+                    .trim()
+                    .to_string(),
+            ),
+            (
+                "llm_model",
+                input
+                    .llm_model
+                    .unwrap_or(current.llm_model)
+                    .trim()
+                    .to_string(),
+            ),
+            (
+                "llm_temperature",
+                format!(
+                    "{:.2}",
+                    input.llm_temperature.unwrap_or(current.llm_temperature)
+                ),
+            ),
             (
                 "image_provider",
                 input
@@ -241,7 +341,9 @@ impl Database {
                 "
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
-                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.agy_conversation_id,
+                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult,
+                    b.image_provider, b.image_model, b.chat_provider, b.chat_model,
+                    b.agy_conversation_id,
                     b.agy_model, b.cover_image_id,
                     (SELECT file_path FROM images WHERE id = b.cover_image_id) AS cover_image_path,
                     (SELECT COUNT(*) FROM messages WHERE book_id = b.id) AS message_count,
@@ -267,15 +369,19 @@ impl Database {
                     narrator_tone: row.get(7)?,
                     auto_image: row.get::<_, i64>(8)? != 0,
                     is_adult: row.get::<_, i64>(9)? != 0,
-                    agy_conversation_id: row.get(10)?,
-                    agy_model: row.get(11)?,
-                    cover_image_id: row.get(12)?,
-                    cover_image_path: row.get(13)?,
-                    message_count: row.get(14)?,
-                    image_count: row.get(15)?,
-                    work_count: row.get(16)?,
-                    created_at: row.get(17)?,
-                    updated_at: row.get(18)?,
+                    image_provider: row.get(10)?,
+                    image_model: row.get(11)?,
+                    chat_provider: row.get(12)?,
+                    chat_model: row.get(13)?,
+                    agy_conversation_id: row.get(14)?,
+                    agy_model: row.get(15)?,
+                    cover_image_id: row.get(16)?,
+                    cover_image_path: row.get(17)?,
+                    message_count: row.get(18)?,
+                    image_count: row.get(19)?,
+                    work_count: row.get(20)?,
+                    created_at: row.get(21)?,
+                    updated_at: row.get(22)?,
                 })
             })
             .map_err(|e| format!("Failed to query books: {e}"))?;
@@ -293,7 +399,9 @@ impl Database {
                 "
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
-                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.agy_conversation_id,
+                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult,
+                    b.image_provider, b.image_model, b.chat_provider, b.chat_model,
+                    b.agy_conversation_id,
                     b.agy_model, b.cover_image_id,
                     (SELECT file_path FROM images WHERE id = b.cover_image_id) AS cover_image_path,
                     (SELECT COUNT(*) FROM messages WHERE book_id = b.id) AS message_count,
@@ -316,15 +424,19 @@ impl Database {
                         narrator_tone: row.get(7)?,
                         auto_image: row.get::<_, i64>(8)? != 0,
                         is_adult: row.get::<_, i64>(9)? != 0,
-                        agy_conversation_id: row.get(10)?,
-                        agy_model: row.get(11)?,
-                        cover_image_id: row.get(12)?,
-                        cover_image_path: row.get(13)?,
-                        message_count: row.get(14)?,
-                        image_count: row.get(15)?,
-                        work_count: row.get(16)?,
-                        created_at: row.get(17)?,
-                        updated_at: row.get(18)?,
+                        image_provider: row.get(10)?,
+                        image_model: row.get(11)?,
+                        chat_provider: row.get(12)?,
+                        chat_model: row.get(13)?,
+                        agy_conversation_id: row.get(14)?,
+                        agy_model: row.get(15)?,
+                        cover_image_id: row.get(16)?,
+                        cover_image_path: row.get(17)?,
+                        message_count: row.get(18)?,
+                        image_count: row.get(19)?,
+                        work_count: row.get(20)?,
+                        created_at: row.get(21)?,
+                        updated_at: row.get(22)?,
                     })
                 },
             )
@@ -341,13 +453,19 @@ impl Database {
             .unwrap_or_else(|| "몰입감 있고 서정적인 인터랙티브 스토리텔링".to_string());
         let auto_image = if input.auto_image.unwrap_or(true) { 1 } else { 0 };
         let is_adult = if input.is_adult.unwrap_or(false) { 1 } else { 0 };
+        let image_provider = input.image_provider.filter(|s| !s.trim().is_empty());
+        let image_model = input.image_model.filter(|s| !s.trim().is_empty());
+        let chat_provider = input.chat_provider.filter(|s| !s.trim().is_empty());
+        let chat_model = input.chat_model.filter(|s| !s.trim().is_empty());
 
         self.conn
             .execute(
                 "INSERT INTO books (
                     id, title, subtitle, genre, concept, characters,
-                    art_style, narrator_tone, auto_image, is_adult, agy_model, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    art_style, narrator_tone, auto_image, is_adult,
+                    image_provider, image_model, chat_provider, chat_model,
+                    agy_model, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     id,
                     input.title.trim(),
@@ -359,6 +477,10 @@ impl Database {
                     narrator_tone.trim(),
                     auto_image,
                     is_adult,
+                    image_provider,
+                    image_model,
+                    chat_provider,
+                    chat_model,
                     input.agy_model.filter(|m| !m.trim().is_empty()),
                     now,
                     now
@@ -368,8 +490,13 @@ impl Database {
 
         let _ = self.book_images_dir(&id)?;
         let _ = self.book_exports_dir(&id)?;
+        let _ = self.book_characters_dir(&id)?;
 
-        self.get_book(&id)
+        let created = self.get_book(&id)?;
+        if !created.characters.trim().is_empty() {
+            let _ = self.sync_characters_from_book_text(&id, &created.characters);
+        }
+        Ok(created)
     }
 
     pub fn update_book(&self, input: UpdateBookInput) -> Result<Book, String> {
@@ -380,6 +507,7 @@ impl Database {
         let subtitle = input.subtitle.unwrap_or(current.subtitle);
         let genre = input.genre.unwrap_or(current.genre);
         let concept = input.concept.unwrap_or(current.concept);
+        let characters_updated = input.characters.is_some();
         let characters = input.characters.unwrap_or(current.characters);
         let art_style = input.art_style.unwrap_or(current.art_style);
         let narrator_tone = input.narrator_tone.unwrap_or(current.narrator_tone);
@@ -393,6 +521,26 @@ impl Database {
         } else {
             0
         };
+        let image_provider = match input.image_provider {
+            Some(p) if !p.trim().is_empty() => Some(p),
+            Some(_) => None,
+            None => current.image_provider,
+        };
+        let image_model = match input.image_model {
+            Some(m) if !m.trim().is_empty() => Some(m),
+            Some(_) => None,
+            None => current.image_model,
+        };
+        let chat_provider = match input.chat_provider {
+            Some(p) if !p.trim().is_empty() => Some(p),
+            Some(_) => None,
+            None => current.chat_provider,
+        };
+        let chat_model = match input.chat_model {
+            Some(m) if !m.trim().is_empty() => Some(m),
+            Some(_) => None,
+            None => current.chat_model,
+        };
         let agy_model = match input.agy_model {
             Some(m) if !m.trim().is_empty() => Some(m),
             Some(_) => None,
@@ -404,9 +552,10 @@ impl Database {
             .execute(
                 "UPDATE books SET
                     title = ?1, subtitle = ?2, genre = ?3, concept = ?4, characters = ?5,
-                    art_style = ?6, narrator_tone = ?7, auto_image = ?8, is_adult = ?9, agy_model = ?10,
-                    cover_image_id = ?11, updated_at = ?12
-                 WHERE id = ?13",
+                    art_style = ?6, narrator_tone = ?7, auto_image = ?8, is_adult = ?9,
+                    image_provider = ?10, image_model = ?11, chat_provider = ?12, chat_model = ?13,
+                    agy_model = ?14, cover_image_id = ?15, updated_at = ?16
+                 WHERE id = ?17",
                 params![
                     title,
                     subtitle,
@@ -417,6 +566,10 @@ impl Database {
                     narrator_tone,
                     auto_image,
                     is_adult,
+                    image_provider,
+                    image_model,
+                    chat_provider,
+                    chat_model,
                     agy_model,
                     cover_image_id,
                     now,
@@ -425,7 +578,11 @@ impl Database {
             )
             .map_err(|e| format!("Failed to update book: {e}"))?;
 
-        self.get_book(&input.id)
+        let updated = self.get_book(&input.id)?;
+        if characters_updated && !updated.characters.trim().is_empty() {
+            let _ = self.sync_characters_from_book_text(&input.id, &updated.characters);
+        }
+        Ok(updated)
     }
 
     pub fn set_book_conversation_id(
@@ -854,6 +1011,497 @@ impl Database {
         self.conn
             .execute("DELETE FROM works WHERE id = ?1", [work_id])
             .map_err(|e| format!("Failed to delete work: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_studio_images(&self) -> Result<Vec<StudioImage>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, created_at
+                 FROM studio_images
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| format!("Failed to prepare list_studio_images: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(StudioImage {
+                    id: row.get(0)?,
+                    file_path: row.get(1)?,
+                    prompt: row.get(2)?,
+                    negative_prompt: row.get(3)?,
+                    provider: row.get(4)?,
+                    model_name: row.get(5)?,
+                    width: row.get(6)?,
+                    height: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query studio_images: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("Row read error: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn insert_studio_image(
+        &self,
+        id: &str,
+        file_path: &str,
+        prompt: &str,
+        negative_prompt: &str,
+        provider: &str,
+        model_name: &str,
+        width: i64,
+        height: i64,
+    ) -> Result<StudioImage, String> {
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO studio_images (
+                    id, file_path, prompt, negative_prompt, provider, model_name, width, height, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    id,
+                    file_path,
+                    prompt,
+                    negative_prompt,
+                    provider,
+                    model_name,
+                    width,
+                    height,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed to insert studio image: {e}"))?;
+
+        Ok(StudioImage {
+            id: id.to_string(),
+            file_path: file_path.to_string(),
+            prompt: prompt.to_string(),
+            negative_prompt: negative_prompt.to_string(),
+            provider: provider.to_string(),
+            model_name: model_name.to_string(),
+            width,
+            height,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_studio_image(&self, image_id: &str) -> Result<(), String> {
+        let file_path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT file_path FROM studio_images WHERE id = ?1",
+                [image_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to find studio image: {e}"))?;
+
+        self.conn
+            .execute("DELETE FROM studio_images WHERE id = ?1", [image_id])
+            .map_err(|e| format!("Failed to delete studio image: {e}"))?;
+
+        if let Some(fp) = file_path {
+            let p = Path::new(&fp);
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn generate_random_seed() -> i64 {
+        let u = Uuid::new_v4();
+        let b = u.as_bytes();
+        // Keep positive 48-bit seed safe for JS numbers & SQLite INTEGER
+        let val = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0]);
+        ((val % 999_999_999_999) + 1) as i64
+    }
+
+    pub fn normalize_gender(raw: &str) -> String {
+        let lower = raw.trim().to_lowercase();
+        match lower.as_str() {
+            "female" | "f" | "woman" | "girl" | "여" | "여성" | "여자" => "female".to_string(),
+            "male" | "m" | "man" | "boy" | "남" | "남성" | "남자" => "male".to_string(),
+            "other" | "nonbinary" | "기타" | "중성" | "무성" => "other".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn parse_character_lines(raw: &str) -> Vec<(String, String, String)> {
+        let mut results: Vec<(String, String, String)> = Vec::new();
+        for line in raw.lines() {
+            let mut s = line.trim();
+            if s.is_empty() {
+                continue;
+            }
+            // Strip common list bullets / numbering
+            s = s.trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '·' | '▪' | ' '));
+            // Strip leading "1. " or "1) "
+            if let Some(rest) = s
+                .split_once(". ")
+                .filter(|(num, _)| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+                .map(|(_, r)| r)
+            {
+                s = rest.trim();
+            } else if let Some(rest) = s
+                .split_once(") ")
+                .filter(|(num, _)| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+                .map(|(_, r)| r)
+            {
+                s = rest.trim();
+            }
+
+            if s.is_empty() {
+                continue;
+            }
+
+            let (name_raw, role_part) = if let Some((n, r)) = s.split_once(':') {
+                (n.trim(), r.trim())
+            } else if let Some((n, r)) = s.split_once('：') {
+                (n.trim(), r.trim())
+            } else if let Some((n, r)) = s.split_once(" - ") {
+                (n.trim(), r.trim())
+            } else if let Some((n, r)) = s.split_once(" — ") {
+                (n.trim(), r.trim())
+            } else if let Some(open_idx) = s.find('(') {
+                let n = s[..open_idx].trim();
+                let inside = s[open_idx + 1..].trim().trim_end_matches(')').trim();
+                let maybe_gender = Self::normalize_gender(inside);
+                if !maybe_gender.is_empty() {
+                    (s.trim(), "")
+                } else {
+                    (n, inside)
+                }
+            } else {
+                (s.trim(), "")
+            };
+
+            // Extract optional gender tag in parentheses/brackets from name_raw: e.g. "엘레나 (여성)" or "카엘 [남성]"
+            let mut gender = String::new();
+            let mut name_candidate = name_raw.to_string();
+
+            for (open_ch, close_ch) in [('(', ')'), ('[', ']')] {
+                if let (Some(o), Some(c)) = (name_candidate.rfind(open_ch), name_candidate.rfind(close_ch)) {
+                    if c > o {
+                        let inside = name_candidate[o + 1..c].trim();
+                        let norm = Self::normalize_gender(inside);
+                        if !norm.is_empty() {
+                            gender = norm;
+                            name_candidate = format!(
+                                "{}{}",
+                                name_candidate[..o].trim(),
+                                name_candidate[c + 1..].trim()
+                            )
+                            .trim()
+                            .to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let clean_name = name_candidate
+                .trim_matches(|c: char| matches!(c, '*' | '_' | '"' | '\'' | '「' | '」' | '[' | ']'))
+                .trim();
+
+            if !clean_name.is_empty() && clean_name.chars().count() <= 32 {
+                if !results
+                    .iter()
+                    .any(|(existing, _, _)| existing.eq_ignore_ascii_case(clean_name))
+                {
+                    results.push((clean_name.to_string(), gender, role_part.to_string()));
+                }
+            }
+        }
+        results
+    }
+
+    pub fn sync_characters_from_book_text(
+        &self,
+        book_id: &str,
+        raw_characters: &str,
+    ) -> Result<Vec<CharacterProfile>, String> {
+        let parsed = Self::parse_character_lines(raw_characters);
+        let existing = self.list_characters_raw(book_id)?;
+
+        for (name, gender, role_summary) in parsed {
+            if let Some(found) = existing
+                .iter()
+                .find(|c| c.name.trim().eq_ignore_ascii_case(&name))
+            {
+                let next_gender = if !gender.is_empty() {
+                    gender
+                } else {
+                    found.gender.clone()
+                };
+                let next_role = if !role_summary.is_empty() {
+                    role_summary
+                } else {
+                    found.role_summary.clone()
+                };
+                if next_gender != found.gender || next_role != found.role_summary {
+                    let now = Utc::now().to_rfc3339();
+                    let _ = self.conn.execute(
+                        "UPDATE book_characters SET gender = ?1, role_summary = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![next_gender, next_role, now, found.id],
+                    );
+                }
+            } else {
+                let _ = self.upsert_character(UpsertCharacterInput {
+                    id: None,
+                    book_id: book_id.to_string(),
+                    name,
+                    gender: Some(gender),
+                    role_summary: Some(role_summary),
+                    visual_design: Some(String::new()),
+                    seed: None,
+                    lock_design: Some(true),
+                });
+            }
+        }
+
+        self.list_characters_raw(book_id)
+    }
+
+    fn list_characters_raw(&self, book_id: &str) -> Result<Vec<CharacterProfile>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, avatar_image_path, created_at, updated_at
+                 FROM book_characters
+                 WHERE book_id = ?1
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| format!("Failed to prepare list_characters: {e}"))?;
+
+        let rows = stmt
+            .query_map([book_id], |row| {
+                let lock_int: i64 = row.get(7)?;
+                Ok(CharacterProfile {
+                    id: row.get(0)?,
+                    book_id: row.get(1)?,
+                    name: row.get(2)?,
+                    gender: row.get(3)?,
+                    role_summary: row.get(4)?,
+                    visual_design: row.get(5)?,
+                    seed: row.get(6)?,
+                    lock_design: lock_int != 0,
+                    avatar_image_path: row.get(8)?,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query characters: {e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("Row read error: {e}"))?);
+        }
+        Ok(list)
+    }
+
+    pub fn list_characters(&self, book_id: &str) -> Result<Vec<CharacterProfile>, String> {
+        let existing = self.list_characters_raw(book_id)?;
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+        if let Ok(book) = self.get_book(book_id) {
+            if !book.characters.trim().is_empty() {
+                return self.sync_characters_from_book_text(book_id, &book.characters);
+            }
+        }
+        Ok(existing)
+    }
+
+    pub fn get_character(&self, character_id: &str) -> Result<CharacterProfile, String> {
+        self.conn
+            .query_row(
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, avatar_image_path, created_at, updated_at
+                 FROM book_characters
+                 WHERE id = ?1",
+                [character_id],
+                |row| {
+                    let lock_int: i64 = row.get(7)?;
+                    Ok(CharacterProfile {
+                        id: row.get(0)?,
+                        book_id: row.get(1)?,
+                        name: row.get(2)?,
+                        gender: row.get(3)?,
+                        role_summary: row.get(4)?,
+                        visual_design: row.get(5)?,
+                        seed: row.get(6)?,
+                        lock_design: lock_int != 0,
+                        avatar_image_path: row.get(8)?,
+                        created_at: row.get(9)?,
+                        updated_at: row.get(10)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("Character not found: {e}"))
+    }
+
+    pub fn upsert_character(&self, input: UpsertCharacterInput) -> Result<CharacterProfile, String> {
+        let clean_name = input.name.trim().to_string();
+        if clean_name.is_empty() {
+            return Err("등장인물 이름을 입력해 주세요.".to_string());
+        }
+        let now = Utc::now().to_rfc3339();
+
+        if let Some(existing_id) = input.id.filter(|s| !s.trim().is_empty()) {
+            let current = self.get_character(&existing_id)?;
+            let gender = match input.gender {
+                Some(g) => Self::normalize_gender(&g),
+                None => current.gender,
+            };
+            let role_summary = input
+                .role_summary
+                .unwrap_or(current.role_summary)
+                .trim()
+                .to_string();
+            let visual_design = input
+                .visual_design
+                .unwrap_or(current.visual_design)
+                .trim()
+                .to_string();
+            let seed = input
+                .seed
+                .filter(|&s| s > 0)
+                .unwrap_or_else(|| {
+                    if current.seed > 0 {
+                        current.seed
+                    } else {
+                        Self::generate_random_seed()
+                    }
+                });
+            let lock_int = if input.lock_design.unwrap_or(current.lock_design) {
+                1
+            } else {
+                0
+            };
+
+            self.conn
+                .execute(
+                    "UPDATE book_characters
+                     SET name = ?1, gender = ?2, role_summary = ?3, visual_design = ?4, seed = ?5, lock_design = ?6, updated_at = ?7
+                     WHERE id = ?8",
+                    params![
+                        clean_name,
+                        gender,
+                        role_summary,
+                        visual_design,
+                        seed,
+                        lock_int,
+                        now,
+                        existing_id
+                    ],
+                )
+                .map_err(|e| format!("Failed to update character: {e}"))?;
+
+            return self.get_character(&existing_id);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let gender = input
+            .gender
+            .as_deref()
+            .map(Self::normalize_gender)
+            .unwrap_or_default();
+        let role_summary = input.role_summary.unwrap_or_default().trim().to_string();
+        let visual_design = input.visual_design.unwrap_or_default().trim().to_string();
+        let seed = input
+            .seed
+            .filter(|&s| s > 0)
+            .unwrap_or_else(Self::generate_random_seed);
+        let lock_int = if input.lock_design.unwrap_or(true) { 1 } else { 0 };
+
+        self.conn
+            .execute(
+                "INSERT INTO book_characters (
+                    id, book_id, name, gender, role_summary, visual_design, seed, lock_design, avatar_image_path, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)",
+                params![
+                    id,
+                    input.book_id,
+                    clean_name,
+                    gender,
+                    role_summary,
+                    visual_design,
+                    seed,
+                    lock_int,
+                    now,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed to insert character: {e}"))?;
+
+        self.get_character(&id)
+    }
+
+    pub fn set_character_avatar(
+        &self,
+        character_id: &str,
+        avatar_path: &str,
+        visual_design: Option<&str>,
+        seed: Option<i64>,
+    ) -> Result<CharacterProfile, String> {
+        let current = self.get_character(character_id)?;
+        let old_path = current.avatar_image_path.clone();
+        let next_design = visual_design
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current.visual_design);
+        let next_seed = seed.filter(|&s| s > 0).unwrap_or(current.seed);
+        let now = Utc::now().to_rfc3339();
+
+        self.conn
+            .execute(
+                "UPDATE book_characters
+                 SET avatar_image_path = ?1, visual_design = ?2, seed = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![avatar_path, next_design, next_seed, now, character_id],
+            )
+            .map_err(|e| format!("Failed to update character avatar: {e}"))?;
+
+        if let Some(old) = old_path {
+            if old != avatar_path {
+                let p = Path::new(&old);
+                if p.exists() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+
+        self.get_character(character_id)
+    }
+
+    pub fn delete_character(&self, character_id: &str) -> Result<(), String> {
+        let old_path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT avatar_image_path FROM book_characters WHERE id = ?1",
+                [character_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to find character: {e}"))?
+            .flatten();
+
+        self.conn
+            .execute("DELETE FROM book_characters WHERE id = ?1", [character_id])
+            .map_err(|e| format!("Failed to delete character: {e}"))?;
+
+        if let Some(fp) = old_path {
+            let p = Path::new(&fp);
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
         Ok(())
     }
 }

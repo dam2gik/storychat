@@ -4,18 +4,28 @@ import type {
   AgyStatus,
   AppSettings,
   Book,
+  CharacterProfile,
   ChatStreamPayload,
   ChatTurnResult,
   ComfyUiStatus,
   CreateBookInput,
+  EngineInstallProgressPayload,
   ExportResult,
+  GenerateStudioImageInput,
   ImageProgressPayload,
   LibraryImage,
+  LlmStatus,
+  LocalArtEngineStatus,
   Message,
+  ModelDownloadProgressPayload,
   SaveSettingsInput,
   StoryIdea,
+  StudioImage,
   ThemeSuggestion,
   UpdateBookInput,
+  UpdateInfo,
+  UpdateProgressPayload,
+  UpsertCharacterInput,
   Work,
   WorkStreamPayload,
 } from "./types";
@@ -32,6 +42,27 @@ export function toAssetUrl(filePath: string | null | undefined): string | null {
 export const api = {
   checkAgyStatus: () => invoke<AgyStatus>("check_agy_status"),
   checkComfyUiStatus: (url: string) => invoke<ComfyUiStatus>("check_comfyui_status", { url }),
+  checkLlmStatus: (baseUrl: string, apiKey: string) =>
+    invoke<LlmStatus>("check_llm_status", { baseUrl, apiKey }),
+  getLocalArtEngineStatus: () => invoke<LocalArtEngineStatus>("get_local_art_engine_status"),
+  startLocalArtEngine: () => invoke<LocalArtEngineStatus>("start_local_art_engine"),
+  installLocalArtEngine: () => invoke<LocalArtEngineStatus>("install_local_art_engine"),
+  downloadComfyuiModel: (params: {
+    modelId: string;
+    downloadUrl: string;
+    fileName: string;
+    apiToken?: string | null;
+  }) =>
+    invoke<string>("download_comfyui_model", {
+      modelId: params.modelId,
+      downloadUrl: params.downloadUrl,
+      fileName: params.fileName,
+      apiToken: params.apiToken ?? null,
+    }),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  downloadAndInstallUpdate: (downloadUrl: string, assetName: string) =>
+    invoke<string>("download_and_install_update", { downloadUrl, assetName }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (input: SaveSettingsInput) =>
     invoke<AppSettings>("save_settings", { input }),
@@ -79,6 +110,31 @@ export const api = {
     }),
   deleteImage: (imageId: string) => invoke<void>("delete_image", { imageId }),
 
+  listCharacters: (bookId: string) =>
+    invoke<CharacterProfile[]>("list_characters", { bookId }),
+  upsertCharacter: (input: UpsertCharacterInput) =>
+    invoke<CharacterProfile>("upsert_character", { input }),
+  deleteCharacter: (characterId: string) =>
+    invoke<void>("delete_character", { characterId }),
+  generateCharacterDesign: (bookId: string, characterId: string) =>
+    invoke<CharacterProfile>("generate_character_design", { bookId, characterId }),
+  generateCharacterAvatar: (
+    bookId: string,
+    characterId: string,
+    randomizeSeed = false
+  ) =>
+    invoke<CharacterProfile>("generate_character_avatar", {
+      bookId,
+      characterId,
+      randomizeSeed,
+    }),
+
+  listStudioImages: () => invoke<StudioImage[]>("list_studio_images"),
+  generateStudioImage: (input: GenerateStudioImageInput) =>
+    invoke<StudioImage>("generate_studio_image", { input }),
+  deleteStudioImage: (imageId: string) =>
+    invoke<void>("delete_studio_image", { imageId }),
+
   listWorks: (bookId: string) => invoke<Work[]>("list_works", { bookId }),
   transformBookToWork: (params: {
     bookId: string;
@@ -99,4 +155,14 @@ export const api = {
     listen<WorkStreamPayload>("work-stream", (e) => cb(e.payload)),
   onImageProgress: (cb: (payload: ImageProgressPayload) => void): Promise<UnlistenFn> =>
     listen<ImageProgressPayload>("image-progress", (e) => cb(e.payload)),
+  onUpdateProgress: (cb: (payload: UpdateProgressPayload) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressPayload>("update-progress", (e) => cb(e.payload)),
+  onModelDownloadProgress: (
+    cb: (payload: ModelDownloadProgressPayload) => void
+  ): Promise<UnlistenFn> =>
+    listen<ModelDownloadProgressPayload>("model-download-progress", (e) => cb(e.payload)),
+  onEngineInstallProgress: (
+    cb: (payload: EngineInstallProgressPayload) => void
+  ): Promise<UnlistenFn> =>
+    listen<EngineInstallProgressPayload>("engine-install-progress", (e) => cb(e.payload)),
 };
