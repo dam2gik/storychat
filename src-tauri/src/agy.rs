@@ -1,0 +1,1233 @@
+use crate::models::{
+    AgyStatus, AppSettings, Book, ChatStreamPayload, ImageProgressPayload, LibraryImage, Message,
+    StoryIdea, ThemeSuggestion, WorkStreamPayload,
+};
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::SystemTime;
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn configure_cmd(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+pub async fn check_agy_status(agy_path: &str) -> AgyStatus {
+    let bin = if agy_path.trim().is_empty() {
+        "agy"
+    } else {
+        agy_path.trim()
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_cmd(&mut cmd);
+
+    match cmd.output().await {
+        Ok(out) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if combined.contains("agy") || out.status.success() {
+                AgyStatus {
+                    available: true,
+                    agy_path: bin.to_string(),
+                    message: "AI 작가와 삽화 엔진이 준비되었어요.".to_string(),
+                }
+            } else {
+                AgyStatus {
+                    available: false,
+                    agy_path: bin.to_string(),
+                    message: "AI 엔진 응답을 확인할 수 없어요. 설정을 확인해 주세요.".to_string(),
+                }
+            }
+        }
+        Err(_) => AgyStatus {
+            available: false,
+            agy_path: bin.to_string(),
+            message: "AI 엔진을 찾을 수 없어요. 설정에서 연결 상태를 확인해 주세요.".to_string(),
+        },
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StoryMeta {
+    #[serde(default)]
+    pub scene_title: Option<String>,
+    #[serde(default)]
+    pub mood: Option<String>,
+    #[serde(default)]
+    pub should_generate_image: bool,
+    #[serde(default)]
+    pub image_prompt: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+}
+
+pub struct AgyChatOutput {
+    pub narrative: String,
+    pub meta: StoryMeta,
+    pub conversation_id: Option<String>,
+}
+
+pub fn extract_story_meta(raw: &str) -> (String, StoryMeta) {
+    // Look for <!--STORYCHAT_META ... --> block
+    let re = Regex::new(r"(?s)<!--\s*STORYCHAT_META\s*(\{.*?\})\s*-->").unwrap();
+    if let Some(caps) = re.captures(raw) {
+        let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
+        let meta = serde_json::from_str::<StoryMeta>(json_str).unwrap_or_default();
+        let cleaned = re.replace_all(raw, "").trim().to_string();
+        return (cleaned, meta);
+    }
+
+    // Fallback: look for fenced ```storychat-meta ... ``` block
+    let fence_re = Regex::new(r"(?s)```storychat-meta\s*(\{.*?\})\s*```").unwrap();
+    if let Some(caps) = fence_re.captures(raw) {
+        let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
+        let meta = serde_json::from_str::<StoryMeta>(json_str).unwrap_or_default();
+        let cleaned = fence_re.replace_all(raw, "").trim().to_string();
+        return (cleaned, meta);
+    }
+
+    (raw.trim().to_string(), StoryMeta::default())
+}
+
+pub fn strip_partial_meta_for_display(text: &str) -> String {
+    if let Some(idx) = text.find("<!--STORYCHAT_META") {
+        return text[..idx].trim_end().to_string();
+    }
+    if let Some(idx) = text.find("<!-- STORYCHAT_META") {
+        return text[..idx].trim_end().to_string();
+    }
+    if let Some(idx) = text.find("```storychat-meta") {
+        return text[..idx].trim_end().to_string();
+    }
+    text.to_string()
+}
+
+pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_opening: bool) -> String {
+    let adult_image_rule = if book.is_adult {
+        "- 이 책은 19+ 성인 작품입니다. 이야기 전개와 image_prompt 모두 동화처럼 순화하지 말고, 작품성과 몰입감을 위해 다크 판타지·느와르·스릴러·성인 로맨스에 걸맞은 과감하고 강렬한 연출(상처, 혈흔, 어두운 잔혹미, 퇴폐적·관능적 긴장감, 거친 사실주의적 조명과 구도 등)을 예술적으로 생생하게 묘사하세요."
+    } else {
+        "- 전체 이용가 작품이므로 지나치게 잔인하거나 선정적인 묘사는 피하고 품격 있게 표현하세요."
+    };
+
+    let meta_contract = format!(
+        r#"
+응답의 맨 마지막 줄에는 반드시 아래 형식의 숨김 메타데이터 블록 1개를 정확히 덧붙이세요 (JSON 문법 준수, 줄바꿈 없이 한 줄 JSON):
+<!--STORYCHAT_META {{"scene_title":"현재 장면의 짧은 한국어 제목","mood":"장면 분위기 1~2단어","should_generate_image":true,"image_prompt":"Detailed English visual illustration prompt depicting this exact scene, characters, lighting, composition, matching the book art style, no text or watermarks","choices":["플레이어가 선택할 수 있는 행동 1","행동 2","행동 3"]}} -->
+
+규칙:
+- 이야기 본문은 한국어로 몰입감 있고 생생하게 서술하세요. (도구 호출이나 파일 작업은 절대 하지 마세요. 오직 이야기 텍스트와 메타데이터 블록만 출력하세요.)
+- **서술과 대사 분리 형식 (매우 중요)**:
+  1) 배경 묘사, 분위기, 인물의 행동 같은 서술은 일반 문단으로 작성하세요.
+  2) 캐릭터가 소리 내어 말하는 대사는 반드시 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 작성하세요. (예: `엘레나: "이 시계는 자정이 되면 거꾸로 돌아요."`)
+  3) 한 줄 안에 서술과 대사를 섞지 말고 줄바꿈으로 깔끔하게 구분하세요.
+- should_generate_image는 이야기가 시작되는 첫 장면, 새로운 장소/인물 등장, 극적인 사건/감정적 전환점일 때 true로 설정하고, 단순 짧은 대화가 같은 장소에서 이어질 때는 false로 설정하세요.
+- image_prompt는 should_generate_image가 false여도 사용자가 수동으로 그림을 생성할 수 있도록 항상 현재 장면을 묘사하는 풍부한 영어 프롬프트를 작성하세요.
+{adult_image_rule}
+- choices는 플레이어가 바로 클릭해 이어갈 수 있는 흥미로운 다음 행동·대사 3개를 서로 다른 분위기(적극적 행동 / 대화·감정 / 의외의 선택)로 간결하게 제안하세요.
+"#
+    );
+
+    if is_first_turn {
+        let user_directive = if is_opening {
+            "이야기의 매혹적인 첫 장면을 열어 주세요. 세계관과 분위기를 감각적으로 보여주고, 플레이어가 이야기에 뛰어들 수 있도록 상황을 제시해 주세요. (첫 장면이므로 should_generate_image는 반드시 true로 설정하세요.)".to_string()
+        } else {
+            format!("플레이어의 첫 행동/대사:\n{user_input}")
+        };
+
+        format!(
+            r#"당신은 인터랙티브 스토리북 '{title}'의 전속 스토리텔러이자 게임 마스터입니다.
+사용자와 대화를 주고받으며 살아있는 이야기를 함께 전개해 나갑니다.
+
+[Book 설정집]
+- 제목: {title}
+- 부제: {subtitle}
+- 장르: {genre}
+- 핵심 컨셉 및 세계관:
+{concept}
+- 주요 등장인물:
+{characters}
+- 일러스트 화풍: {art_style}
+- 서술 톤 & 문체: {narrator_tone}
+- 연령 등급: {rating_label}
+
+{meta_contract}
+
+{user_directive}"#,
+            title = book.title,
+            subtitle = if book.subtitle.is_empty() { "없음" } else { &book.subtitle },
+            genre = book.genre,
+            concept = book.concept,
+            characters = if book.characters.is_empty() {
+                "이야기 전개에 맞춰 자연스럽게 등장"
+            } else {
+                &book.characters
+            },
+            art_style = book.art_style,
+            narrator_tone = book.narrator_tone,
+            rating_label = if book.is_adult {
+                "19+ 성인 등급 (성숙한 주제, 강렬한 갈등·느와르·로맨스 감정선 허용)"
+            } else {
+                "전체 이용가"
+            },
+            meta_contract = meta_contract,
+            user_directive = user_directive
+        )
+    } else {
+        let rating_note = if book.is_adult {
+            "연령 등급: 19+ 성인 작품 (작품성을 위해 어둡고 강렬한 감정선·잔혹미·성숙한 연출 허용)"
+        } else {
+            "연령 등급: 전체 이용가"
+        };
+        format!(
+            r#"[플레이어의 행동/대사]
+{user_input}
+
+[진행 지침]
+이전 이야기의 흐름과 캐릭터, 세계관('{title}', 화풍: {art_style}, {rating_note})을 자연스럽게 이어서 응답하세요. 도구를 호출하지 말고 이야기 텍스트만 출력하세요.
+{meta_contract}"#,
+            user_input = user_input,
+            title = book.title,
+            art_style = book.art_style,
+            rating_note = rating_note,
+            meta_contract = meta_contract
+        )
+    }
+}
+
+pub async fn run_story_chat_turn(
+    app: &AppHandle,
+    settings: &AppSettings,
+    book: &Book,
+    prompt: &str,
+) -> Result<AgyChatOutput, String> {
+    let bin = if settings.agy_path.trim().is_empty() {
+        "agy"
+    } else {
+        settings.agy_path.trim()
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("-p")
+        .arg(prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--mode")
+        .arg("auto")
+        .arg("--disable-slash-commands")
+        .arg("--print-timeout")
+        .arg("180s");
+
+    if let Some(conv_id) = &book.agy_conversation_id {
+        if !conv_id.trim().is_empty() {
+            cmd.arg("--conversation").arg(conv_id.trim());
+        }
+    }
+
+    let model = book
+        .agy_model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            if settings.default_model.trim().is_empty() {
+                None
+            } else {
+                Some(settings.default_model.trim())
+            }
+        });
+    if let Some(m) = model {
+        cmd.arg("--model").arg(m);
+    }
+
+    if !settings.default_effort.trim().is_empty() {
+        cmd.arg("--effort").arg(settings.default_effort.trim());
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_cmd(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "AI 작가를 시작할 수 없어요. 설정에서 연결 상태를 확인해 주세요.".to_string())?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture agy stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture agy stderr".to_string())?;
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        buf
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut accumulated = String::new();
+    let mut conversation_id: Option<String> = book.agy_conversation_id.clone();
+    let mut final_response: Option<String> = None;
+
+    let _ = app.emit(
+        "chat-stream",
+        ChatStreamPayload {
+            book_id: book.id.clone(),
+            delta: String::new(),
+            full_text: String::new(),
+            status: "started".to_string(),
+        },
+    );
+
+    while let Ok(Some(line)) = reader.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let event_type = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        match event_type {
+            "init" => {
+                if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
+                    conversation_id = Some(cid.to_string());
+                }
+            }
+            "step_update" => {
+                if let Some(su) = val.get("step_update") {
+                    if let Some(cid) = su.get("conversation_id").and_then(|v| v.as_str()) {
+                        conversation_id = Some(cid.to_string());
+                    }
+                    let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                    if step_type == "agent_response" {
+                        if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
+                            accumulated.push_str(delta);
+                            let display_text = strip_partial_meta_for_display(&accumulated);
+                            let _ = app.emit(
+                                "chat-stream",
+                                ChatStreamPayload {
+                                    book_id: book.id.clone(),
+                                    delta: delta.to_string(),
+                                    full_text: display_text,
+                                    status: "streaming".to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            "result" => {
+                if let Some(res) = val.get("result") {
+                    if let Some(cid) = res.get("conversation_id").and_then(|v| v.as_str()) {
+                        conversation_id = Some(cid.to_string());
+                    }
+                    if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+                        final_response = Some(resp.to_string());
+                    }
+                    if let Some(status) = res.get("status").and_then(|v| v.as_str()) {
+                        if status != "SUCCESS" {
+                            let err_msg = res
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("응답을 생성하지 못했어요.");
+                            return Err(format!("이야기를 이어가는 중 문제가 생겼어요: {err_msg}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed waiting for agy CLI: {e}"))?;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    let raw_text = final_response
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(accumulated);
+
+    if !status.success() && raw_text.trim().is_empty() {
+        return Err(format!(
+            "이야기 응답이 잠시 중단되었어요. 다시 시도해 주세요. ({})",
+            stderr_text.trim()
+        ));
+    }
+
+    let (narrative, meta) = extract_story_meta(&raw_text);
+    let _ = app.emit(
+        "chat-stream",
+        ChatStreamPayload {
+            book_id: book.id.clone(),
+            delta: String::new(),
+            full_text: narrative.clone(),
+            status: "done".to_string(),
+        },
+    );
+
+    Ok(AgyChatOutput {
+        narrative,
+        meta,
+        conversation_id,
+    })
+}
+
+pub fn build_regenerate_prompt(book: &Book, last_user_input: Option<&str>) -> String {
+    let base_prompt = match last_user_input {
+        Some(u) if !u.trim().is_empty() => format!(
+            "방금 직전의 당신 응답을 완전히 새롭게 다시 써 주세요. 플레이어의 직전 행동/대사(\"{}\")에 대한 다른 시선·다른 대사·더 생생한 전개로 다시 응답해 주세요.",
+            u.trim()
+        ),
+        _ => "방금 직전의 첫 장면을 완전히 새로운 분위기와 다른 구도로 다시 열어 주세요.".to_string(),
+    };
+    build_chat_prompt(book, &base_prompt, false, false)
+}
+
+pub async fn generate_fresh_choices(
+    settings: &AppSettings,
+    book: &Book,
+    recent_messages: &[Message],
+    previous_choices: &[String],
+) -> Result<Vec<String>, String> {
+    let bin = if settings.agy_path.trim().is_empty() {
+        "agy"
+    } else {
+        settings.agy_path.trim()
+    };
+
+    let mut context = String::new();
+    let start = recent_messages.len().saturating_sub(5);
+    for m in &recent_messages[start..] {
+        let who = if m.role == "user" { "플레이어" } else { "스토리" };
+        context.push_str(&format!("[{}]\n{}\n\n", who, m.content));
+    }
+
+    let prev_list = if previous_choices.is_empty() {
+        "없음".to_string()
+    } else {
+        previous_choices.join(" / ")
+    };
+
+    let rating_hint = if book.is_adult {
+        "19+ 성인 작품 분위기에 어울리는 과감하고 긴장감 있는 선택지도 포함 가능합니다."
+    } else {
+        "작품 장르에 어울리는 흥미로운 선택지를 제안하세요."
+    };
+
+    let prompt = format!(
+        r#"인터랙티브 스토리 '{title}' ({genre})의 다음 전개 선택지 3개를 새로 추천해 주세요.
+{rating_hint}
+이전 추천 선택지({prev_list})와는 완전히 겹치지 않는 새로운 방향(1: 대담한 행동, 2: 감성적·날카로운 대사, 3: 예상 밖의 관찰이나 반전 행동)으로 작성하세요.
+
+[최근 이야기 흐름]
+{context}
+
+규칙:
+- 도구 호출 금지.
+- 반드시 순수 JSON 문자열 배열만 한 줄로 출력하세요. 다른 설명이나 마크다운 코드블록 금지.
+예시: ["선택지 1", "선택지 2", "선택지 3"]"#,
+        title = book.title,
+        genre = book.genre,
+        rating_hint = rating_hint,
+        prev_list = prev_list,
+        context = context
+    );
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("-p")
+        .arg(&prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--mode")
+        .arg("auto")
+        .arg("--disable-slash-commands")
+        .arg("--effort")
+        .arg("low")
+        .arg("--print-timeout")
+        .arg("60s");
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_cmd(&mut cmd);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|_| "추천 선택지를 새로 불러오지 못했어요.".to_string())?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let mut final_text = String::new();
+    for line in stdout_str.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if val.get("event").and_then(|v| v.as_str()) == Some("result") {
+                if let Some(resp) = val
+                    .get("result")
+                    .and_then(|r| r.get("response"))
+                    .and_then(|v| v.as_str())
+                {
+                    final_text = resp.to_string();
+                }
+            }
+        }
+    }
+
+    let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
+    let json_candidate = arr_re
+        .find(&final_text)
+        .map(|m| m.as_str())
+        .unwrap_or(final_text.trim());
+
+    let parsed: Vec<String> = serde_json::from_str(json_candidate)
+        .map_err(|_| "추천 선택지 형식을 읽지 못했어요. 다시 시도해 주세요.".to_string())?;
+
+    let cleaned: Vec<String> = parsed
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect();
+
+    if cleaned.is_empty() {
+        return Err("새로운 추천 선택지를 만들지 못했어요.".to_string());
+    }
+    Ok(cleaned)
+}
+
+async fn run_agy_json_prompt(settings: &AppSettings, prompt: &str) -> Result<String, String> {
+    let bin = if settings.agy_path.trim().is_empty() {
+        "agy"
+    } else {
+        settings.agy_path.trim()
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("-p")
+        .arg(prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--mode")
+        .arg("auto")
+        .arg("--disable-slash-commands")
+        .arg("--effort")
+        .arg("low")
+        .arg("--print-timeout")
+        .arg("90s");
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_cmd(&mut cmd);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|_| "AI 추천을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.".to_string())?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let mut final_text = String::new();
+    for line in stdout_str.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if val.get("event").and_then(|v| v.as_str()) == Some("result") {
+                if let Some(resp) = val
+                    .get("result")
+                    .and_then(|r| r.get("response"))
+                    .and_then(|v| v.as_str())
+                {
+                    final_text = resp.to_string();
+                }
+            }
+        }
+    }
+
+    if final_text.trim().is_empty() {
+        return Err("AI 응답이 비어 있어요. 다시 시도해 주세요.".to_string());
+    }
+    Ok(final_text)
+}
+
+pub async fn generate_random_themes(
+    settings: &AppSettings,
+    is_adult: bool,
+) -> Result<Vec<ThemeSuggestion>, String> {
+    let seed = Uuid::new_v4().to_string();
+    let mood_hint = if is_adult {
+        "19+ 성인 취향의 다크 로맨스, 퇴폐 판타지, 하드보일드 범죄 느와르, 위험한 궁정 스캔들, 심리 스릴러, 집착·금기 로맨스 등 강렬하고 매혹적인 성인 테마들을 포함해 주세요."
+    } else {
+        "판타지, SF, 로맨스, 미스터리, 동화, 현대 드라마, 무협, 스릴러 등 서로 겹치지 않는 매력적이고 참신한 테마들을 골고루 섞어 주세요."
+    };
+
+    let prompt = format!(
+        r#"인터랙티브 AI 스토리북에 쓰일 신선한 스토리 테마 6개를 랜덤으로 추천해 주세요. (랜덤 시드: {seed})
+{mood_hint}
+
+규칙:
+- 도구 호출 금지.
+- 반드시 순수 JSON 배열만 출력하세요. 마크다운 코드블록(```)이나 다른 설명 금지.
+- 각 항목은 {{"name":"짧고 매력적인 테마명 (4~12자)","tagline":"이 테마의 매력을 한 줄로 (15~32자)"}} 형식.
+- 한국어로 작성하세요."#,
+        seed = seed,
+        mood_hint = mood_hint
+    );
+
+    let raw = run_agy_json_prompt(settings, &prompt).await?;
+    let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
+    let json_candidate = arr_re
+        .find(&raw)
+        .map(|m| m.as_str())
+        .unwrap_or(raw.trim());
+
+    let parsed: Vec<ThemeSuggestion> = serde_json::from_str(json_candidate)
+        .map_err(|_| "추천 테마를 읽는 중 오류가 발생했어요. 다시 시도해 주세요.".to_string())?;
+
+    if parsed.is_empty() {
+        return Err("추천 테마를 만들지 못했어요.".to_string());
+    }
+    Ok(parsed.into_iter().take(6).collect())
+}
+
+pub async fn generate_story_ideas_for_theme(
+    settings: &AppSettings,
+    theme: &str,
+    is_adult: bool,
+) -> Result<Vec<StoryIdea>, String> {
+    let seed = Uuid::new_v4().to_string();
+    let rating_hint = if is_adult {
+        "19+ 성인 작품입니다. 강렬한 갈등, 치명적 로맨스, 어두운 욕망·배신·느와르적 긴장감 등 성숙하고 도발적인 전개와 입체적인 캐릭터 설정으로 작성하세요."
+    } else {
+        "몰입감 넘치고 상상력을 자극하는 신선한 세계관과 매력적인 캐릭터 설정으로 작성하세요."
+    };
+
+    let prompt = format!(
+        r#"사용자가 선택한 테마 「{theme}」를 바탕으로, 바로 플레이해 보고 싶어지는 서로 다른 인터랙티브 스토리 컨셉 3개를 랜덤으로 창작해 주세요. (랜덤 시드: {seed})
+{rating_hint}
+
+규칙:
+- 도구 호출 금지.
+- 반드시 순수 JSON 배열만 출력하세요. 마크다운 코드블록(```)이나 추가 설명 금지.
+- 각 객체는 정확히 아래 7개 키를 포함해야 합니다:
+  - "title": 매력적인 한국어 책 제목
+  - "subtitle": 호기심을 자극하는 한 줄 부제 (한국어)
+  - "genre": 장르명 (한국어, 예: 다크 로맨스 판타지)
+  - "concept": 세계관, 주인공의 입장, 이야기가 시작되는 결정적 사건을 생생하게 담은 3~4문장 (한국어)
+  - "characters": 주요 등장인물 2~3명 ("- 이름: 역할과 매력" 형식, 줄바꿈은 \n 사용)
+  - "artStyle": 이 이야기에 가장 어울리는 상세한 영어 일러스트 화풍 프롬프트 (예: High-end 2D Korean webtoon manhwa illustration, ...)
+  - "narratorTone": 이 이야기에 어울리는 문체 설명 (한국어)"#,
+        theme = theme.trim(),
+        seed = seed,
+        rating_hint = rating_hint
+    );
+
+    let raw = run_agy_json_prompt(settings, &prompt).await?;
+    let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
+    let json_candidate = arr_re
+        .find(&raw)
+        .map(|m| m.as_str())
+        .unwrap_or(raw.trim());
+
+    let parsed: Vec<StoryIdea> = serde_json::from_str(json_candidate)
+        .map_err(|_| "추천 스토리 구성을 읽는 중 오류가 발생했어요. 다시 시도해 주세요.".to_string())?;
+
+    if parsed.is_empty() {
+        return Err("추천 스토리를 만들지 못했어요.".to_string());
+    }
+    Ok(parsed.into_iter().take(3).collect())
+}
+
+fn find_image_paths_in_text(text: &str) -> Vec<PathBuf> {
+    let mut results = Vec::new();
+    // Windows absolute paths ending in image extension
+    let win_re = Regex::new(r#"[A-Za-z]:\\[^\r\n"'<>|*?\]]+\.(?:png|jpg|jpeg|webp)"#).unwrap();
+    for m in win_re.find_iter(text) {
+        let p = PathBuf::from(m.as_str().trim());
+        if p.exists() && p.is_file() {
+            results.push(p);
+        }
+    }
+    // Forward-slash Windows or Unix paths
+    let slash_re = Regex::new(r#"(?:[A-Za-z]:)?/[^\r\n"'<>|*?\]]+\.(?:png|jpg|jpeg|webp)"#).unwrap();
+    for m in slash_re.find_iter(text) {
+        let raw = m.as_str().trim().trim_start_matches("file:///");
+        let p = PathBuf::from(raw);
+        if p.exists() && p.is_file() && !results.contains(&p) {
+            results.push(p);
+        }
+    }
+    results
+}
+
+fn find_newest_image_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.exists() {
+        return None;
+    }
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+                            best = Some((modified, path));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub async fn generate_image_via_agy(
+    app: &AppHandle,
+    settings: &AppSettings,
+    book: &Book,
+    message_id: Option<&str>,
+    scene_prompt: &str,
+    dest_images_dir: &Path,
+) -> Result<(String, PathBuf), String> {
+    let bin = if settings.agy_path.trim().is_empty() {
+        "agy"
+    } else {
+        settings.agy_path.trim()
+    };
+
+    let _ = app.emit(
+        "image-progress",
+        ImageProgressPayload {
+            book_id: book.id.clone(),
+            message_id: message_id.map(|s| s.to_string()),
+            status: "generating".to_string(),
+            detail: "장면에 어울리는 삽화를 구상하고 있어요...".to_string(),
+        },
+    );
+
+    let rating_art_direction = if book.is_adult {
+        "Mature 19+ cinematic & literary fine-art illustration. Do NOT sanitize or soften the scene into a tame children's book look. For artistic depth and dramatic authenticity, boldly render gritty realism, dark noir/horror atmosphere, dramatic chiaroscuro, battle wounds, bloodstains, visceral tension, or mature sensual mood whenever described in the scene, using high-art cinema and graphic-novel composition."
+    } else {
+        "General audience storybook illustration with clean, expressive atmosphere."
+    };
+
+    let full_prompt = format!(
+        r#"Use generate_image (or the image-generator subagent) to create ONE high-quality cinematic story illustration for the book "{title}".
+
+Art style: {art_style}
+Book genre: {genre}
+Artistic rating & direction: {rating_art_direction}
+Scene description: {scene_prompt}
+
+Important constraints:
+- No text, no speech bubbles, no letters, no watermarks inside the image.
+- Rich lighting, expressive atmosphere, cohesive illustration composition matching the artistic direction above.
+- When the image is ready, reply with ONLY the exact absolute file path to the generated image file."#,
+        title = book.title,
+        art_style = book.art_style,
+        genre = book.genre,
+        rating_art_direction = rating_art_direction,
+        scene_prompt = scene_prompt
+    );
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("-p")
+        .arg(&full_prompt)
+        .arg("--add-dir")
+        .arg(dest_images_dir)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--mode")
+        .arg("auto")
+        .arg("--disable-slash-commands")
+        .arg("--effort")
+        .arg("low")
+        .arg("--print-timeout")
+        .arg("180s");
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_cmd(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "삽화 엔진을 시작할 수 없어요. 설정에서 연결 상태를 확인해 주세요.".to_string())?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture agy stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture agy stderr".to_string())?;
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        buf
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut conv_ids: Vec<String> = Vec::new();
+    let mut final_response = String::new();
+
+    while let Ok(Some(line)) = reader.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let event_type = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        match event_type {
+            "init" => {
+                if let Some(cid) = val.get("conversation_id").and_then(|v| v.as_str()) {
+                    conv_ids.push(cid.to_string());
+                }
+            }
+            "step_update" => {
+                if let Some(su) = val.get("step_update") {
+                    if let Some(cid) = su.get("conversation_id").and_then(|v| v.as_str()) {
+                        if !conv_ids.iter().any(|c| c == cid) {
+                            conv_ids.push(cid.to_string());
+                        }
+                    }
+                    if let Some(sub_info) = su.get("subagent_info") {
+                        if let Some(arr) = sub_info.get("subagents").and_then(|v| v.as_array()) {
+                            for sub in arr {
+                                if let Some(scid) =
+                                    sub.get("conversation_id").and_then(|v| v.as_str())
+                                {
+                                    if !conv_ids.iter().any(|c| c == scid) {
+                                        conv_ids.push(scid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        let _ = app.emit(
+                            "image-progress",
+                            ImageProgressPayload {
+                                book_id: book.id.clone(),
+                                message_id: message_id.map(|s| s.to_string()),
+                                status: "generating".to_string(),
+                                detail: "장면 삽화를 정성스럽게 그리는 중이에요...".to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            "result" => {
+                if let Some(res) = val.get("result") {
+                    if let Some(cid) = res.get("conversation_id").and_then(|v| v.as_str()) {
+                        if !conv_ids.iter().any(|c| c == cid) {
+                            conv_ids.push(cid.to_string());
+                        }
+                    }
+                    if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+                        final_response = resp.to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let _ = child.wait().await;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    // 1. Try extracting an existing image path directly from final_response
+    let mut source_path = find_image_paths_in_text(&final_response).into_iter().last();
+
+    // 2. Fallback: inspect ~/.gemini/antigravity-cli/brain/<conv_id>/ for newest image
+    if source_path.is_none() {
+        if let Some(home) = dirs::home_dir() {
+            let brain_root = home.join(".gemini").join("antigravity-cli").join("brain");
+            for cid in &conv_ids {
+                let candidate_dir = brain_root.join(cid);
+                if let Some(found) = find_newest_image_in_dir(&candidate_dir) {
+                    source_path = Some(found);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: check if agy saved directly into dest_images_dir
+    let image_id = Uuid::new_v4().to_string();
+    let Some(src) = source_path else {
+        let _ = app.emit(
+            "image-progress",
+            ImageProgressPayload {
+                book_id: book.id.clone(),
+                message_id: message_id.map(|s| s.to_string()),
+                status: "error".to_string(),
+                detail: "생성된 이미지 파일을 찾을 수 없습니다.".to_string(),
+            },
+        );
+        return Err(format!(
+            "삽화 이미지를 저장하지 못했어요. 다시 시도해 주세요. {}",
+            stderr_text.trim()
+        ));
+    };
+
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_lowercase();
+    let dest_path = dest_images_dir.join(format!("{image_id}.{ext}"));
+
+    if src != dest_path {
+        fs::copy(&src, &dest_path)
+            .map_err(|e| format!("Failed to copy generated image into Book library: {e}"))?;
+    }
+
+    let _ = app.emit(
+        "image-progress",
+        ImageProgressPayload {
+            book_id: book.id.clone(),
+            message_id: message_id.map(|s| s.to_string()),
+            status: "done".to_string(),
+            detail: "삽화가 보관함에 저장되었어요.".to_string(),
+        },
+    );
+
+    Ok((image_id, dest_path))
+}
+
+fn format_guide(format: &str) -> (&'static str, &'static str) {
+    match format {
+        "novel" => (
+            "문학 소설 (Novel)",
+            "풍부한 심리 묘사와 감각적인 배경 서술, 자연스러운 대사가 어우러진 완성도 높은 단편/중편 소설로 재구성하세요. 이야기의 흐름에 따라 챕터(## 제1장 ...)를 나누고, 여운 있는 결말이나 다음 장을 기대하게 하는 마무리로 다듬어 주세요.",
+        ),
+        "webnovel" => (
+            "웹소설 (Web Novel)",
+            "가독성 좋은 호흡, 강렬한 대사와 전개 템포, 몰입감 넘치는 장면 전환이 돋보이는 인기 웹소설 연재 형식으로 재구성하세요. 에피소드(## 1화 ...) 단위로 나누고 각 화마다 흥미진진한 엔딩 훅을 배치하세요.",
+        ),
+        "screenplay" => (
+            "시나리오 / 대본 (Screenplay)",
+            "영화나 드라마 각본 형식으로 재구성하세요. 씬 넘버(## S#1. 장소 - 시간대), 간결하고 시각적인 지문, 캐릭터별 대사와 감정 괄호 지시, 카메라/음향 연출 노트를 포함하세요.",
+        ),
+        "fairytale" => (
+            "동화 / 그림책 (Fairytale)",
+            "따뜻하고 시적인 어조, 리듬감 있는 문장, 상징적이고 아름다운 묘사가 어우러진 동화책으로 재구성하세요. 각 장면을 그림책 페이지처럼 서정적으로 구성하세요.",
+        ),
+        "webtoon" => (
+            "웹툰 콘티 (Webtoon Storyboard)",
+            "세로 스크롤 웹툰 기획/콘티 형식으로 재구성하세요. 컷 번호(### 컷 1), 구도/카메라 앵글, 배경 및 인물 연출 묘사, 말풍선 대사, 효과음(SFX)을 체계적으로 정리하세요.",
+        ),
+        "chronicle" => (
+            "연대기 / 일기 (Chronicle)",
+            "주인공 또는 목격자가 남긴 1인칭 일기나 회고록/연대기 형식으로 재구성하세요. 날짜/시점 표기와 내면의 독백, 사건의 기록을 깊이 있게 담아내세요.",
+        ),
+        _ => (
+            "커스텀 작품",
+            "사용자가 지정한 장르와 스타일 지침을 충실히 반영하여 하나의 완성된 문학/창작 작품으로 재탄생시키세요.",
+        ),
+    }
+}
+
+pub async fn transform_book_via_agy(
+    app: &AppHandle,
+    settings: &AppSettings,
+    book: &Book,
+    messages: &[Message],
+    images: &[LibraryImage],
+    work_title: &str,
+    format: &str,
+    custom_instruction: &str,
+    scratch_dir: &Path,
+) -> Result<String, String> {
+    let bin = if settings.agy_path.trim().is_empty() {
+        "agy"
+    } else {
+        settings.agy_path.trim()
+    };
+
+    let (format_label, format_desc) = format_guide(format);
+
+    let mut transcript = String::new();
+    for msg in messages {
+        let speaker = if msg.role == "user" {
+            "플레이어"
+        } else {
+            "스토리텔러"
+        };
+        let scene_tag = msg
+            .scene_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" [장면: {s}]"))
+            .unwrap_or_default();
+        transcript.push_str(&format!(
+            "--- Turn {} ({}){} ---\n{}\n\n",
+            msg.turn_index, speaker, scene_tag, msg.content
+        ));
+    }
+
+    let mut image_catalog = String::new();
+    if images.is_empty() {
+        image_catalog.push_str("(저장된 삽화 없음)\n");
+    } else {
+        for img in images.iter().rev() {
+            image_catalog.push_str(&format!(
+                "- ID: `{}` | Turn {} | 장면: {} | 설명: {}\n",
+                img.id, img.turn_index, img.scene_title, img.caption
+            ));
+        }
+    }
+
+    let full_instruction = format!(
+        r#"당신은 뛰어난 편집자이자 작가입니다. 아래의 인터랙티브 AI 채팅 플레이 기록을 바탕으로, 하나의 완성된 작품으로 탄생시켜 주세요.
+
+[작품 정보]
+- 원작 Book 제목: {book_title}
+- 새 작품 제목: {work_title}
+- 원작 장르: {genre}
+- 연령 등급: {rating_label}
+- 세계관 & 컨셉: {concept}
+- 등장인물: {characters}
+- 변환 목표 형식: {format_label}
+- 형식 지침: {format_desc}
+- 추가 사용자 요청: {custom}
+
+[사용 가능한 삽화 라이브러리 목록]
+{image_catalog}
+
+[작성 규칙]
+1. 반드시 순수 Markdown 본문만 출력하세요. (서론/인사말/메타 설명 금지, 도구 호출 금지)
+2. 플레이 로그의 대화와 사건을 단순 복붙하지 말고, 목표 형식({format_label})에 걸맞게 문장을 다듬고, 사건의 연결을 자연스럽게 보강하며, 완성도 높은 작품으로 각색하세요.
+3. 위 [사용 가능한 삽화 라이브러리 목록]에 이미지가 있다면, 해당 장면이 전개되는 가장 알맞은 위치에 아래 문법 그대로 삽화를 삽입하세요 (ID를 절대 변경하지 마세요):
+   ![삽화 캡션](storychat-img://<ID>)
+4. 한국어로 작성하세요.
+
+[원본 채팅 플레이 기록]
+{transcript}"#,
+        book_title = book.title,
+        work_title = work_title,
+        genre = book.genre,
+        rating_label = if book.is_adult { "19+ 성인 등급" } else { "전체 이용가" },
+        concept = book.concept,
+        characters = if book.characters.is_empty() {
+            "기록 참고"
+        } else {
+            &book.characters
+        },
+        format_label = format_label,
+        format_desc = format_desc,
+        custom = if custom_instruction.trim().is_empty() {
+            "없음"
+        } else {
+            custom_instruction.trim()
+        },
+        image_catalog = image_catalog,
+        transcript = transcript
+    );
+
+    let mut cmd = Command::new(bin);
+    let mut temp_prompt_file: Option<PathBuf> = None;
+
+    if full_instruction.len() > 12_000 {
+        fs::create_dir_all(scratch_dir)
+            .map_err(|e| format!("Failed to create scratch dir: {e}"))?;
+        let p = scratch_dir.join(format!("work_prompt_{}.md", Uuid::new_v4()));
+        fs::write(&p, &full_instruction)
+            .map_err(|e| format!("Failed to write work prompt file: {e}"))?;
+        let short_prompt = format!(
+            "Read the file `{}` in full and follow every instruction inside it. Output ONLY the final transformed Markdown work.",
+            p.to_string_lossy()
+        );
+        cmd.arg("-p")
+            .arg(short_prompt)
+            .arg("--add-dir")
+            .arg(scratch_dir);
+        temp_prompt_file = Some(p);
+    } else {
+        cmd.arg("-p").arg(&full_instruction);
+    }
+
+    cmd.arg("--output-format")
+        .arg("stream-json")
+        .arg("--mode")
+        .arg("auto")
+        .arg("--disable-slash-commands")
+        .arg("--print-timeout")
+        .arg("300s");
+
+    let model = book
+        .agy_model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            if settings.default_model.trim().is_empty() {
+                None
+            } else {
+                Some(settings.default_model.trim())
+            }
+        });
+    if let Some(m) = model {
+        cmd.arg("--model").arg(m);
+    }
+
+    if !settings.default_effort.trim().is_empty() {
+        cmd.arg("--effort").arg(settings.default_effort.trim());
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_cmd(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn agy for work transformation: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture agy stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture agy stderr".to_string())?;
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        buf
+    });
+
+    let _ = app.emit(
+        "work-stream",
+        WorkStreamPayload {
+            book_id: book.id.clone(),
+            delta: String::new(),
+            full_text: String::new(),
+            status: "started".to_string(),
+        },
+    );
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut accumulated = String::new();
+    let mut final_response: Option<String> = None;
+
+    while let Ok(Some(line)) = reader.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let event_type = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        match event_type {
+            "step_update" => {
+                if let Some(su) = val.get("step_update") {
+                    if su.get("step_type").and_then(|v| v.as_str()) == Some("agent_response") {
+                        if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
+                            accumulated.push_str(delta);
+                            let _ = app.emit(
+                                "work-stream",
+                                WorkStreamPayload {
+                                    book_id: book.id.clone(),
+                                    delta: delta.to_string(),
+                                    full_text: accumulated.clone(),
+                                    status: "streaming".to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            "result" => {
+                if let Some(res) = val.get("result") {
+                    if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
+                        final_response = Some(resp.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed waiting for agy CLI: {e}"))?;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    if let Some(tmp) = temp_prompt_file {
+        let _ = fs::remove_file(tmp);
+    }
+
+    let final_md = final_response
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(accumulated)
+        .trim()
+        .to_string();
+
+    if !status.success() && final_md.is_empty() {
+        return Err(format!(
+            "작품으로 변환하는 중 문제가 생겼어요. 잠시 후 다시 시도해 주세요. ({})",
+            stderr_text.trim()
+        ));
+    }
+
+    let _ = app.emit(
+        "work-stream",
+        WorkStreamPayload {
+            book_id: book.id.clone(),
+            delta: String::new(),
+            full_text: final_md.clone(),
+            status: "done".to_string(),
+        },
+    );
+
+    Ok(final_md)
+}

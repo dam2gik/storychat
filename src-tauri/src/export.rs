@@ -1,0 +1,435 @@
+use crate::db::Database;
+use crate::models::{Book, ExportResult, LibraryImage, Work};
+use base64::Engine;
+use chrono::Utc;
+use regex::Regex;
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' || ('\u{AC00}'..='\u{D7A3}').contains(&c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().replace(' ', "_");
+    if trimmed.is_empty() {
+        "storychat_work".to_string()
+    } else {
+        trimmed.chars().take(60).collect()
+    }
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/jpeg",
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn inline_markdown_to_html(line: &str) -> String {
+    let mut out = escape_html(line);
+    // Bold **text**
+    let bold_re = Regex::new(r"\*\*(.+?)\*\*").unwrap();
+    out = bold_re.replace_all(&out, "<strong>$1</strong>").to_string();
+    // Italic *text*
+    let italic_re = Regex::new(r"\*(.+?)\*").unwrap();
+    out = italic_re.replace_all(&out, "<em>$1</em>").to_string();
+    // Inline code `text`
+    let code_re = Regex::new(r"`([^`]+)`").unwrap();
+    out = code_re.replace_all(&out, "<code>$1</code>").to_string();
+    out
+}
+
+fn markdown_to_book_html(markdown: &str, image_map: &HashMap<String, LibraryImage>) -> String {
+    let img_re = Regex::new(r"^!\[(.*?)\]\(storychat-img://([a-zA-Z0-9_-]+)\)$").unwrap();
+    let mut html = String::new();
+    let mut in_blockquote = false;
+
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+
+        if in_blockquote && !line.starts_with('>') {
+            html.push_str("</blockquote>\n");
+            in_blockquote = false;
+        }
+
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(caps) = img_re.captures(line) {
+            let alt = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let img_id = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if let Some(img) = image_map.get(img_id) {
+                let p = Path::new(&img.file_path);
+                if let Ok(bytes) = fs::read(p) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    let mime = mime_for_path(p);
+                    let caption = if !alt.is_empty() {
+                        alt
+                    } else if !img.caption.is_empty() {
+                        &img.caption
+                    } else {
+                        &img.scene_title
+                    };
+                    html.push_str(&format!(
+                        "<figure class=\"illustration\">\n  <img src=\"data:{mime};base64,{b64}\" alt=\"{}\" />\n  {}\n</figure>\n",
+                        escape_html(caption),
+                        if caption.is_empty() {
+                            String::new()
+                        } else {
+                            format!("<figcaption>{}</figcaption>", escape_html(caption))
+                        }
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        if line == "---" || line == "***" || line == "* * *" {
+            html.push_str("<hr class=\"scene-break\" />\n");
+        } else if let Some(rest) = line.strip_prefix("### ") {
+            html.push_str(&format!("<h3>{}</h3>\n", inline_markdown_to_html(rest)));
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            html.push_str(&format!("<h2>{}</h2>\n", inline_markdown_to_html(rest)));
+        } else if let Some(rest) = line.strip_prefix("# ") {
+            html.push_str(&format!("<h1>{}</h1>\n", inline_markdown_to_html(rest)));
+        } else if let Some(rest) = line.strip_prefix("> ") {
+            if !in_blockquote {
+                html.push_str("<blockquote>\n");
+                in_blockquote = true;
+            }
+            html.push_str(&format!("<p>{}</p>\n", inline_markdown_to_html(rest)));
+        } else {
+            html.push_str(&format!("<p>{}</p>\n", inline_markdown_to_html(line)));
+        }
+    }
+
+    if in_blockquote {
+        html.push_str("</blockquote>\n");
+    }
+
+    html
+}
+
+pub fn export_work_as_html(
+    db: &Database,
+    book: &Book,
+    work: &Work,
+    images: &[LibraryImage],
+) -> Result<ExportResult, String> {
+    let exports_dir = db.book_exports_dir(&book.id)?;
+    let slug = sanitize_filename(&work.title);
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let file_path = exports_dir.join(format!("{slug}_{stamp}.html"));
+
+    let image_map: HashMap<String, LibraryImage> = images
+        .iter()
+        .map(|img| (img.id.clone(), img.clone()))
+        .collect();
+
+    let cover_html = book
+        .cover_image_path
+        .as_deref()
+        .and_then(|p| {
+            let path = Path::new(p);
+            fs::read(path).ok().map(|bytes| {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let mime = mime_for_path(path);
+                format!(
+                    "<div class=\"cover-wrap\"><img class=\"cover\" src=\"data:{mime};base64,{b64}\" alt=\"{}\" /></div>",
+                    escape_html(&book.title)
+                )
+            })
+        })
+        .unwrap_or_default();
+
+    let body_html = markdown_to_book_html(&work.content_markdown, &image_map);
+
+    let full_html = format!(
+        r#"<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title} — {book_title}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&family=Playfair+Display:wght@500;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {{
+      --paper: #faf6ee;
+      --ink: #221e1a;
+      --muted: #6e6357;
+      --accent: #a66a2e;
+      --border: #e5dac8;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 48px 20px 88px;
+      background: #f0e9dc;
+      color: var(--ink);
+      font-family: 'Gowun Batang', Georgia, serif;
+      line-height: 1.95;
+      font-size: 18px;
+    }}
+    main {{
+      max-width: 760px;
+      margin: 0 auto;
+      background: var(--paper);
+      padding: 64px 72px;
+      border-radius: 6px;
+      box-shadow: 0 24px 60px rgba(34, 30, 26, 0.12);
+      border: 1px solid var(--border);
+    }}
+    header {{
+      text-align: center;
+      padding-bottom: 40px;
+      margin-bottom: 44px;
+      border-bottom: 1px solid var(--border);
+    }}
+    .genre-pill {{
+      display: inline-block;
+      font-size: 12px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 14px;
+    }}
+    header h1 {{
+      font-size: 2.2rem;
+      line-height: 1.3;
+      margin: 0 0 10px;
+      font-weight: 700;
+    }}
+    header .subtitle {{
+      color: var(--muted);
+      font-size: 1rem;
+      margin: 0;
+    }}
+    .cover-wrap {{
+      margin: 28px auto 0;
+      max-width: 440px;
+    }}
+    .cover {{
+      width: 100%;
+      border-radius: 6px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+    }}
+    article h1 {{ font-size: 1.75rem; margin-top: 2.6rem; color: var(--ink); }}
+    article h2 {{ font-size: 1.4rem; margin-top: 2.4rem; padding-bottom: 8px; border-bottom: 1px solid var(--border); }}
+    article h3 {{ font-size: 1.15rem; margin-top: 1.8rem; color: var(--accent); }}
+    article p {{ margin: 0 0 1.25em; text-align: justify; word-break: keep-all; }}
+    blockquote {{
+      margin: 1.8em 0;
+      padding: 14px 24px;
+      border-left: 3px solid var(--accent);
+      background: rgba(166, 106, 46, 0.06);
+      color: #423930;
+      font-style: italic;
+    }}
+    hr.scene-break {{
+      border: none;
+      text-align: center;
+      margin: 2.8em 0;
+    }}
+    hr.scene-break::before {{
+      content: "✦   ✦   ✦";
+      color: var(--accent);
+      letter-spacing: 0.35em;
+      font-size: 0.85rem;
+    }}
+    figure.illustration {{
+      margin: 2.4em 0;
+      text-align: center;
+    }}
+    figure.illustration img {{
+      max-width: 100%;
+      border-radius: 6px;
+      box-shadow: 0 10px 28px rgba(34, 30, 26, 0.14);
+    }}
+    figure.illustration figcaption {{
+      margin-top: 10px;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }}
+    footer {{
+      margin-top: 56px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      text-align: center;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }}
+    @media print {{
+      body {{ background: white; padding: 0; }}
+      main {{ box-shadow: none; border: none; padding: 24px; max-width: 100%; }}
+    }}
+    @media (max-width: 640px) {{
+      main {{ padding: 32px 24px; }}
+    }}
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="genre-pill">{rating_prefix}{genre} · {format}</div>
+      <h1>{title}</h1>
+      <p class="subtitle">{book_title}{subtitle_suffix}</p>
+      {cover_html}
+    </header>
+    <article>
+      {body_html}
+    </article>
+    <footer>
+      Created with StoryChat Atelier
+    </footer>
+  </main>
+</body>
+</html>
+"#,
+        title = escape_html(&work.title),
+        book_title = escape_html(&book.title),
+        subtitle_suffix = if book.subtitle.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", escape_html(&book.subtitle))
+        },
+        genre = escape_html(&book.genre),
+        rating_prefix = if book.is_adult { "[19+] " } else { "" },
+        format = escape_html(&work.format),
+        cover_html = cover_html,
+        body_html = body_html
+    );
+
+    fs::write(&file_path, full_html)
+        .map_err(|e| format!("Failed to write HTML export: {e}"))?;
+
+    Ok(ExportResult {
+        file_path: file_path.to_string_lossy().to_string(),
+        folder_path: exports_dir.to_string_lossy().to_string(),
+        format: "html".to_string(),
+    })
+}
+
+pub fn export_work_as_markdown(
+    db: &Database,
+    book: &Book,
+    work: &Work,
+    images: &[LibraryImage],
+) -> Result<ExportResult, String> {
+    let exports_dir = db.book_exports_dir(&book.id)?;
+    let slug = sanitize_filename(&work.title);
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let bundle_dir = exports_dir.join(format!("{slug}_{stamp}"));
+    let images_dir = bundle_dir.join("images");
+    fs::create_dir_all(&images_dir)
+        .map_err(|e| format!("Failed to create markdown export images dir: {e}"))?;
+
+    let image_map: HashMap<String, LibraryImage> = images
+        .iter()
+        .map(|img| (img.id.clone(), img.clone()))
+        .collect();
+
+    let img_re = Regex::new(r"!\[(.*?)\]\(storychat-img://([a-zA-Z0-9_-]+)\)").unwrap();
+    let mut counter = 0usize;
+
+    let rewritten = img_re.replace_all(&work.content_markdown, |caps: &regex::Captures| {
+        let alt = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let img_id = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if let Some(img) = image_map.get(img_id) {
+            let src = Path::new(&img.file_path);
+            if src.exists() {
+                counter += 1;
+                let ext = src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("png");
+                let filename = format!("scene_{counter:02}_{img_id}.{ext}");
+                let dest = images_dir.join(&filename);
+                if fs::copy(src, &dest).is_ok() {
+                    return format!("![{alt}](./images/{filename})");
+                }
+            }
+        }
+        caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+    });
+
+    let header = format!(
+        "# {}\n\n> **Book**: {} · **Genre**: {} · **Format**: {}{}\n\n---\n\n",
+        work.title,
+        book.title,
+        book.genre,
+        work.format,
+        if book.is_adult { " · **Rating**: 19+" } else { "" }
+    );
+    let md_path = bundle_dir.join(format!("{slug}.md"));
+    fs::write(&md_path, format!("{header}{rewritten}"))
+        .map_err(|e| format!("Failed to write Markdown export: {e}"))?;
+
+    Ok(ExportResult {
+        file_path: md_path.to_string_lossy().to_string(),
+        folder_path: bundle_dir.to_string_lossy().to_string(),
+        format: "markdown".to_string(),
+    })
+}
+
+pub fn open_path_in_explorer(target_path: &str) -> Result<(), String> {
+    let p = Path::new(target_path);
+    if !p.exists() {
+        return Err(format!("Path does not exist: {target_path}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if p.is_file() {
+            cmd.arg(format!("/select,{}", target_path));
+        } else {
+            cmd.arg(target_path);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target_path)
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target_path)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+    }
+
+    Ok(())
+}

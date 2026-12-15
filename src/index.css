@@ -1,0 +1,158 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-serif: "Noto Serif KR", Georgia, serif;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #0f0f11;
+    color: #ececef;
+    margin: 0;
+    overflow: hidden;
+    letter-spacing: -0.014em;
+    font-feature-settings: "ss05" 1;
+  }
+}
+
+.font-book {
+  font-family: var(--font-serif);
+  letter-spacing: -0.01em;
+}
+
+/* Crisp Chat Story Typography */
+.chat-prose p {
+  margin-bottom: 0.8rem;
+  line-height: 1.78;
+  word-break: keep-all;
+}
+
+.chat-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.chat-prose blockquote {
+  border-left: 2px solid rgba(245, 180, 90, 0.55);
+  padding: 0.45rem 0.9rem;
+  margin: 0.9rem 0;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 6px 6px 0;
+  color: #cfcfd6;
+}
+
+.chat-prose strong {
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.chat-prose ul,
+.chat-prose ol {
+  margin: 0.6rem 0 0.85rem 1.25rem;
+}
+
+.chat-prose li {
+  margin-bottom: 0.25rem;
+  line-height: 1.7;
+}
+
+/* Refined Literary Book Reader Typography */
+.reader-prose p {
+  margin-bottom: 1.15rem;
+  line-height: 1.95;
+  word-break: keep-all;
+}
+
+.reader-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.reader-prose h1 {
+  font-family: var(--font-serif);
+  font-size: 1.65rem;
+  font-weight: 700;
+  margin-top: 2rem;
+  margin-bottom: 0.9rem;
+  line-height: 1.38;
+}
+
+.reader-prose h2 {
+  font-family: var(--font-serif);
+  font-size: 1.28rem;
+  font-weight: 700;
+  margin-top: 2rem;
+  margin-bottom: 0.85rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.reader-prose h3 {
+  font-family: var(--font-serif);
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin-top: 1.4rem;
+  margin-bottom: 0.55rem;
+  color: #e5a952;
+}
+
+.reader-prose blockquote {
+  border-left: 2px solid #d49642;
+  padding: 0.55rem 1.05rem;
+  margin: 1.2rem 0;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 6px 6px 0;
+  font-style: italic;
+}
+
+.reader-prose hr {
+  border: none;
+  margin: 2rem 0;
+  text-align: center;
+}
+
+.reader-prose hr::before {
+  content: "·   ·   ·";
+  color: rgba(229, 169, 82, 0.7);
+  font-size: 0.9rem;
+  letter-spacing: 0.4em;
+}
+
+.parchment-prose h2 {
+  border-bottom-color: rgba(34, 30, 26, 0.12);
+}
+
+.parchment-prose h3 {
+  color: #8f571b;
+}
+
+.parchment-prose blockquote {
+  background: rgba(143, 87, 27, 0.06);
+  border-left-color: #9e621f;
+}
+
+@keyframes shimmerSlide {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.atelier-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.02) 25%,
+    rgba(255, 255, 255, 0.07) 50%,
+    rgba(255, 255, 255, 0.02) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmerSlide 1.8s infinite linear;
+}
