@@ -3,6 +3,7 @@ import { AlertCircle, BookOpen, Plus, X } from "lucide-react";
 import { api } from "./api";
 import { BookModal } from "./components/BookModal";
 import { ChatStage } from "./components/ChatStage";
+import { ConfirmDialog, type ConfirmDialogState } from "./components/ConfirmDialog";
 import { ImageLibrary } from "./components/ImageLibrary";
 import { ImageStudio } from "./components/ImageStudio";
 import { SettingsModal } from "./components/SettingsModal";
@@ -96,6 +97,22 @@ export const App: React.FC = () => {
   const [streamingWorkText, setStreamingWorkText] = useState("");
 
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<ConfirmDialogState | null>(null);
+  const confirmResolverRef = useRef<((ok: boolean) => void) | null>(null);
+
+  const askConfirm = useCallback((opts: ConfirmDialogState): Promise<boolean> => {
+    return new Promise((resolve) => {
+      confirmResolverRef.current = resolve;
+      setConfirmState(opts);
+    });
+  }, []);
+
+  const resolveConfirm = useCallback((ok: boolean) => {
+    const fn = confirmResolverRef.current;
+    confirmResolverRef.current = null;
+    setConfirmState(null);
+    fn?.(ok);
+  }, []);
 
   const selectedBook = useMemo(
     () => books.find((b) => b.id === selectedBookId) ?? null,
@@ -364,7 +381,12 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteCharacter = async (characterId: string) => {
-    const ok = window.confirm("이 등장인물 프로필을 삭제할까요?");
+    const ok = await askConfirm({
+      title: "등장인물 삭제",
+      description: "이 등장인물 프로필과 저장된 초상화를 삭제할까요?",
+      confirmLabel: "삭제",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       await api.deleteCharacter(characterId);
@@ -424,9 +446,12 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteBook = async (book: Book) => {
-    const ok = window.confirm(
-      `「${book.title}」 책과 저장된 모든 이야기·삽화·작품을 삭제할까요?`
-    );
+    const ok = await askConfirm({
+      title: "책 삭제",
+      description: `「${book.title}」 책과 저장된 모든 이야기·삽화·작품을 삭제할까요?`,
+      confirmLabel: "삭제",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       await api.deleteBook(book.id);
@@ -543,9 +568,13 @@ export const App: React.FC = () => {
 
   const handleResetChat = async () => {
     if (!selectedBook) return;
-    const ok = window.confirm(
-      "지금까지의 대화를 비우고 처음부터 다시 시작할까요? (보관함의 삽화는 그대로 유지돼요)"
-    );
+    const ok = await askConfirm({
+      title: "이야기 다시 시작",
+      description:
+        "지금까지의 대화를 비우고 처음부터 다시 시작할까요? 보관함의 삽화는 그대로 유지돼요.",
+      confirmLabel: "다시 시작",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       await api.resetBookChat(selectedBook.id);
@@ -651,7 +680,12 @@ export const App: React.FC = () => {
 
   const handleDeleteImage = async (imageId: string) => {
     if (!selectedBook) return;
-    const ok = window.confirm("이 삽화를 보관함에서 삭제할까요?");
+    const ok = await askConfirm({
+      title: "삽화 삭제",
+      description: "이 삽화를 보관함에서 삭제할까요?",
+      confirmLabel: "삭제",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       await api.deleteImage(imageId);
@@ -679,7 +713,12 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteStudioImage = async (imageId: string) => {
-    const ok = window.confirm("이 이미지를 삭제할까요?");
+    const ok = await askConfirm({
+      title: "이미지 삭제",
+      description: "이 이미지를 스튜디오에서 삭제할까요?",
+      confirmLabel: "삭제",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       await api.deleteStudioImage(imageId);
@@ -727,7 +766,12 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteWork = async (workId: string) => {
-    const ok = window.confirm("이 작품을 삭제할까요?");
+    const ok = await askConfirm({
+      title: "작품 삭제",
+      description: "이 완성 작품을 삭제할까요?",
+      confirmLabel: "삭제",
+      destructive: true,
+    });
     if (!ok) return;
     try {
       await api.deleteWork(workId);
@@ -1028,6 +1072,12 @@ export const App: React.FC = () => {
         onClose={() => setUpdateModalOpen(false)}
         onInstall={handleInstallUpdate}
         onOpenReleasePage={handleOpenExternalUrl}
+      />
+
+      <ConfirmDialog
+        state={confirmState}
+        onConfirm={() => resolveConfirm(true)}
+        onCancel={() => resolveConfirm(false)}
       />
     </div>
   );
