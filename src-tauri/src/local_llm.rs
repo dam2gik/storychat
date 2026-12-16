@@ -364,12 +364,9 @@ pub async fn ensure_running_model(
         .map(|n| (n.get() / 2).clamp(4, 10))
         .unwrap_or(6);
 
-    // 7B~12B chat models get 4096 context; tiny 3B helper stays lean at 2048
-    let ctx_size = if model_file.to_lowercase().contains("3b") {
-        "2048"
-    } else {
-        "4096"
-    };
+    // All modern 7B~30B-MoE local chat models support 32K–128K context.
+    // Using 8192 context with Flash Attention + q8_0 KV cache keeps VRAM low while fitting long Korean stories!
+    let ctx_size = "8192";
 
     let spawn_with_ngl = |ngl: i32| -> Result<tokio::process::Child, String> {
         let mut cmd = Command::new(&bin);
@@ -385,6 +382,12 @@ pub async fn ensure_running_model(
             &EMBEDDED_LLM_PORT.to_string(),
             "-c",
             ctx_size,
+            "-fa",
+            "on",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
             "-ngl",
             &ngl.to_string(),
             "-t",

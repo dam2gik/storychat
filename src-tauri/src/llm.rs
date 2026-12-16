@@ -257,6 +257,90 @@ fn normalize_chat_messages(raw: Vec<Value>) -> Vec<Value> {
     out
 }
 
+/// Conservative token estimator for Korean/English mixed prompts.
+/// Korean syllables average ~0.85–1.1 tokens across Gemma/Qwen tokenizers; ASCII averages ~0.3.
+fn estimate_tokens(text: &str) -> usize {
+    let mut non_ascii = 0usize;
+    let mut ascii = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    non_ascii + (ascii + 2) / 3 + 10
+}
+
+fn trim_messages_to_budget(raw: Vec<Value>, max_prompt_tokens: usize) -> Vec<Value> {
+    let normalized = normalize_chat_messages(raw);
+    if normalized.is_empty() {
+        return normalized;
+    }
+
+    let mut system_msg: Option<Value> = None;
+    let mut turns: Vec<Value> = Vec::new();
+    for m in normalized {
+        if m.get("role").and_then(|v| v.as_str()) == Some("system") && system_msg.is_none() {
+            system_msg = Some(m);
+        } else {
+            turns.push(m);
+        }
+    }
+
+    // Reserve budget for system prompt (cap system text if extraordinarily huge)
+    let mut used = 0usize;
+    if let Some(ref mut sys) = system_msg {
+        if let Some(text) = sys.get("content").and_then(|v| v.as_str()) {
+            let sys_budget = (max_prompt_tokens * 55) / 100;
+            let est = estimate_tokens(text);
+            if est > sys_budget {
+                let keep_chars = text.chars().count().saturating_mul(sys_budget) / est.max(1);
+                let truncated: String = text.chars().take(keep_chars.max(400)).collect();
+                *sys = json!({ "role": "system", "content": truncated });
+                used += estimate_tokens(&truncated);
+            } else {
+                used += est;
+            }
+        }
+    }
+
+    // Always keep the latest turn (the user's current prompt/directive)
+    let Some(last_turn) = turns.pop() else {
+        return system_msg.into_iter().collect();
+    };
+    let last_cost = last_turn
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(estimate_tokens)
+        .unwrap_or(16);
+    used += last_cost;
+
+    // Walk backwards through history and include as many recent turns as fit the budget
+    let mut kept_rev: Vec<Value> = Vec::new();
+    for msg in turns.into_iter().rev() {
+        let cost = msg
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(estimate_tokens)
+            .unwrap_or(16);
+        if used + cost > max_prompt_tokens {
+            break;
+        }
+        used += cost;
+        kept_rev.push(msg);
+    }
+    kept_rev.reverse();
+
+    let mut rebuilt: Vec<Value> = Vec::new();
+    if let Some(sys) = system_msg {
+        rebuilt.push(sys);
+    }
+    rebuilt.extend(kept_rev);
+    rebuilt.push(last_turn);
+    normalize_chat_messages(rebuilt)
+}
+
 async fn stream_chat_completions<F>(
     settings: &AppSettings,
     model: &str,
@@ -275,31 +359,58 @@ where
         .build()
         .map_err(|_| "연결 준비 중 문제가 생겼어요.".to_string())?;
 
-    let normalized_messages = normalize_chat_messages(messages);
+    // Proactive token-budget cap (leaves ~2,700 tokens for output inside 8,192 ctx)
+    let mut current_budget = 5400usize;
+    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut last_err = String::new();
 
-    let body = json!({
-        "model": model,
-        "messages": normalized_messages,
-        "temperature": temperature.clamp(0.0, 2.0),
-        "stream": true
-    });
+    for attempt in 0..3 {
+        let trimmed_messages = trim_messages_to_budget(messages.clone(), current_budget);
+        let body = json!({
+            "model": model,
+            "messages": trimmed_messages,
+            "temperature": temperature.clamp(0.0, 2.0),
+            "stream": true
+        });
 
-    let mut resp = apply_auth(client.post(&url).json(&body), &settings.llm_api_key)
-        .send()
-        .await
-        .map_err(|_| {
-            "연결된 채팅 모델에 닿지 못했어요. 로컬 프로그램이 켜져 있는지 설정에서 확인해 주세요."
-                .to_string()
-        })?;
+        let resp = apply_auth(client.post(&url).json(&body), &settings.llm_api_key)
+            .send()
+            .await
+            .map_err(|_| {
+                "연결된 채팅 모델에 닿지 못했어요. 로컬 프로그램이 켜져 있는지 설정에서 확인해 주세요."
+                    .to_string()
+            })?;
 
-    if !resp.status().is_success() {
+        if resp.status().is_success() {
+            resp_opt = Some(resp);
+            break;
+        }
+
         let code = resp.status().as_u16();
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!(
+        let lower_err = err_body.to_lowercase();
+        let is_ctx_overflow = code == 400
+            && (lower_err.contains("exceed_context_size")
+                || lower_err.contains("context size")
+                || lower_err.contains("context length"));
+
+        if is_ctx_overflow && attempt < 2 {
+            // Automatically shrink history budget and retry seamlessly!
+            current_budget = if attempt == 0 { 2600 } else { 1400 };
+            continue;
+        }
+
+        last_err = format!(
             "채팅 모델 응답에 문제가 생겼어요 (코드 {code}). 설정에서 모델 이름과 연결을 확인해 주세요. {}",
             err_body.chars().take(180).collect::<String>()
-        ));
+        );
+        break;
     }
+
+    let mut resp = match resp_opt {
+        Some(r) => r,
+        None => return Err(last_err),
+    };
 
     let mut buffer = String::new();
     let mut accumulated = String::new();
