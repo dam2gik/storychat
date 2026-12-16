@@ -219,3 +219,16 @@
   background-size: 200% 100%;
   animation: shimmerSlide 1.8s infinite linear;
 }
+
+@keyframes mysticFloat {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+.mystic-float {
+  animation: mysticFloat 4.8s ease-in-out infinite;
+}

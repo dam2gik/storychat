@@ -2,6 +2,8 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgyStatus,
+  AnimateImageInput,
+  AnimateImageResult,
   AppSettings,
   Book,
   CharacterProfile,
@@ -9,6 +11,7 @@ import type {
   ChatTurnResult,
   ComfyUiStatus,
   CreateBookInput,
+  EmbeddedPromptEngineStatus,
   EngineInstallProgressPayload,
   ExportResult,
   GenerateStudioImageInput,
@@ -17,6 +20,7 @@ import type {
   LlmStatus,
   LocalArtEngineStatus,
   Message,
+  MessageChoicesUpdatedPayload,
   ModelDownloadProgressPayload,
   SaveSettingsInput,
   StoryIdea,
@@ -47,6 +51,22 @@ export const api = {
   getLocalArtEngineStatus: () => invoke<LocalArtEngineStatus>("get_local_art_engine_status"),
   startLocalArtEngine: () => invoke<LocalArtEngineStatus>("start_local_art_engine"),
   installLocalArtEngine: () => invoke<LocalArtEngineStatus>("install_local_art_engine"),
+  getEmbeddedPromptEngineStatus: () =>
+    invoke<EmbeddedPromptEngineStatus>("get_embedded_prompt_engine_status"),
+  installEmbeddedPromptEngine: () =>
+    invoke<EmbeddedPromptEngineStatus>("install_embedded_prompt_engine"),
+  downloadEmbeddedLlmModel: (params: {
+    modelId: string;
+    downloadUrl: string;
+    fileName: string;
+  }) =>
+    invoke<string>("download_embedded_llm_model", {
+      modelId: params.modelId,
+      downloadUrl: params.downloadUrl,
+      fileName: params.fileName,
+    }),
+  deleteEmbeddedLlmModel: (fileName: string) =>
+    invoke<void>("delete_embedded_llm_model", { fileName }),
   downloadComfyuiModel: (params: {
     modelId: string;
     downloadUrl: string;
@@ -66,11 +86,20 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (input: SaveSettingsInput) =>
     invoke<AppSettings>("save_settings", { input }),
+  exportSettingsBackup: () => invoke<string>("export_settings_backup"),
+  importSettingsJson: (rawJson: string) =>
+    invoke<AppSettings>("import_settings_json", { rawJson }),
+  resetSettings: (keepSetupCompleted = true) =>
+    invoke<AppSettings>("reset_settings", { keepSetupCompleted }),
 
   generateRandomThemes: (isAdult: boolean) =>
     invoke<ThemeSuggestion[]>("generate_random_themes", { isAdult }),
-  generateStoryIdeas: (theme: string, isAdult: boolean) =>
-    invoke<StoryIdea[]>("generate_story_ideas", { theme, isAdult }),
+  generateStoryIdeas: (theme: string, isAdult: boolean, playerGender?: string) =>
+    invoke<StoryIdea[]>("generate_story_ideas", {
+      theme,
+      isAdult,
+      playerGender: playerGender || null,
+    }),
 
   listBooks: () => invoke<Book[]>("list_books"),
   getBook: (bookId: string) => invoke<Book>("get_book", { bookId }),
@@ -99,6 +128,7 @@ export const api = {
     sceneTitle?: string | null;
     caption?: string | null;
     turnIndex?: number | null;
+    useCustomPrompt?: boolean;
   }) =>
     invoke<LibraryImage>("generate_scene_image", {
       bookId: params.bookId,
@@ -107,6 +137,7 @@ export const api = {
       sceneTitle: params.sceneTitle ?? null,
       caption: params.caption ?? null,
       turnIndex: params.turnIndex ?? 0,
+      useCustomPrompt: params.useCustomPrompt ?? false,
     }),
   deleteImage: (imageId: string) => invoke<void>("delete_image", { imageId }),
 
@@ -134,6 +165,8 @@ export const api = {
     invoke<StudioImage>("generate_studio_image", { input }),
   deleteStudioImage: (imageId: string) =>
     invoke<void>("delete_studio_image", { imageId }),
+  animateImage: (input: AnimateImageInput) =>
+    invoke<AnimateImageResult>("animate_image", { input }),
 
   listWorks: (bookId: string) => invoke<Work[]>("list_works", { bookId }),
   transformBookToWork: (params: {
@@ -165,8 +198,20 @@ export const api = {
     cb: (payload: EngineInstallProgressPayload) => void
   ): Promise<UnlistenFn> =>
     listen<EngineInstallProgressPayload>("engine-install-progress", (e) => cb(e.payload)),
+  onEmbeddedLlmProgress: (
+    cb: (payload: EngineInstallProgressPayload) => void
+  ): Promise<UnlistenFn> =>
+    listen<EngineInstallProgressPayload>("embedded-llm-progress", (e) => cb(e.payload)),
   onLocalArtEngineStatus: (
     cb: (payload: LocalArtEngineStatus) => void
   ): Promise<UnlistenFn> =>
     listen<LocalArtEngineStatus>("local-art-engine-status", (e) => cb(e.payload)),
+  onCharactersUpdated: (
+    cb: (bookId: string) => void
+  ): Promise<UnlistenFn> =>
+    listen<string>("characters-updated", (e) => cb(e.payload)),
+  onMessageChoicesUpdated: (
+    cb: (payload: MessageChoicesUpdatedPayload) => void
+  ): Promise<UnlistenFn> =>
+    listen<MessageChoicesUpdatedPayload>("message-choices-updated", (e) => cb(e.payload)),
 };

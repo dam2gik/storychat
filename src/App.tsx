@@ -1,19 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Plus, X } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 import { api } from "./api";
+import { AnimateDialog, type AnimateTarget } from "./components/AnimateDialog";
 import { BookModal } from "./components/BookModal";
 import { ChatStage } from "./components/ChatStage";
 import { ConfirmDialog, type ConfirmDialogState } from "./components/ConfirmDialog";
+import { DownloadDock } from "./components/DownloadDock";
 import { ImageLibrary } from "./components/ImageLibrary";
+import { downloadStore } from "./lib/downloadStore";
+import { CURATED_IMAGE_MODELS, CURATED_LOCAL_CHAT_MODELS } from "./types";
 import { ImageStudio } from "./components/ImageStudio";
+import { MysticWelcomeStage } from "./components/MysticWelcomeStage";
+import { OpeningSplash, type StartupStepState } from "./components/OpeningSplash";
 import { SettingsModal } from "./components/SettingsModal";
+import { SetupWizard } from "./components/SetupWizard";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { UpdateModal } from "./components/UpdateModal";
 import { WorkStudio } from "./components/WorkStudio";
-import { Button } from "@/components/ui/button";
 import type {
   AgyStatus,
+  AnimateImageInput,
   AppSettings,
   Book,
   CharacterProfile,
@@ -53,6 +60,18 @@ export const App: React.FC = () => {
   const [agyStatus, setAgyStatus] = useState<AgyStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
+  // Startup Opening Splash state (starts pitch dark at 0, kindles smoothly as engines wake)
+  const [openingDone, setOpeningDone] = useState(false);
+  const [openingRevealing, setOpeningRevealing] = useState(false);
+  const [openingReady, setOpeningReady] = useState(false);
+  const [openingProgress, setOpeningProgress] = useState(0);
+  const [openingStatusText, setOpeningStatusText] = useState("어둠 속에 불을 지피는 중...");
+  const [startupSteps, setStartupSteps] = useState<StartupStepState>({
+    library: "loading",
+    writer: "pending",
+    artEngine: "pending",
+  });
+
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -63,6 +82,8 @@ export const App: React.FC = () => {
   const [bookModalOpen, setBookModalOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<Book | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [setupWizardOpen, setSetupWizardOpen] = useState(false);
+  const autoWizardCheckedRef = useRef(false);
   const [previewImage, setPreviewImage] = useState<LibraryImage | null>(null);
   const [blurMedia, setBlurMedia] = useState<boolean>(() => {
     try {
@@ -92,6 +113,17 @@ export const App: React.FC = () => {
   const [isRefreshingChoices, setIsRefreshingChoices] = useState(false);
   const [generatingImageMsgIds, setGeneratingImageMsgIds] = useState<Record<string, string>>({});
   const [isGeneratingStandaloneImg, setIsGeneratingStandaloneImg] = useState(false);
+  const [animateTarget, setAnimateTarget] = useState<AnimateTarget | null>(null);
+  const [isAnimatingImage, setIsAnimatingImage] = useState(false);
+  const [animateProgress, setAnimateProgress] = useState("");
+
+  const [autoPlayActive, setAutoPlayActive] = useState(false);
+  const [autoPlayMaxTurns, setAutoPlayMaxTurns] = useState<number>(5);
+  const [autoPlayTurnsDone, setAutoPlayTurnsDone] = useState(0);
+  const [autoPlayMode, setAutoPlayMode] = useState<"choices" | "continue">("choices");
+  const [autoPlayStatus, setAutoPlayStatus] = useState<
+    "" | "running" | "waiting_image" | "countdown"
+  >("");
 
   const [isTransformingWork, setIsTransformingWork] = useState(false);
   const [streamingWorkText, setStreamingWorkText] = useState("");
@@ -230,21 +262,144 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
+    let cancelled = false;
+    let unlistenArt: (() => void) | undefined;
+
     void (async () => {
+      const bootStart = performance.now();
+
+      // Brief dark ember beat so the flame genuinely kindles from pitch black
+      await new Promise((r) => window.setTimeout(r, 220));
+      if (cancelled) return;
+
+      // 1) Load library, settings, and studio images
+      setOpeningProgress(18);
+      setOpeningStatusText("서재의 기록을 깨우는 중...");
       await refreshBooks();
       try {
         const [s, studioList] = await Promise.all([
           api.getSettings(),
           api.listStudioImages(),
         ]);
-        setSettings(s);
-        setStudioImages(studioList);
+        if (!cancelled) {
+          setSettings(s);
+          setStudioImages(studioList);
+          // Sync UI prefs from unified settings.json
+          if (typeof s.blurMedia === "boolean") {
+            setBlurMedia(s.blurMedia);
+            try {
+              localStorage.setItem("storychat_blur_media", s.blurMedia ? "1" : "0");
+            } catch {
+              // ignore
+            }
+          }
+          if (typeof s.useImageBackground === "boolean") {
+            setUseImageBackground(s.useImageBackground);
+            try {
+              localStorage.setItem(
+                "storychat_use_img_bg",
+                s.useImageBackground ? "1" : "0"
+              );
+            } catch {
+              // ignore
+            }
+          }
+        }
       } catch (e) {
         reportError(e);
       }
+      if (cancelled) return;
+
+      setStartupSteps((prev) => ({ ...prev, library: "done", writer: "loading" }));
+      setOpeningProgress(44);
+      setOpeningStatusText("AI 작가에게 불을 밝히는 중...");
+
+      // 2) Check AI writer & trigger background update check
       await recheckAgy();
       void checkForUpdates(false);
+      if (cancelled) return;
+
+      setStartupSteps((prev) => ({ ...prev, writer: "done", artEngine: "loading" }));
+      setOpeningProgress(68);
+      setOpeningStatusText("화풍 엔진을 예열하는 중...");
+
+      // 3) Wait briefly for local art engine (ComfyUI) if installed and auto-starting
+      try {
+        const st = await api.getLocalArtEngineStatus();
+        if (cancelled) return;
+
+        if (st.installed && !st.running) {
+          setOpeningStatusText("화풍 엔진을 예열하는 중...");
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              window.clearInterval(pollId);
+              window.clearTimeout(timeoutId);
+              unlistenArt?.();
+              resolve();
+            };
+
+            void api
+              .onLocalArtEngineStatus((status) => {
+                if (status.running) finish();
+              })
+              .then((fn) => {
+                unlistenArt = fn;
+                if (settled) fn();
+              });
+
+            let ticks = 0;
+            const pollId = window.setInterval(() => {
+              ticks += 1;
+              setOpeningProgress((p) => Math.min(92, Math.max(p, 66 + ticks * 3)));
+              void api
+                .getLocalArtEngineStatus()
+                .then((cur) => {
+                  if (cur.running) finish();
+                })
+                .catch(() => {});
+            }, 1100);
+
+            // Never block startup forever — proceed after 9.5s while ComfyUI finishes silently
+            const timeoutId = window.setTimeout(finish, 9500);
+          });
+          if (!cancelled) {
+            setStartupSteps((prev) => ({ ...prev, artEngine: "done" }));
+          }
+        } else {
+          setStartupSteps((prev) => ({
+            ...prev,
+            artEngine: st.installed ? "done" : "skipped",
+          }));
+        }
+      } catch {
+        if (!cancelled) {
+          setStartupSteps((prev) => ({ ...prev, artEngine: "skipped" }));
+        }
+      }
+      if (cancelled) return;
+
+      setOpeningProgress(94);
+      setOpeningStatusText("불꽃이 깨어났습니다");
+
+      // Let the fire kindle smoothly from pitch dark to full golden glow before the opening spark burst
+      const elapsed = performance.now() - bootStart;
+      const minCadenceMs = 1950;
+      if (elapsed < minCadenceMs) {
+        await new Promise((r) => window.setTimeout(r, minCadenceMs - elapsed));
+      }
+      if (cancelled) return;
+
+      setOpeningProgress(100);
+      setOpeningReady(true);
     })();
+
+    return () => {
+      cancelled = true;
+      unlistenArt?.();
+    };
   }, [refreshBooks, recheckAgy, checkForUpdates, reportError]);
 
   useEffect(() => {
@@ -257,6 +412,47 @@ export const App: React.FC = () => {
     }
     void refreshBookData(selectedBookId);
   }, [selectedBookId, refreshBookData]);
+
+  const autoPopulatedBooksRef = useRef<Set<string>>(new Set());
+
+  const autoGenerateProfilesForBook = useCallback(async (bookId: string) => {
+    if (autoPopulatedBooksRef.current.has(bookId)) return;
+    autoPopulatedBooksRef.current.add(bookId);
+
+    try {
+      const chars = await api.listCharacters(bookId);
+      const missing = chars.filter((c) => !c.avatarImagePath);
+      if (missing.length === 0) return;
+
+      for (const ch of missing) {
+        setGeneratingCharIds((prev) => ({ ...prev, [ch.id]: true }));
+        try {
+          const updated = await api.generateCharacterAvatar(bookId, ch.id, false);
+          if (selectedBookIdRef.current === bookId) {
+            setCharacters((prev) =>
+              prev.map((c) => (c.id === updated.id ? updated : c))
+            );
+          }
+        } catch {
+          // Silently skip if art engine isn't ready yet; visual_design will still auto-lock on first scene!
+        } finally {
+          setGeneratingCharIds((prev) => {
+            const next = { ...prev };
+            delete next[ch.id];
+            return next;
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Auto-generate missing character profiles when a book is opened after startup
+  useEffect(() => {
+    if (!openingDone || !selectedBookId) return;
+    void autoGenerateProfilesForBook(selectedBookId);
+  }, [openingDone, selectedBookId, autoGenerateProfilesForBook]);
 
   useEffect(() => {
     let unlistenChat: (() => void) | undefined;
@@ -296,6 +492,11 @@ export const App: React.FC = () => {
 
     void api
       .onImageProgress((payload) => {
+        if (payload.status === "generating") {
+          setAnimateProgress(payload.detail);
+        } else {
+          setAnimateProgress("");
+        }
         if (payload.messageId === "studio") {
           if (payload.status === "generating") {
             setStudioImgProgress(payload.detail);
@@ -339,6 +540,126 @@ export const App: React.FC = () => {
     };
   }, [selectedBookId]);
 
+  // Global persistent listeners for model & engine downloads (survives closing Settings/Book modals!)
+  useEffect(() => {
+    let unlistenModel: (() => void) | undefined;
+    let unlistenArtEng: (() => void) | undefined;
+    let unlistenEmbLlm: (() => void) | undefined;
+    let unlistenChars: (() => void) | undefined;
+    let unlistenChoices: (() => void) | undefined;
+
+    void api
+      .onModelDownloadProgress((p) => {
+        const curatedImg = CURATED_IMAGE_MODELS.find((m) => m.id === p.modelId);
+        const curatedLlm = CURATED_LOCAL_CHAT_MODELS.find((m) => m.id === p.modelId);
+        const title = curatedImg
+          ? curatedImg.name
+          : curatedLlm
+          ? curatedLlm.name
+          : p.fileName
+          ? p.fileName.replace(/\.(safetensors|ckpt|gguf)$/i, "")
+          : "모델";
+        downloadStore.upsert({
+          id: `model:${p.modelId}`,
+          kind: "model",
+          modelId: p.modelId,
+          title,
+          detail: p.detail,
+          percent: p.status === "downloading" ? p.percent : p.status === "done" ? 100 : null,
+          status:
+            p.status === "done"
+              ? "done"
+              : p.status === "error"
+              ? "error"
+              : "running",
+        });
+      })
+      .then((fn) => {
+        unlistenModel = fn;
+      });
+
+    void api
+      .onEngineInstallProgress((p) => {
+        const pctMatch = p.detail.match(/(\d+)%/);
+        downloadStore.upsert({
+          id: "art-engine",
+          kind: "art-engine",
+          title: "로컬 화풍 도우미",
+          detail: `${p.step} · ${p.detail}`,
+          percent: pctMatch ? Number(pctMatch[1]) : p.status === "done" ? 100 : null,
+          status:
+            p.status === "done"
+              ? "done"
+              : p.status === "error"
+              ? "error"
+              : "running",
+        });
+      })
+      .then((fn) => {
+        unlistenArtEng = fn;
+      });
+
+    void api
+      .onEmbeddedLlmProgress((p) => {
+        const pctMatch = p.detail.match(/(\d+)%/);
+        downloadStore.upsert({
+          id: "embedded-llm",
+          kind: "embedded-llm",
+          title: "내장 경량 도우미 (Qwen2.5 3B)",
+          detail: `${p.step} · ${p.detail}`,
+          percent: pctMatch ? Number(pctMatch[1]) : p.status === "done" ? 100 : null,
+          status:
+            p.status === "done"
+              ? "done"
+              : p.status === "error"
+              ? "error"
+              : "running",
+        });
+      })
+      .then((fn) => {
+        unlistenEmbLlm = fn;
+      });
+
+    void api
+      .onCharactersUpdated((updatedBookId) => {
+        if (updatedBookId === selectedBookIdRef.current) {
+          void api
+            .listCharacters(updatedBookId)
+            .then((chars) => {
+              if (selectedBookIdRef.current === updatedBookId) {
+                setCharacters(chars);
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .then((fn) => {
+        unlistenChars = fn;
+      });
+
+    void api
+      .onMessageChoicesUpdated((payload) => {
+        if (payload.bookId === selectedBookIdRef.current) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === payload.messageId ? { ...m, choices: payload.choices } : m
+            )
+          );
+        }
+      })
+      .then((fn) => {
+        unlistenChoices = fn;
+      });
+
+    return () => {
+      unlistenModel?.();
+      unlistenArtEng?.();
+      unlistenEmbLlm?.();
+      unlistenChars?.();
+      unlistenChoices?.();
+    };
+  }, []);
+
   const handleCreateBook = async (input: CreateBookInput) => {
     try {
       const created = await api.createBook(input);
@@ -346,6 +667,8 @@ export const App: React.FC = () => {
       setIsImageStudioMode(false);
       setSelectedBookId(created.id);
       setActiveTab("chat");
+      // Automatically generate character designs & profile avatars in the background
+      void autoGenerateProfilesForBook(created.id);
     } catch (e) {
       reportError(e);
     }
@@ -359,6 +682,9 @@ export const App: React.FC = () => {
         const chars = await api.listCharacters(input.id);
         setCharacters(chars);
       }
+      // If the user added new characters while editing the book, auto-generate their profiles too
+      autoPopulatedBooksRef.current.delete(input.id);
+      void autoGenerateProfilesForBook(input.id);
     } catch (e) {
       reportError(e);
     }
@@ -373,6 +699,7 @@ export const App: React.FC = () => {
         const exists = prev.some((c) => c.id === saved.id);
         return exists ? prev.map((c) => (c.id === saved.id ? saved : c)) : [...prev, saved];
       });
+      await refreshBooks();
       return saved;
     } catch (e) {
       reportError(e);
@@ -391,6 +718,7 @@ export const App: React.FC = () => {
     try {
       await api.deleteCharacter(characterId);
       setCharacters((prev) => prev.filter((c) => c.id !== characterId));
+      await refreshBooks();
     } catch (e) {
       reportError(e);
     }
@@ -445,6 +773,47 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleOpenAnimateLibrary = (img: LibraryImage) => {
+    setAnimateTarget({
+      sourceType: "library",
+      sourceId: img.id,
+      filePath: img.filePath,
+      title: img.sceneTitle || img.caption || "장면 일러스트",
+    });
+  };
+
+  const handleOpenAnimateStudio = (img: StudioImage) => {
+    setAnimateTarget({
+      sourceType: "studio",
+      sourceId: img.id,
+      filePath: img.filePath,
+      title: img.prompt.slice(0, 42) || "스튜디오 이미지",
+    });
+  };
+
+  const handleStartAnimate = async (input: AnimateImageInput) => {
+    if (isAnimatingImage) return;
+    setIsAnimatingImage(true);
+    setAnimateProgress("움직이는 이미지를 준비하고 있어요...");
+    setErrorBanner(null);
+    try {
+      const res = await api.animateImage(input);
+      if (res.studioImage) {
+        setStudioImages((prev) => [res.studioImage!, ...prev]);
+      }
+      if (res.libraryImage && selectedBookIdRef.current === res.libraryImage.bookId) {
+        setImages((prev) => [res.libraryImage!, ...prev]);
+        await refreshBooks();
+      }
+      setAnimateTarget(null);
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setIsAnimatingImage(false);
+      setAnimateProgress("");
+    }
+  };
+
   const handleDeleteBook = async (book: Book) => {
     const ok = await askConfirm({
       title: "책 삭제",
@@ -462,7 +831,12 @@ export const App: React.FC = () => {
   };
 
   const triggerImageGeneration = useCallback(
-    async (bookId: string, message: Message, customPrompt?: string) => {
+    async (
+      bookId: string,
+      message: Message,
+      customPrompt?: string,
+      useCustomPrompt = false
+    ) => {
       const promptToUse =
         customPrompt?.trim() ||
         message.imagePrompt?.trim() ||
@@ -481,6 +855,7 @@ export const App: React.FC = () => {
           sceneTitle: message.sceneTitle || `${message.turnIndex}번째 장면`,
           caption: message.sceneTitle || `장면 ${message.turnIndex} 일러스트`,
           turnIndex: message.turnIndex,
+          useCustomPrompt,
         });
         if (selectedBookIdRef.current === bookId) {
           setImages((prev) => (prev.some((i) => i.id === img.id) ? prev : [img, ...prev]));
@@ -499,75 +874,197 @@ export const App: React.FC = () => {
     [refreshBooks, reportError]
   );
 
-  const handleStartOpening = async () => {
-    if (!selectedBook || isStreamingChat) return;
-    setErrorBanner(null);
-    setIsStreamingChat(true);
-    setStreamingChatText("");
-    try {
-      const result = await api.startBookOpening(selectedBook.id);
-      await refreshBookData(selectedBook.id);
-      await refreshBooks();
+  const stopAutoPlay = useCallback(() => {
+    setAutoPlayActive(false);
+    setAutoPlayStatus("");
+  }, []);
 
-      if (result.shouldGenerateImage && result.assistantMessage) {
-        void triggerImageGeneration(
-          selectedBook.id,
-          result.assistantMessage,
-          result.suggestedImagePrompt ?? undefined
-        );
-      }
-    } catch (e) {
-      reportError(e);
-    } finally {
-      setIsStreamingChat(false);
-      setStreamingChatText("");
+  const handleToggleAutoPlay = useCallback((next: boolean) => {
+    if (next) {
+      setErrorBanner(null);
+      setAutoPlayTurnsDone(0);
+      setAutoPlayActive(true);
+    } else {
+      setAutoPlayActive(false);
+      setAutoPlayStatus("");
     }
-  };
+  }, []);
 
-  const handleSendMessage = async (content: string) => {
-    if (!selectedBook || isStreamingChat) return;
-    setErrorBanner(null);
-    setIsStreamingChat(true);
-    setStreamingChatText("");
+  // Automatically stop Auto-Play when switching books or leaving the chat stage
+  useEffect(() => {
+    setAutoPlayActive(false);
+    setAutoPlayTurnsDone(0);
+    setAutoPlayStatus("");
+  }, [selectedBookId]);
 
-    const optimisticId = `temp-${Date.now()}`;
-    const optimisticUser: Message = {
-      id: optimisticId,
-      bookId: selectedBook.id,
-      role: "user",
-      content,
-      sceneTitle: null,
-      mood: null,
-      imagePrompt: null,
-      choices: [],
-      turnIndex: (messages[messages.length - 1]?.turnIndex ?? 0) + 1,
-      createdAt: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, optimisticUser]);
-
-    try {
-      const result = await api.sendChatMessage(selectedBook.id, content);
-      await refreshBookData(selectedBook.id);
-      await refreshBooks();
-
-      if (result.shouldGenerateImage && result.assistantMessage) {
-        void triggerImageGeneration(
-          selectedBook.id,
-          result.assistantMessage,
-          result.suggestedImagePrompt ?? undefined
-        );
-      }
-    } catch (e) {
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
-      reportError(e);
-    } finally {
-      setIsStreamingChat(false);
-      setStreamingChatText("");
+  useEffect(() => {
+    if (activeTab !== "chat" || isImageStudioMode) {
+      setAutoPlayActive(false);
+      setAutoPlayStatus("");
     }
-  };
+  }, [activeTab, isImageStudioMode]);
+
+  const handleStartOpening = useCallback(
+    async (fromAutoPlay = false) => {
+      if (!selectedBook || isStreamingChat) return;
+      if (!fromAutoPlay) stopAutoPlay();
+      setErrorBanner(null);
+      setIsStreamingChat(true);
+      setStreamingChatText("");
+      try {
+        const result = await api.startBookOpening(selectedBook.id);
+        await refreshBookData(selectedBook.id);
+        await refreshBooks();
+
+        if (result.shouldGenerateImage && result.assistantMessage) {
+          void triggerImageGeneration(
+            selectedBook.id,
+            result.assistantMessage,
+            result.suggestedImagePrompt ?? undefined
+          );
+        }
+      } catch (e) {
+        stopAutoPlay();
+        reportError(e);
+      } finally {
+        setIsStreamingChat(false);
+        setStreamingChatText("");
+      }
+    },
+    [
+      selectedBook,
+      isStreamingChat,
+      stopAutoPlay,
+      refreshBookData,
+      refreshBooks,
+      triggerImageGeneration,
+      reportError,
+    ]
+  );
+
+  const handleSendMessage = useCallback(
+    async (content: string, fromAutoPlay = false) => {
+      if (!selectedBook || isStreamingChat) return;
+      if (!fromAutoPlay) stopAutoPlay();
+      setErrorBanner(null);
+      setIsStreamingChat(true);
+      setStreamingChatText("");
+
+      const optimisticId = `temp-${Date.now()}`;
+      const optimisticUser: Message = {
+        id: optimisticId,
+        bookId: selectedBook.id,
+        role: "user",
+        content,
+        sceneTitle: null,
+        mood: null,
+        imagePrompt: null,
+        choices: [],
+        turnIndex: (messages[messages.length - 1]?.turnIndex ?? 0) + 1,
+        createdAt: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, optimisticUser]);
+
+      try {
+        const result = await api.sendChatMessage(selectedBook.id, content);
+        await refreshBookData(selectedBook.id);
+        await refreshBooks();
+
+        if (result.shouldGenerateImage && result.assistantMessage) {
+          void triggerImageGeneration(
+            selectedBook.id,
+            result.assistantMessage,
+            result.suggestedImagePrompt ?? undefined
+          );
+        }
+      } catch (e) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+        stopAutoPlay();
+        reportError(e);
+      } finally {
+        setIsStreamingChat(false);
+        setStreamingChatText("");
+      }
+    },
+    [
+      selectedBook,
+      isStreamingChat,
+      stopAutoPlay,
+      messages,
+      refreshBookData,
+      refreshBooks,
+      triggerImageGeneration,
+      reportError,
+    ]
+  );
+
+  // Auto-Chat Loop: smoothly waits for streaming & scene image, then advances to the next beat
+  const pendingImgCount = Object.keys(generatingImageMsgIds).length;
+  useEffect(() => {
+    if (!autoPlayActive || !selectedBook || activeTab !== "chat" || isImageStudioMode) {
+      return;
+    }
+    if (errorBanner) {
+      setAutoPlayActive(false);
+      setAutoPlayStatus("");
+      return;
+    }
+    if (isStreamingChat) {
+      setAutoPlayStatus("running");
+      return;
+    }
+    if (pendingImgCount > 0) {
+      setAutoPlayStatus("waiting_image");
+      return;
+    }
+    if (autoPlayMaxTurns > 0 && autoPlayTurnsDone >= autoPlayMaxTurns) {
+      setAutoPlayActive(false);
+      setAutoPlayStatus("");
+      return;
+    }
+
+    setAutoPlayStatus("countdown");
+    const timer = window.setTimeout(() => {
+      if (messages.length === 0) {
+        setAutoPlayTurnsDone((n) => n + 1);
+        void handleStartOpening(true);
+        return;
+      }
+
+      const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+      let nextPrompt =
+        "방금 장면에 이어서 등장인물들의 대화와 사건을 흥미롭고 자연스럽게 이어서 전개해 주세요.";
+      if (autoPlayMode === "choices" && lastAssistant && lastAssistant.choices.length > 0) {
+        const pool = lastAssistant.choices.filter((c) => c.trim().length > 0);
+        if (pool.length > 0) {
+          nextPrompt = pool[Math.floor(Math.random() * pool.length)];
+        }
+      }
+
+      setAutoPlayTurnsDone((n) => n + 1);
+      void handleSendMessage(nextPrompt, true);
+    }, 1800);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    autoPlayActive,
+    autoPlayMaxTurns,
+    autoPlayTurnsDone,
+    autoPlayMode,
+    selectedBook,
+    activeTab,
+    isImageStudioMode,
+    isStreamingChat,
+    pendingImgCount,
+    errorBanner,
+    messages,
+    handleStartOpening,
+    handleSendMessage,
+  ]);
 
   const handleResetChat = async () => {
     if (!selectedBook) return;
+    stopAutoPlay();
     const ok = await askConfirm({
       title: "이야기 다시 시작",
       description:
@@ -601,6 +1098,7 @@ export const App: React.FC = () => {
 
   const handleRegenerateLastTurn = async () => {
     if (!selectedBook || isStreamingChat) return;
+    stopAutoPlay();
     setErrorBanner(null);
     setIsStreamingChat(true);
     setStreamingChatText("");
@@ -807,6 +1305,46 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
+    if (settings) {
+      void api
+        .saveSettings({
+          agyPath: settings.agyPath,
+          defaultModel: settings.defaultModel,
+          defaultEffort: settings.defaultEffort,
+          playerGender: settings.playerGender,
+          chatProvider:
+            (settings.chatProvider as "agy" | "embedded" | "openai_compat") || "agy",
+          llmBaseUrl: settings.llmBaseUrl,
+          llmApiKey: settings.llmApiKey,
+          llmModel: settings.llmModel,
+          llmTemperature: settings.llmTemperature,
+          embeddedChatModel: settings.embeddedChatModel,
+          embeddedLlmGpu: settings.embeddedLlmGpu,
+          geminiSupportEnabled: settings.geminiSupportEnabled,
+          llmModelsDir: settings.llmModelsDir,
+          imagePromptProvider:
+            (settings.imagePromptProvider as "same" | "embedded" | "openai_compat") ||
+            "same",
+          imagePromptBaseUrl: settings.imagePromptBaseUrl,
+          imagePromptApiKey: settings.imagePromptApiKey,
+          imagePromptModel: settings.imagePromptModel,
+          imageProvider: (settings.imageProvider as "agy" | "comfyui") || "agy",
+          comfyuiUrl: settings.comfyuiUrl,
+          comfyuiCheckpoint: settings.comfyuiCheckpoint,
+          comfyuiLora: settings.comfyuiLora,
+          comfyuiLoraStrength: settings.comfyuiLoraStrength,
+          comfyuiWidth: settings.comfyuiWidth,
+          comfyuiHeight: settings.comfyuiHeight,
+          comfyuiSteps: settings.comfyuiSteps,
+          comfyuiCfg: settings.comfyuiCfg,
+          comfyuiNegativePrompt: settings.comfyuiNegativePrompt,
+          setupCompleted: settings.setupCompleted,
+          blurMedia: next,
+          useImageBackground,
+        })
+        .then(setSettings)
+        .catch(() => {});
+    }
   };
 
   const handleToggleImageBackground = (next: boolean) => {
@@ -816,7 +1354,56 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
+    if (settings) {
+      void api
+        .saveSettings({
+          agyPath: settings.agyPath,
+          defaultModel: settings.defaultModel,
+          defaultEffort: settings.defaultEffort,
+          playerGender: settings.playerGender,
+          chatProvider:
+            (settings.chatProvider as "agy" | "embedded" | "openai_compat") || "agy",
+          llmBaseUrl: settings.llmBaseUrl,
+          llmApiKey: settings.llmApiKey,
+          llmModel: settings.llmModel,
+          llmTemperature: settings.llmTemperature,
+          embeddedChatModel: settings.embeddedChatModel,
+          embeddedLlmGpu: settings.embeddedLlmGpu,
+          geminiSupportEnabled: settings.geminiSupportEnabled,
+          llmModelsDir: settings.llmModelsDir,
+          imagePromptProvider:
+            (settings.imagePromptProvider as "same" | "embedded" | "openai_compat") ||
+            "same",
+          imagePromptBaseUrl: settings.imagePromptBaseUrl,
+          imagePromptApiKey: settings.imagePromptApiKey,
+          imagePromptModel: settings.imagePromptModel,
+          imageProvider: (settings.imageProvider as "agy" | "comfyui") || "agy",
+          comfyuiUrl: settings.comfyuiUrl,
+          comfyuiCheckpoint: settings.comfyuiCheckpoint,
+          comfyuiLora: settings.comfyuiLora,
+          comfyuiLoraStrength: settings.comfyuiLoraStrength,
+          comfyuiWidth: settings.comfyuiWidth,
+          comfyuiHeight: settings.comfyuiHeight,
+          comfyuiSteps: settings.comfyuiSteps,
+          comfyuiCfg: settings.comfyuiCfg,
+          comfyuiNegativePrompt: settings.comfyuiNegativePrompt,
+          setupCompleted: settings.setupCompleted,
+          blurMedia,
+          useImageBackground: next,
+        })
+        .then(setSettings)
+        .catch(() => {});
+    }
   };
+
+  useEffect(() => {
+    if (openingDone && settings && !autoWizardCheckedRef.current) {
+      autoWizardCheckedRef.current = true;
+      if (!settings.setupCompleted) {
+        setSetupWizardOpen(true);
+      }
+    }
+  }, [openingDone, settings]);
 
   const handlePinBackgroundImage = (bookId: string, imageId: string | null) => {
     setPinnedBgByBook((prev) => {
@@ -855,11 +1442,26 @@ export const App: React.FC = () => {
         workCount={works.length}
         updateInfo={updateInfo}
         onSelectTab={setActiveTab}
+        onOpenStoryChat={() => {
+          setIsImageStudioMode(false);
+          setErrorBanner(null);
+        }}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
       />
 
       {/* Body Split */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {!openingDone && (
+          <OpeningSplash
+            progress={openingProgress}
+            statusText={openingStatusText}
+            steps={startupSteps}
+            isReady={openingReady}
+            onBeginReveal={() => setOpeningRevealing(true)}
+            onComplete={() => setOpeningDone(true)}
+          />
+        )}
+
         <Sidebar
           books={books}
           selectedBookId={selectedBookId}
@@ -871,6 +1473,10 @@ export const App: React.FC = () => {
           onSelectBook={(id) => {
             setIsImageStudioMode(false);
             setSelectedBookId(id);
+            setErrorBanner(null);
+          }}
+          onOpenStoryChat={() => {
+            setIsImageStudioMode(false);
             setErrorBanner(null);
           }}
           onOpenImageStudio={() => {
@@ -910,6 +1516,7 @@ export const App: React.FC = () => {
               blurMedia={blurMedia}
               onToggleBlurMedia={handleToggleBlurMedia}
               onGenerate={handleGenerateStudioImage}
+              onAnimateImage={handleOpenAnimateStudio}
               onDelete={handleDeleteStudioImage}
               onOpenInExplorer={handleOpenInExplorer}
             />
@@ -934,13 +1541,27 @@ export const App: React.FC = () => {
                   onPinBackgroundImage={(imgId) =>
                     handlePinBackgroundImage(selectedBook.id, imgId)
                   }
-                  onStartOpening={handleStartOpening}
-                  onSendMessage={handleSendMessage}
+                  onStartOpening={() => handleStartOpening(false)}
+                  onSendMessage={(content) => handleSendMessage(content, false)}
+                  autoPlayActive={autoPlayActive}
+                  autoPlayMaxTurns={autoPlayMaxTurns}
+                  autoPlayTurnsDone={autoPlayTurnsDone}
+                  autoPlayMode={autoPlayMode}
+                  autoPlayStatus={autoPlayStatus}
+                  onToggleAutoPlay={handleToggleAutoPlay}
+                  onChangeAutoPlayMaxTurns={setAutoPlayMaxTurns}
+                  onChangeAutoPlayMode={setAutoPlayMode}
                   onRefreshChoices={handleRefreshChoices}
                   onRegenerateLastTurn={handleRegenerateLastTurn}
                   onGenerateImageForMessage={(msg, customPrompt) =>
-                    triggerImageGeneration(selectedBook.id, msg, customPrompt)
+                    triggerImageGeneration(
+                      selectedBook.id,
+                      msg,
+                      customPrompt,
+                      Boolean(customPrompt?.trim())
+                    )
                   }
+                  onAnimateLibraryImage={handleOpenAnimateLibrary}
                   onResetChat={handleResetChat}
                   onToggleAutoImage={async (next) =>
                     handleUpdateBook({ id: selectedBook.id, autoImage: next })
@@ -983,6 +1604,7 @@ export const App: React.FC = () => {
                     setPreviewImage(null);
                     setActiveTab("chat");
                   }}
+                  onAnimateImage={handleOpenAnimateLibrary}
                   onDeleteImage={handleDeleteImage}
                   onOpenInExplorer={handleOpenInExplorer}
                 />
@@ -1004,41 +1626,15 @@ export const App: React.FC = () => {
                 />
               )}
             </>
+          ) : openingDone || openingRevealing ? (
+            <MysticWelcomeStage
+              onCreateBook={() => {
+                setEditingBook(null);
+                setBookModalOpen(true);
+              }}
+            />
           ) : (
-            <div className="flex-1 flex items-center justify-center p-8 bg-[#0F0F11]">
-              <div className="max-w-md text-center space-y-4">
-                <img
-                  src="/app-icon.png"
-                  alt="StoryChat"
-                  draggable={false}
-                  className="w-16 h-16 rounded-2xl mx-auto shadow-xl"
-                />
-                <div>
-                  <h1 className="text-[22px] font-semibold text-zinc-100 tracking-tight">
-                    당신의 대화가 한 권의 책이 됩니다
-                  </h1>
-                  <p className="text-[13.5px] text-zinc-400 mt-2.5 leading-relaxed">
-                    원하는 세계관으로 AI와 이야기를 나누어 보세요.
-                    <br />
-                    장면마다 어울리는 일러스트가 자동으로 그려져 보관되고,
-                    <br />
-                    플레이가 끝나면 소설이나 시나리오 등 원하는 작품으로 완성할 수 있어요.
-                  </p>
-                </div>
-                <div className="pt-1">
-                  <Button
-                    size="lg"
-                    onClick={() => {
-                      setEditingBook(null);
-                      setBookModalOpen(true);
-                    }}
-                  >
-                    <Plus className="w-4 h-4 stroke-[2.2]" />
-                    <span>첫 번째 책 만들기</span>
-                  </Button>
-                </div>
-              </div>
-            </div>
+            <div className="flex-1 min-h-0 bg-[#060504]" />
           )}
         </main>
       </div>
@@ -1047,6 +1643,7 @@ export const App: React.FC = () => {
       <BookModal
         open={bookModalOpen}
         editingBook={editingBook}
+        defaultPlayerGender={settings?.playerGender || ""}
         onClose={() => setBookModalOpen(false)}
         onCreate={handleCreateBook}
         onUpdate={handleUpdateBook}
@@ -1060,11 +1657,28 @@ export const App: React.FC = () => {
         checkingUpdate={checkingUpdate}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
+        onReloadSettings={(next) => {
+          setSettings(next);
+          setBlurMedia(next.blurMedia);
+          setUseImageBackground(next.useImageBackground);
+        }}
+        onOpenSetupWizard={() => setSetupWizardOpen(true)}
         onRecheckAgy={recheckAgy}
         onCheckUpdate={() => checkForUpdates(true)}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
         onOpenDataDir={handleOpenInExplorer}
       />
+
+      {settings && (
+        <SetupWizard
+          open={setupWizardOpen}
+          settings={settings}
+          blurMedia={blurMedia}
+          onSaveSettings={handleSaveSettings}
+          onChangeBlurMedia={handleToggleBlurMedia}
+          onClose={() => setSetupWizardOpen(false)}
+        />
+      )}
 
       <UpdateModal
         open={updateModalOpen}
@@ -1077,11 +1691,21 @@ export const App: React.FC = () => {
         onOpenReleasePage={handleOpenExternalUrl}
       />
 
+      <AnimateDialog
+        target={animateTarget}
+        isAnimating={isAnimatingImage}
+        progressText={animateProgress}
+        onClose={() => setAnimateTarget(null)}
+        onStartAnimate={handleStartAnimate}
+      />
+
       <ConfirmDialog
         state={confirmState}
         onConfirm={() => resolveConfirm(true)}
         onCancel={() => resolveConfirm(false)}
       />
+
+      <DownloadDock />
     </div>
   );
 };

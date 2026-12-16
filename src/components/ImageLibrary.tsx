@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   BookmarkCheck,
+  Film,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
@@ -9,7 +10,7 @@ import {
   Trash2,
   Wallpaper,
 } from "lucide-react";
-import type { Book, LibraryImage } from "../types";
+import { isAnimatedImagePath, type Book, type LibraryImage } from "../types";
 import { toAssetUrl } from "../api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,7 @@ interface ImageLibraryProps {
   onRegenerateImage: (img: LibraryImage) => Promise<void>;
   onSetBookCover: (imageId: string) => Promise<void>;
   onUseAsBackground: (imageId: string) => void;
+  onAnimateImage: (img: LibraryImage) => void;
   onDeleteImage: (imageId: string) => Promise<void>;
   onOpenInExplorer: (path: string) => Promise<void>;
 }
@@ -52,6 +54,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   onRegenerateImage,
   onSetBookCover,
   onUseAsBackground,
+  onAnimateImage,
   onDeleteImage,
   onOpenInExplorer,
 }) => {
@@ -162,6 +165,12 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                           <span>책 표지</span>
                         </Badge>
                       )}
+                      {isAnimatedImagePath(img.filePath) && (
+                        <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-emerald-500/85 text-zinc-950 font-bold text-[10px] flex items-center gap-1 shadow">
+                          <Film className="w-3 h-3" />
+                          <span>모션</span>
+                        </span>
+                      )}
                       {img.turnIndex > 0 && (
                         <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-sm text-[10px] text-zinc-200">
                           장면 {img.turnIndex}
@@ -195,6 +204,20 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                           {isCover ? "현재 표지" : "표지로 지정"}
                         </button>
                         <div className="flex items-center gap-0.5">
+                          {!isAnimatedImagePath(img.filePath) && (
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onAnimateImage(img);
+                              }}
+                              title="움직이는 이미지로 만들기"
+                              className="text-amber-300 hover:text-amber-200"
+                            >
+                              <Film className="w-3.5 h-3.5" />
+                            </Button>
+                          )}
                           <Button
                             size="icon-sm"
                             variant="ghost"
@@ -279,6 +302,20 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                       : "채팅 배경으로 사용"}
                   </span>
                 </Button>
+                {!isAnimatedImagePath(previewImage.filePath) && (
+                  <Button
+                    size="sm"
+                    variant="amber"
+                    onClick={() => {
+                      const target = previewImage;
+                      onSetPreview(null);
+                      onAnimateImage(target);
+                    }}
+                  >
+                    <Film className="w-3.5 h-3.5" />
+                    <span>움직이게 만들기</span>
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="secondary"

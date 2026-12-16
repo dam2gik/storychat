@@ -6,6 +6,7 @@ import {
   BookOpen,
   Compass,
   EyeOff,
+  Film,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
@@ -14,22 +15,25 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Square,
   UserRound,
   Users,
   Wallpaper,
   Wand2,
   X,
 } from "lucide-react";
-import type {
-  Book,
-  CharacterProfile,
-  LibraryImage,
-  Message,
-  UpsertCharacterInput,
+import {
+  isAnimatedImagePath,
+  type Book,
+  type CharacterProfile,
+  type LibraryImage,
+  type Message,
+  type UpsertCharacterInput,
 } from "../types";
 import { toAssetUrl } from "../api";
 import { parseStorySegments, speakerPalette } from "../utils/storyParser";
@@ -65,9 +69,18 @@ interface ChatStageProps {
   onPinBackgroundImage: (imageId: string | null) => void;
   onStartOpening: () => Promise<void>;
   onSendMessage: (content: string) => Promise<void>;
+  autoPlayActive: boolean;
+  autoPlayMaxTurns: number;
+  autoPlayTurnsDone: number;
+  autoPlayMode: "choices" | "continue";
+  autoPlayStatus: "" | "running" | "waiting_image" | "countdown";
+  onToggleAutoPlay: (next: boolean) => void;
+  onChangeAutoPlayMaxTurns: (max: number) => void;
+  onChangeAutoPlayMode: (mode: "choices" | "continue") => void;
   onRefreshChoices: (messageId: string) => Promise<void>;
   onRegenerateLastTurn: () => Promise<void>;
   onGenerateImageForMessage: (message: Message, customPrompt?: string) => Promise<void>;
+  onAnimateLibraryImage: (img: LibraryImage) => void;
   onResetChat: () => Promise<void>;
   onToggleAutoImage: (next: boolean) => Promise<void>;
   onToggleIsAdult: (next: boolean) => Promise<void>;
@@ -226,9 +239,18 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   onPinBackgroundImage,
   onStartOpening,
   onSendMessage,
+  autoPlayActive,
+  autoPlayMaxTurns,
+  autoPlayTurnsDone,
+  autoPlayMode,
+  autoPlayStatus,
+  onToggleAutoPlay,
+  onChangeAutoPlayMaxTurns,
+  onChangeAutoPlayMode,
   onRefreshChoices,
   onRegenerateLastTurn,
   onGenerateImageForMessage,
+  onAnimateLibraryImage,
   onResetChat,
   onToggleAutoImage,
   onToggleIsAdult,
@@ -363,6 +385,33 @@ export const ChatStage: React.FC<ChatStageProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <Button
               size="xs"
+              variant={autoPlayActive ? "secondary" : "ghost"}
+              onClick={() => onToggleAutoPlay(!autoPlayActive)}
+              title={autoPlayActive ? "자동 대화 정지" : "AI가 자동으로 이야기를 이어가요"}
+              className={cn(
+                autoPlayActive &&
+                  "bg-emerald-500/20 border-emerald-400/45 text-emerald-100 hover:bg-emerald-500/30"
+              )}
+            >
+              {autoPlayActive ? (
+                <>
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  <span>
+                    자동 대화 중 ·{" "}
+                    {autoPlayMaxTurns > 0
+                      ? `${autoPlayTurnsDone}/${autoPlayMaxTurns}`
+                      : `${autoPlayTurnsDone}턴`}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3" />
+                  <span>자동 대화</span>
+                </>
+              )}
+            </Button>
+            <Button
+              size="xs"
               variant={useImageBackground ? "secondary" : "ghost"}
               onClick={() => onToggleImageBackground(!useImageBackground)}
               title="생성된 이미지를 채팅 배경으로 사용"
@@ -456,26 +505,56 @@ export const ChatStage: React.FC<ChatStageProps> = ({
               }
 
               if (msg.role === "user") {
+                const protag = characters.find((c) => c.isProtagonist) || null;
+                const protagAvatarUrl = toAssetUrl(protag?.avatarImagePath);
+                const protagGenerating = protag ? Boolean(generatingCharIds[protag.id]) : false;
                 return (
-                  <div key={msg.id} className="flex flex-col items-end">
-                    <span
-                      className={cn(
-                        "text-[10px] mb-1 mr-1",
-                        hasActiveBg ? "text-zinc-200 drop-shadow" : "text-zinc-500"
-                      )}
-                    >
-                      나
-                    </span>
-                    <div
-                      className={cn(
-                        "max-w-[78%] px-4 py-2.5 rounded-2xl rounded-tr-[4px] border text-[13.5px] leading-relaxed whitespace-pre-wrap shadow-md",
-                        hasActiveBg
-                          ? "bg-black/72 backdrop-blur-md border-amber-400/35 text-amber-50"
-                          : "bg-[#2B2620] border-amber-400/20 text-[#F7F1E8]"
-                      )}
-                    >
-                      {msg.content}
+                  <div key={msg.id} className="flex items-start justify-end gap-2.5">
+                    <div className="flex flex-col items-end min-w-0 max-w-[78%]">
+                      <span
+                        className={cn(
+                          "text-[10px] mb-1 mr-1",
+                          hasActiveBg ? "text-zinc-200 drop-shadow" : "text-zinc-500"
+                        )}
+                      >
+                        {protag?.name || "나"}
+                      </span>
+                      <div
+                        className={cn(
+                          "px-4 py-2.5 rounded-2xl rounded-tr-[4px] border text-[13.5px] leading-relaxed whitespace-pre-wrap shadow-md",
+                          hasActiveBg
+                            ? "bg-black/72 backdrop-blur-md border-amber-400/35 text-amber-50"
+                            : "bg-[#2B2620] border-amber-400/20 text-[#F7F1E8]"
+                        )}
+                      >
+                        {msg.content}
+                      </div>
                     </div>
+                    {protag && (
+                      <button
+                        type="button"
+                        onClick={() => openCharacterSheet(protag)}
+                        title="주인공(나) 프로필 · 외형 설정"
+                        className={cn(
+                          "group/pav relative w-9 h-9 rounded-full overflow-hidden border flex items-center justify-center shrink-0 mt-4 transition cursor-pointer shadow-sm",
+                          protagAvatarUrl
+                            ? "border-amber-300/45 bg-[#141418] hover:ring-2 hover:ring-amber-400/50"
+                            : "border-amber-400/30 bg-amber-500/15 hover:brightness-125"
+                        )}
+                      >
+                        {protagGenerating ? (
+                          <Loader2 className="w-4 h-4 text-amber-300 animate-spin" />
+                        ) : protagAvatarUrl ? (
+                          <img
+                            src={protagAvatarUrl}
+                            alt={protag.name}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <UserRound className="w-4 h-4 text-amber-200" />
+                        )}
+                      </button>
+                    )}
                   </div>
                 );
               }
@@ -518,38 +597,6 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                           </Badge>
                         )}
                       </div>
-
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={Boolean(imgStatus)}
-                          onClick={() => void onGenerateImageForMessage(msg)}
-                          className="text-zinc-300 hover:text-white"
-                        >
-                          <ImagePlus className="w-3 h-3 text-amber-300" />
-                          <span>{attachedImages.length > 0 ? "이미지 다시" : "이미지 그리기"}</span>
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={Boolean(imgStatus)}
-                          onClick={() => openCustomPromptEditor(msg)}
-                        >
-                          설명 수정
-                        </Button>
-                        {isLatest && !isStreamingChat && (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => void onRegenerateLastTurn()}
-                            title="이 장면 새롭게 다시 쓰기"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>다시 쓰기</span>
-                          </Button>
-                        )}
-                      </div>
                     </div>
 
                     <StorySceneContent
@@ -561,6 +608,44 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                         openCharacterSheet(matched, speaker || "")
                       }
                     />
+
+                    {/* Action Toolbar below the story text */}
+                    <div
+                      className={cn(
+                        "flex flex-wrap items-center justify-end gap-1 pt-2 border-t",
+                        hasActiveBg ? "border-white/[0.08]" : "border-white/[0.05]"
+                      )}
+                    >
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={Boolean(imgStatus)}
+                        onClick={() => void onGenerateImageForMessage(msg)}
+                        className="text-zinc-300 hover:text-white"
+                      >
+                        <ImagePlus className="w-3 h-3 text-amber-300" />
+                        <span>{attachedImages.length > 0 ? "이미지 재생성" : "이미지 생성"}</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={Boolean(imgStatus)}
+                        onClick={() => openCustomPromptEditor(msg)}
+                      >
+                        설명 수정
+                      </Button>
+                      {isLatest && !isStreamingChat && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void onRegenerateLastTurn()}
+                          title="이 장면 새롭게 다시 쓰기"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>다시 쓰기</span>
+                        </Button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Scene Illustrations placed BELOW the scene text */}
@@ -571,6 +656,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                         if (!url) return null;
                         const isActiveBgImg =
                           useImageBackground && activeBackgroundImage?.id === img.id;
+                        const isAnimated = isAnimatedImagePath(img.filePath);
                         return (
                           <figure
                             key={img.id}
@@ -585,11 +671,31 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                                 blurMedia && "blur-xl group-hover:blur-none"
                               )}
                             />
+                            {isAnimated && (
+                              <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full bg-emerald-500/85 text-zinc-950 font-bold text-[10px] flex items-center gap-1 shadow">
+                                <Film className="w-3 h-3" />
+                                <span>모션</span>
+                              </span>
+                            )}
                             <figcaption className="px-3 py-1.5 bg-black/80 backdrop-blur-sm border-t border-white/[0.08] flex items-center justify-between gap-2 text-[11px]">
                               <span className="text-zinc-200 truncate">
                                 {img.caption || img.sceneTitle}
                               </span>
-                              <div className="flex items-center gap-2 shrink-0">
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {!isAnimated && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onAnimateLibraryImage(img);
+                                    }}
+                                    className="px-2 py-0.5 rounded text-[10.5px] flex items-center gap-1 bg-amber-400/15 hover:bg-amber-400/25 text-amber-200 transition cursor-pointer"
+                                    title="이 이미지를 움직이는 이미지로 변환"
+                                  >
+                                    <Film className="w-3 h-3" />
+                                    <span>움직이게</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -607,7 +713,6 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                                   <Wallpaper className="w-3 h-3" />
                                   <span>{isActiveBgImg ? "배경 적용됨" : "배경으로 쓰기"}</span>
                                 </button>
-                                <span className="text-zinc-500">보관함 저장됨</span>
                               </div>
                             </figcaption>
                           </figure>
@@ -756,6 +861,95 @@ export const ChatStage: React.FC<ChatStageProps> = ({
           </div>
         </div>
 
+        {/* Auto-Play Live Control Banner */}
+        {autoPlayActive && (
+          <div
+            className={cn(
+              "relative z-10 px-5 py-2 border-t border-emerald-400/20",
+              hasActiveBg ? "bg-black/78 backdrop-blur-md" : "bg-[#111715]"
+            )}
+          >
+            <div className="max-w-[700px] mx-auto flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+              <div className="flex items-center gap-2 text-emerald-200 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span className="font-medium truncate">
+                  {autoPlayStatus === "running"
+                    ? "다음 장면을 자동으로 쓰고 있어요..."
+                    : autoPlayStatus === "waiting_image"
+                    ? "장면 일러스트가 완성되면 다음 턴으로 넘어가요..."
+                    : "잠시 후 다음 장면으로 자동 진행해요..."}
+                </span>
+                <Badge
+                  variant="secondary"
+                  className="bg-emerald-500/15 border-emerald-400/30 text-emerald-200 text-[10px] shrink-0"
+                >
+                  {autoPlayMaxTurns > 0
+                    ? `${autoPlayTurnsDone} / ${autoPlayMaxTurns}턴`
+                    : `${autoPlayTurnsDone}턴 · 무제한`}
+                </Badge>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center rounded-md bg-black/40 border border-white/[0.08] p-0.5">
+                  {(
+                    [
+                      { id: "choices", label: "선택지 자동" },
+                      { id: "continue", label: "자유 전개" },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => onChangeAutoPlayMode(m.id)}
+                      className={cn(
+                        "px-2 py-0.5 rounded text-[10.5px] transition cursor-pointer",
+                        autoPlayMode === m.id
+                          ? "bg-white/[0.14] text-white font-medium"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center rounded-md bg-black/40 border border-white/[0.08] p-0.5">
+                  {[
+                    { n: 3, label: "3턴" },
+                    { n: 5, label: "5턴" },
+                    { n: 10, label: "10턴" },
+                    { n: 0, label: "무제한" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.n}
+                      type="button"
+                      onClick={() => onChangeAutoPlayMaxTurns(opt.n)}
+                      className={cn(
+                        "px-1.5 py-0.5 rounded text-[10.5px] transition cursor-pointer",
+                        autoPlayMaxTurns === opt.n
+                          ? "bg-emerald-500/25 text-emerald-100 font-medium"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <Button
+                  size="xs"
+                  variant="destructive-ghost"
+                  onClick={() => onToggleAutoPlay(false)}
+                  className="h-6 px-2 bg-rose-500/15 border border-rose-500/30 text-rose-200 hover:bg-rose-500/25"
+                >
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  <span>정지</span>
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Sleek Composer */}
         <form
           onSubmit={handleSubmit}
@@ -848,9 +1042,21 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                             <div
                               key={ch.id}
                               onClick={() => openCharacterSheet(ch)}
-                              className="group flex items-center gap-2.5 p-2 rounded-lg bg-[#131317] hover:bg-[#1C1C22] border border-white/[0.06] hover:border-white/[0.14] transition cursor-pointer"
+                              className={cn(
+                                "group flex items-center gap-2.5 p-2 rounded-lg border transition cursor-pointer",
+                                ch.isProtagonist
+                                  ? "bg-amber-500/[0.07] hover:bg-amber-500/[0.12] border-amber-400/25 hover:border-amber-300/45"
+                                  : "bg-[#131317] hover:bg-[#1C1C22] border-white/[0.06] hover:border-white/[0.14]"
+                              )}
                             >
-                              <div className="relative w-9 h-9 rounded-full overflow-hidden border border-white/[0.12] bg-[#0D0D10] flex items-center justify-center shrink-0">
+                              <div
+                                className={cn(
+                                  "relative w-9 h-9 rounded-full overflow-hidden border flex items-center justify-center shrink-0",
+                                  ch.isProtagonist
+                                    ? "border-amber-300/40 bg-amber-500/15"
+                                    : "border-white/[0.12] bg-[#0D0D10]"
+                                )}
+                              >
                                 {isGen ? (
                                   <Loader2 className="w-4 h-4 text-amber-300 animate-spin" />
                                 ) : avUrl ? (
@@ -860,15 +1066,33 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                                     className="w-full h-full object-cover"
                                   />
                                 ) : (
-                                  <UserRound className="w-4 h-4 text-zinc-500" />
+                                  <UserRound
+                                    className={cn(
+                                      "w-4 h-4",
+                                      ch.isProtagonist ? "text-amber-200" : "text-zinc-500"
+                                    )}
+                                  />
                                 )}
                               </div>
 
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1 min-w-0">
-                                  <span className="text-[12px] font-semibold text-zinc-100 truncate">
+                                  <span
+                                    className={cn(
+                                      "text-[12px] font-semibold truncate",
+                                      ch.isProtagonist ? "text-amber-100" : "text-zinc-100"
+                                    )}
+                                  >
                                     {ch.name}
                                   </span>
+                                  {ch.isProtagonist && (
+                                    <Badge
+                                      variant="amber"
+                                      className="px-1 py-0 text-[9px] shrink-0"
+                                    >
+                                      주인공
+                                    </Badge>
+                                  )}
                                   {ch.gender === "female" && (
                                     <Badge
                                       variant="rose"
@@ -990,6 +1214,52 @@ export const ChatStage: React.FC<ChatStageProps> = ({
             <div className="space-y-2">
               <div className="px-0.5 text-[10.5px] font-medium text-zinc-500">
                 연출 · 화면 옵션
+              </div>
+
+              <div
+                className={cn(
+                  "p-2.5 rounded-lg border transition-colors space-y-2",
+                  autoPlayActive
+                    ? "bg-emerald-500/10 border-emerald-400/35"
+                    : "bg-[#17171B] border-white/[0.06]"
+                )}
+              >
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-zinc-200">
+                      자동 대화 진행
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      이야기를 자동으로 이어서 전개해요
+                    </div>
+                  </div>
+                  <Switch
+                    checked={autoPlayActive}
+                    onCheckedChange={onToggleAutoPlay}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-1 pt-0.5">
+                  {[
+                    { n: 3, label: "3턴" },
+                    { n: 5, label: "5턴" },
+                    { n: 10, label: "10턴" },
+                    { n: 0, label: "무제한" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.n}
+                      type="button"
+                      onClick={() => onChangeAutoPlayMaxTurns(opt.n)}
+                      className={cn(
+                        "flex-1 py-1 rounded text-[10.5px] border transition cursor-pointer",
+                        autoPlayMaxTurns === opt.n
+                          ? "bg-emerald-500/20 border-emerald-400/45 text-emerald-100 font-medium"
+                          : "bg-black/25 border-white/[0.06] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="flex items-center justify-between gap-2.5 p-2.5 rounded-lg bg-[#17171B] border border-white/[0.06]">

@@ -146,6 +146,10 @@ impl Database {
             "ALTER TABLE books ADD COLUMN is_adult INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE books ADD COLUMN player_gender TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         let _ = conn.execute("ALTER TABLE books ADD COLUMN image_provider TEXT", []);
         let _ = conn.execute("ALTER TABLE books ADD COLUMN image_model TEXT", []);
         let _ = conn.execute("ALTER TABLE books ADD COLUMN lora_name TEXT", []);
@@ -156,7 +160,15 @@ impl Database {
         let _ = conn.execute("ALTER TABLE books ADD COLUMN chat_provider TEXT", []);
         let _ = conn.execute("ALTER TABLE books ADD COLUMN chat_model TEXT", []);
         let _ = conn.execute(
+            "ALTER TABLE books ADD COLUMN story_memory TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE book_characters ADD COLUMN gender TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE book_characters ADD COLUMN is_protagonist INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -195,7 +207,26 @@ impl Database {
         Ok(dir)
     }
 
-    pub fn get_settings(&self) -> Result<AppSettings, String> {
+    pub fn settings_json_path(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
+
+    fn write_settings_json(&self, settings: &AppSettings) -> Result<(), String> {
+        let path = self.settings_json_path();
+        let tmp_path = self.data_dir.join("settings.json.tmp");
+        let payload = serde_json::to_string_pretty(settings)
+            .map_err(|e| format!("설정 JSON 직렬화에 실패했어요: {e}"))?;
+        fs::write(&tmp_path, payload.as_bytes())
+            .map_err(|e| format!("설정 임시 파일 저장에 실패했어요: {e}"))?;
+        if let Err(_) = fs::rename(&tmp_path, &path) {
+            fs::write(&path, payload.as_bytes())
+                .map_err(|e| format!("settings.json 저장에 실패했어요: {e}"))?;
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    }
+
+    fn load_legacy_settings_from_sqlite(&self) -> AppSettings {
         let get_val = |key: &str, default: &str| -> String {
             self.conn
                 .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
@@ -207,19 +238,48 @@ impl Database {
                 .unwrap_or_else(|| default.to_string())
         };
 
-        Ok(AppSettings {
+        let legacy_row_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+            .unwrap_or(0);
+        let books_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let embedded_chat_model = get_val("embedded_chat_model", "");
+        let comfyui_checkpoint = get_val("comfyui_checkpoint", "");
+        let llm_model = get_val("llm_model", "");
+
+        // Fresh install (no legacy settings rows) or nothing configured yet -> show Setup Wizard
+        let setup_completed = legacy_row_count > 0
+            && (books_count > 0
+                || !embedded_chat_model.trim().is_empty()
+                || !comfyui_checkpoint.trim().is_empty()
+                || !llm_model.trim().is_empty());
+
+        AppSettings {
             agy_path: get_val("agy_path", "agy"),
             default_model: get_val("default_model", ""),
             default_effort: get_val("default_effort", "medium"),
+            player_gender: get_val("player_gender", ""),
             data_dir: self.data_dir.to_string_lossy().to_string(),
             chat_provider: get_val("chat_provider", "agy"),
             llm_base_url: get_val("llm_base_url", "http://127.0.0.1:11434/v1"),
             llm_api_key: get_val("llm_api_key", ""),
-            llm_model: get_val("llm_model", ""),
+            llm_model,
             llm_temperature: get_val("llm_temperature", "0.85").parse().unwrap_or(0.85),
+            embedded_chat_model,
+            embedded_llm_gpu: get_val("embedded_llm_gpu", "1") != "0",
+            gemini_support_enabled: get_val("gemini_support_enabled", "1") != "0",
+            llm_models_dir: get_val("llm_models_dir", ""),
+            image_prompt_provider: get_val("image_prompt_provider", "same"),
+            image_prompt_base_url: get_val("image_prompt_base_url", "http://127.0.0.1:11434/v1"),
+            image_prompt_api_key: get_val("image_prompt_api_key", ""),
+            image_prompt_model: get_val("image_prompt_model", ""),
             image_provider: get_val("image_provider", "agy"),
             comfyui_url: get_val("comfyui_url", "http://127.0.0.1:8188"),
-            comfyui_checkpoint: get_val("comfyui_checkpoint", ""),
+            comfyui_checkpoint,
             comfyui_lora: get_val("comfyui_lora", ""),
             comfyui_lora_strength: get_val("comfyui_lora_strength", "0.75")
                 .parse()
@@ -232,135 +292,206 @@ impl Database {
                 "comfyui_negative_prompt",
                 "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality",
             ),
-        })
+            setup_completed,
+            blur_media: get_val("blur_media", "0") == "1",
+            use_image_background: get_val("use_image_background", "0") == "1",
+        }
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings, String> {
+        let path = self.settings_json_path();
+        if path.exists() {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw) {
+                    parsed.data_dir = self.data_dir.to_string_lossy().to_string();
+                    parsed.player_gender = Self::normalize_gender(&parsed.player_gender);
+                    parsed.comfyui_lora_strength = parsed.comfyui_lora_strength.clamp(0.0, 1.5);
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // One-time migration from legacy SQLite settings table -> settings.json
+        let migrated = self.load_legacy_settings_from_sqlite();
+        let _ = self.write_settings_json(&migrated);
+        Ok(migrated)
     }
 
     pub fn save_settings(&self, input: SaveSettingsInput) -> Result<AppSettings, String> {
         let current = self.get_settings()?;
-        let pairs: Vec<(&str, String)> = vec![
-            ("agy_path", input.agy_path.trim().to_string()),
-            ("default_model", input.default_model.trim().to_string()),
-            ("default_effort", input.default_effort.trim().to_string()),
-            (
-                "chat_provider",
+        let next = AppSettings {
+            agy_path: {
+                let v = input.agy_path.trim().to_string();
+                if v.is_empty() {
+                    current.agy_path
+                } else {
+                    v
+                }
+            },
+            default_model: input.default_model.trim().to_string(),
+            default_effort: {
+                let v = input.default_effort.trim().to_string();
+                if v.is_empty() {
+                    current.default_effort
+                } else {
+                    v
+                }
+            },
+            player_gender: Self::normalize_gender(
                 input
-                    .chat_provider
-                    .unwrap_or(current.chat_provider)
-                    .trim()
-                    .to_string(),
+                    .player_gender
+                    .as_deref()
+                    .unwrap_or(&current.player_gender),
             ),
-            (
-                "llm_base_url",
-                input
-                    .llm_base_url
-                    .unwrap_or(current.llm_base_url)
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "llm_api_key",
-                input
-                    .llm_api_key
-                    .unwrap_or(current.llm_api_key)
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "llm_model",
-                input
-                    .llm_model
-                    .unwrap_or(current.llm_model)
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "llm_temperature",
-                format!(
-                    "{:.2}",
-                    input.llm_temperature.unwrap_or(current.llm_temperature)
-                ),
-            ),
-            (
-                "image_provider",
-                input
-                    .image_provider
-                    .unwrap_or(current.image_provider)
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "comfyui_url",
-                input
-                    .comfyui_url
-                    .unwrap_or(current.comfyui_url)
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "comfyui_checkpoint",
-                input
-                    .comfyui_checkpoint
-                    .unwrap_or(current.comfyui_checkpoint)
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "comfyui_lora",
-                input
-                    .comfyui_lora
-                    .unwrap_or(current.comfyui_lora)
-                    .trim()
-                    .to_string(),
-            ),
-            (
-                "comfyui_lora_strength",
-                format!(
-                    "{:.2}",
-                    input
-                        .comfyui_lora_strength
-                        .unwrap_or(current.comfyui_lora_strength)
-                        .clamp(0.0, 1.5)
-                ),
-            ),
-            (
-                "comfyui_width",
-                input.comfyui_width.unwrap_or(current.comfyui_width).to_string(),
-            ),
-            (
-                "comfyui_height",
-                input
-                    .comfyui_height
-                    .unwrap_or(current.comfyui_height)
-                    .to_string(),
-            ),
-            (
-                "comfyui_steps",
-                input.comfyui_steps.unwrap_or(current.comfyui_steps).to_string(),
-            ),
-            (
-                "comfyui_cfg",
-                format!("{:.1}", input.comfyui_cfg.unwrap_or(current.comfyui_cfg)),
-            ),
-            (
-                "comfyui_negative_prompt",
-                input
-                    .comfyui_negative_prompt
-                    .unwrap_or(current.comfyui_negative_prompt)
-                    .trim()
-                    .to_string(),
-            ),
-        ];
+            data_dir: self.data_dir.to_string_lossy().to_string(),
+            chat_provider: input
+                .chat_provider
+                .unwrap_or(current.chat_provider)
+                .trim()
+                .to_string(),
+            llm_base_url: input
+                .llm_base_url
+                .unwrap_or(current.llm_base_url)
+                .trim()
+                .to_string(),
+            llm_api_key: input
+                .llm_api_key
+                .unwrap_or(current.llm_api_key)
+                .trim()
+                .to_string(),
+            llm_model: input
+                .llm_model
+                .unwrap_or(current.llm_model)
+                .trim()
+                .to_string(),
+            llm_temperature: input
+                .llm_temperature
+                .unwrap_or(current.llm_temperature)
+                .clamp(0.0, 2.0),
+            embedded_chat_model: input
+                .embedded_chat_model
+                .unwrap_or(current.embedded_chat_model)
+                .trim()
+                .to_string(),
+            embedded_llm_gpu: input.embedded_llm_gpu.unwrap_or(current.embedded_llm_gpu),
+            gemini_support_enabled: input
+                .gemini_support_enabled
+                .unwrap_or(current.gemini_support_enabled),
+            llm_models_dir: input
+                .llm_models_dir
+                .unwrap_or(current.llm_models_dir)
+                .trim()
+                .to_string(),
+            image_prompt_provider: input
+                .image_prompt_provider
+                .unwrap_or(current.image_prompt_provider)
+                .trim()
+                .to_string(),
+            image_prompt_base_url: input
+                .image_prompt_base_url
+                .unwrap_or(current.image_prompt_base_url)
+                .trim()
+                .to_string(),
+            image_prompt_api_key: input
+                .image_prompt_api_key
+                .unwrap_or(current.image_prompt_api_key)
+                .trim()
+                .to_string(),
+            image_prompt_model: input
+                .image_prompt_model
+                .unwrap_or(current.image_prompt_model)
+                .trim()
+                .to_string(),
+            image_provider: input
+                .image_provider
+                .unwrap_or(current.image_provider)
+                .trim()
+                .to_string(),
+            comfyui_url: input
+                .comfyui_url
+                .unwrap_or(current.comfyui_url)
+                .trim()
+                .to_string(),
+            comfyui_checkpoint: input
+                .comfyui_checkpoint
+                .unwrap_or(current.comfyui_checkpoint)
+                .trim()
+                .to_string(),
+            comfyui_lora: input
+                .comfyui_lora
+                .unwrap_or(current.comfyui_lora)
+                .trim()
+                .to_string(),
+            comfyui_lora_strength: input
+                .comfyui_lora_strength
+                .unwrap_or(current.comfyui_lora_strength)
+                .clamp(0.0, 1.5),
+            comfyui_width: input.comfyui_width.unwrap_or(current.comfyui_width),
+            comfyui_height: input.comfyui_height.unwrap_or(current.comfyui_height),
+            comfyui_steps: input.comfyui_steps.unwrap_or(current.comfyui_steps),
+            comfyui_cfg: input.comfyui_cfg.unwrap_or(current.comfyui_cfg),
+            comfyui_negative_prompt: input
+                .comfyui_negative_prompt
+                .unwrap_or(current.comfyui_negative_prompt)
+                .trim()
+                .to_string(),
+            setup_completed: input.setup_completed.unwrap_or(current.setup_completed),
+            blur_media: input.blur_media.unwrap_or(current.blur_media),
+            use_image_background: input
+                .use_image_background
+                .unwrap_or(current.use_image_background),
+        };
 
-        for (k, v) in pairs {
-            self.conn
-                .execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![k, v],
-                )
-                .map_err(|e| format!("Failed to save setting {k}: {e}"))?;
+        self.write_settings_json(&next)?;
+        Ok(next)
+    }
+
+    pub fn export_settings_backup(&self) -> Result<String, String> {
+        let mut s = self.get_settings()?;
+        // Strip sensitive API keys from backup file for safety
+        s.llm_api_key.clear();
+        s.image_prompt_api_key.clear();
+
+        let exports_dir = self.data_dir.join("exports");
+        fs::create_dir_all(&exports_dir)
+            .map_err(|e| format!("백업 폴더 생성에 실패했어요: {e}"))?;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let file_path = exports_dir.join(format!("storychat-settings-{ts}.json"));
+        let payload = serde_json::to_string_pretty(&s)
+            .map_err(|e| format!("백업 JSON 생성에 실패했어요: {e}"))?;
+        fs::write(&file_path, payload.as_bytes())
+            .map_err(|e| format!("백업 파일 저장에 실패했어요: {e}"))?;
+        Ok(file_path.to_string_lossy().to_string())
+    }
+
+    pub fn import_settings_json(&self, raw_json: &str) -> Result<AppSettings, String> {
+        let current = self.get_settings()?;
+        let mut imported: AppSettings = serde_json::from_str(raw_json)
+            .map_err(|e| format!("설정 파일 형식이 올바르지 않아요: {e}"))?;
+
+        if imported.llm_api_key.trim().is_empty() {
+            imported.llm_api_key = current.llm_api_key;
         }
-        self.get_settings()
+        if imported.image_prompt_api_key.trim().is_empty() {
+            imported.image_prompt_api_key = current.image_prompt_api_key;
+        }
+        imported.data_dir = self.data_dir.to_string_lossy().to_string();
+        imported.player_gender = Self::normalize_gender(&imported.player_gender);
+        imported.comfyui_lora_strength = imported.comfyui_lora_strength.clamp(0.0, 1.5);
+        imported.llm_temperature = imported.llm_temperature.clamp(0.0, 2.0);
+        imported.llm_models_dir = imported.llm_models_dir.trim().to_string();
+
+        self.write_settings_json(&imported)?;
+        Ok(imported)
+    }
+
+    pub fn reset_settings(&self, keep_setup_completed: bool) -> Result<AppSettings, String> {
+        let mut fresh: AppSettings = serde_json::from_str("{}")
+            .map_err(|e| format!("기본 설정 초기화에 실패했어요: {e}"))?;
+        fresh.data_dir = self.data_dir.to_string_lossy().to_string();
+        fresh.setup_completed = keep_setup_completed;
+        self.write_settings_json(&fresh)?;
+        Ok(fresh)
     }
 
     pub fn list_books(&self) -> Result<Vec<Book>, String> {
@@ -370,12 +501,13 @@ impl Database {
                 "
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
-                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult,
+                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.player_gender,
                     b.image_provider, b.image_model, b.lora_name, b.lora_strength,
                     b.chat_provider, b.chat_model,
                     b.agy_conversation_id,
                     b.agy_model, b.cover_image_id,
                     (SELECT file_path FROM images WHERE id = b.cover_image_id) AS cover_image_path,
+                    b.story_memory,
                     (SELECT COUNT(*) FROM messages WHERE book_id = b.id) AS message_count,
                     (SELECT COUNT(*) FROM images WHERE book_id = b.id) AS image_count,
                     (SELECT COUNT(*) FROM works WHERE book_id = b.id) AS work_count,
@@ -399,21 +531,23 @@ impl Database {
                     narrator_tone: row.get(7)?,
                     auto_image: row.get::<_, i64>(8)? != 0,
                     is_adult: row.get::<_, i64>(9)? != 0,
-                    image_provider: row.get(10)?,
-                    image_model: row.get(11)?,
-                    lora_name: row.get(12)?,
-                    lora_strength: row.get::<_, Option<f64>>(13)?.unwrap_or(0.75),
-                    chat_provider: row.get(14)?,
-                    chat_model: row.get(15)?,
-                    agy_conversation_id: row.get(16)?,
-                    agy_model: row.get(17)?,
-                    cover_image_id: row.get(18)?,
-                    cover_image_path: row.get(19)?,
-                    message_count: row.get(20)?,
-                    image_count: row.get(21)?,
-                    work_count: row.get(22)?,
-                    created_at: row.get(23)?,
-                    updated_at: row.get(24)?,
+                    player_gender: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    image_provider: row.get(11)?,
+                    image_model: row.get(12)?,
+                    lora_name: row.get(13)?,
+                    lora_strength: row.get::<_, Option<f64>>(14)?.unwrap_or(0.75),
+                    chat_provider: row.get(15)?,
+                    chat_model: row.get(16)?,
+                    agy_conversation_id: row.get(17)?,
+                    agy_model: row.get(18)?,
+                    cover_image_id: row.get(19)?,
+                    cover_image_path: row.get(20)?,
+                    story_memory: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
+                    message_count: row.get(22)?,
+                    image_count: row.get(23)?,
+                    work_count: row.get(24)?,
+                    created_at: row.get(25)?,
+                    updated_at: row.get(26)?,
                 })
             })
             .map_err(|e| format!("Failed to query books: {e}"))?;
@@ -431,12 +565,13 @@ impl Database {
                 "
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
-                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult,
+                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.player_gender,
                     b.image_provider, b.image_model, b.lora_name, b.lora_strength,
                     b.chat_provider, b.chat_model,
                     b.agy_conversation_id,
                     b.agy_model, b.cover_image_id,
                     (SELECT file_path FROM images WHERE id = b.cover_image_id) AS cover_image_path,
+                    b.story_memory,
                     (SELECT COUNT(*) FROM messages WHERE book_id = b.id) AS message_count,
                     (SELECT COUNT(*) FROM images WHERE book_id = b.id) AS image_count,
                     (SELECT COUNT(*) FROM works WHERE book_id = b.id) AS work_count,
@@ -457,21 +592,23 @@ impl Database {
                         narrator_tone: row.get(7)?,
                         auto_image: row.get::<_, i64>(8)? != 0,
                         is_adult: row.get::<_, i64>(9)? != 0,
-                        image_provider: row.get(10)?,
-                        image_model: row.get(11)?,
-                        lora_name: row.get(12)?,
-                        lora_strength: row.get::<_, Option<f64>>(13)?.unwrap_or(0.75),
-                        chat_provider: row.get(14)?,
-                        chat_model: row.get(15)?,
-                        agy_conversation_id: row.get(16)?,
-                        agy_model: row.get(17)?,
-                        cover_image_id: row.get(18)?,
-                        cover_image_path: row.get(19)?,
-                        message_count: row.get(20)?,
-                        image_count: row.get(21)?,
-                        work_count: row.get(22)?,
-                        created_at: row.get(23)?,
-                        updated_at: row.get(24)?,
+                        player_gender: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                        image_provider: row.get(11)?,
+                        image_model: row.get(12)?,
+                        lora_name: row.get(13)?,
+                        lora_strength: row.get::<_, Option<f64>>(14)?.unwrap_or(0.75),
+                        chat_provider: row.get(15)?,
+                        chat_model: row.get(16)?,
+                        agy_conversation_id: row.get(17)?,
+                        agy_model: row.get(18)?,
+                        cover_image_id: row.get(19)?,
+                        cover_image_path: row.get(20)?,
+                        story_memory: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
+                        message_count: row.get(22)?,
+                        image_count: row.get(23)?,
+                        work_count: row.get(24)?,
+                        created_at: row.get(25)?,
+                        updated_at: row.get(26)?,
                     })
                 },
             )
@@ -488,6 +625,7 @@ impl Database {
             .unwrap_or_else(|| "몰입감 있고 서정적인 인터랙티브 스토리텔링".to_string());
         let auto_image = if input.auto_image.unwrap_or(true) { 1 } else { 0 };
         let is_adult = if input.is_adult.unwrap_or(false) { 1 } else { 0 };
+        let player_gender = Self::normalize_gender(input.player_gender.as_deref().unwrap_or(""));
         let image_provider = input.image_provider.filter(|s| !s.trim().is_empty());
         let image_model = input.image_model.filter(|s| !s.trim().is_empty());
         let lora_name = input.lora_name.filter(|s| !s.trim().is_empty());
@@ -499,11 +637,11 @@ impl Database {
             .execute(
                 "INSERT INTO books (
                     id, title, subtitle, genre, concept, characters,
-                    art_style, narrator_tone, auto_image, is_adult,
+                    art_style, narrator_tone, auto_image, is_adult, player_gender,
                     image_provider, image_model, lora_name, lora_strength,
                     chat_provider, chat_model,
                     agy_model, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     id,
                     input.title.trim(),
@@ -515,6 +653,7 @@ impl Database {
                     narrator_tone.trim(),
                     auto_image,
                     is_adult,
+                    player_gender,
                     image_provider,
                     image_model,
                     lora_name,
@@ -533,6 +672,7 @@ impl Database {
         let _ = self.book_characters_dir(&id)?;
 
         let created = self.get_book(&id)?;
+        let _ = self.ensure_protagonist_character(&id);
         if !created.characters.trim().is_empty() {
             let _ = self.sync_characters_from_book_text(&id, &created.characters);
         }
@@ -560,6 +700,10 @@ impl Database {
             1
         } else {
             0
+        };
+        let player_gender = match input.player_gender {
+            Some(g) => Self::normalize_gender(&g),
+            None => current.player_gender,
         };
         let image_provider = match input.image_provider {
             Some(p) if !p.trim().is_empty() => Some(p),
@@ -601,11 +745,11 @@ impl Database {
             .execute(
                 "UPDATE books SET
                     title = ?1, subtitle = ?2, genre = ?3, concept = ?4, characters = ?5,
-                    art_style = ?6, narrator_tone = ?7, auto_image = ?8, is_adult = ?9,
-                    image_provider = ?10, image_model = ?11, lora_name = ?12, lora_strength = ?13,
-                    chat_provider = ?14, chat_model = ?15,
-                    agy_model = ?16, cover_image_id = ?17, updated_at = ?18
-                 WHERE id = ?19",
+                    art_style = ?6, narrator_tone = ?7, auto_image = ?8, is_adult = ?9, player_gender = ?10,
+                    image_provider = ?11, image_model = ?12, lora_name = ?13, lora_strength = ?14,
+                    chat_provider = ?15, chat_model = ?16,
+                    agy_model = ?17, cover_image_id = ?18, updated_at = ?19
+                 WHERE id = ?20",
                 params![
                     title,
                     subtitle,
@@ -616,6 +760,7 @@ impl Database {
                     narrator_tone,
                     auto_image,
                     is_adult,
+                    player_gender,
                     image_provider,
                     image_model,
                     lora_name,
@@ -631,10 +776,17 @@ impl Database {
             .map_err(|e| format!("Failed to update book: {e}"))?;
 
         let updated = self.get_book(&input.id)?;
-        if characters_updated && !updated.characters.trim().is_empty() {
+        let _ = self.ensure_protagonist_character(&input.id);
+        if !updated.player_gender.is_empty() {
+            let _ = self.conn.execute(
+                "UPDATE book_characters SET gender = ?1, updated_at = ?2 WHERE book_id = ?3 AND is_protagonist = 1",
+                params![updated.player_gender, now, input.id],
+            );
+        }
+        if characters_updated {
             let _ = self.sync_characters_from_book_text(&input.id, &updated.characters);
         }
-        Ok(updated)
+        self.get_book(&input.id)
     }
 
     pub fn set_book_conversation_id(
@@ -785,11 +937,23 @@ impl Database {
         })
     }
 
+    pub fn update_book_story_memory(&self, book_id: &str, memory: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "UPDATE books SET story_memory = ?1, updated_at = ?2 WHERE id = ?3",
+                params![memory.trim(), now, book_id],
+            )
+            .map_err(|e| format!("Failed to update story memory: {e}"))?;
+        Ok(())
+    }
+
     pub fn reset_book_chat(&self, book_id: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM messages WHERE book_id = ?1", [book_id])
             .map_err(|e| format!("Failed to clear messages: {e}"))?;
         self.set_book_conversation_id(book_id, None)?;
+        let _ = self.update_book_story_memory(book_id, "");
         Ok(())
     }
 
@@ -925,6 +1089,30 @@ impl Database {
             turn_index,
             created_at: now,
         })
+    }
+
+    pub fn get_image(&self, image_id: &str) -> Result<LibraryImage, String> {
+        self.conn
+            .query_row(
+                "SELECT id, book_id, message_id, file_path, caption, scene_title, prompt, art_style, turn_index, created_at
+                 FROM images WHERE id = ?1",
+                [image_id],
+                |row| {
+                    Ok(LibraryImage {
+                        id: row.get(0)?,
+                        book_id: row.get(1)?,
+                        message_id: row.get(2)?,
+                        file_path: row.get(3)?,
+                        caption: row.get(4)?,
+                        scene_title: row.get(5)?,
+                        prompt: row.get(6)?,
+                        art_style: row.get(7)?,
+                        turn_index: row.get(8)?,
+                        created_at: row.get(9)?,
+                    })
+                },
+            )
+            .map_err(|_| "원본 이미지를 찾지 못했어요.".to_string())
     }
 
     pub fn delete_image(&self, image_id: &str) -> Result<(), String> {
@@ -1143,6 +1331,29 @@ impl Database {
         })
     }
 
+    pub fn get_studio_image(&self, image_id: &str) -> Result<StudioImage, String> {
+        self.conn
+            .query_row(
+                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, created_at
+                 FROM studio_images WHERE id = ?1",
+                [image_id],
+                |row| {
+                    Ok(StudioImage {
+                        id: row.get(0)?,
+                        file_path: row.get(1)?,
+                        prompt: row.get(2)?,
+                        negative_prompt: row.get(3)?,
+                        provider: row.get(4)?,
+                        model_name: row.get(5)?,
+                        width: row.get(6)?,
+                        height: row.get(7)?,
+                        created_at: row.get(8)?,
+                    })
+                },
+            )
+            .map_err(|_| "원본 스튜디오 이미지를 찾지 못했어요.".to_string())
+    }
+
     pub fn delete_studio_image(&self, image_id: &str) -> Result<(), String> {
         let file_path: Option<String> = self
             .conn
@@ -1274,6 +1485,63 @@ impl Database {
         results
     }
 
+    fn format_characters_text(chars: &[CharacterProfile]) -> String {
+        chars
+            .iter()
+            .filter(|c| !c.is_protagonist && !c.name.trim().is_empty())
+            .map(|c| {
+                let gender_ko = match c.gender.as_str() {
+                    "female" => " (여성)",
+                    "male" => " (남성)",
+                    "other" => " (기타)",
+                    _ => "",
+                };
+                if c.role_summary.trim().is_empty() {
+                    format!("- {}{}", c.name.trim(), gender_ko)
+                } else {
+                    format!("- {}{}: {}", c.name.trim(), gender_ko, c.role_summary.trim())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn sync_book_characters_text(&self, book_id: &str) {
+        if let Ok(chars) = self.list_characters_raw(book_id) {
+            let serialized = Self::format_characters_text(&chars);
+            let now = Utc::now().to_rfc3339();
+            let _ = self.conn.execute(
+                "UPDATE books SET characters = ?1, updated_at = ?2 WHERE id = ?3",
+                params![serialized, now, book_id],
+            );
+        }
+    }
+
+    pub fn ensure_protagonist_character(&self, book_id: &str) -> Result<CharacterProfile, String> {
+        let existing = self.list_characters_raw(book_id)?;
+        if let Some(protag) = existing.into_iter().find(|c| c.is_protagonist) {
+            return Ok(protag);
+        }
+        let player_gender = self
+            .get_book(book_id)
+            .map(|b| b.player_gender)
+            .unwrap_or_default();
+        self.upsert_character_internal(
+            UpsertCharacterInput {
+                id: None,
+                book_id: book_id.to_string(),
+                name: "나".to_string(),
+                gender: Some(player_gender),
+                role_summary: Some("이야기의 주인공 (플레이어)".to_string()),
+                visual_design: Some(String::new()),
+                seed: None,
+                lock_design: Some(true),
+                is_protagonist: Some(true),
+            },
+            false,
+        )
+    }
+
     pub fn sync_characters_from_book_text(
         &self,
         book_id: &str,
@@ -1281,40 +1549,49 @@ impl Database {
     ) -> Result<Vec<CharacterProfile>, String> {
         let parsed = Self::parse_character_lines(raw_characters);
         let existing = self.list_characters_raw(book_id)?;
+        let mut kept_ids: Vec<String> = existing
+            .iter()
+            .filter(|c| c.is_protagonist)
+            .map(|c| c.id.clone())
+            .collect();
 
-        for (name, gender, role_summary) in parsed {
+        for (name, gender, role_summary) in &parsed {
             if let Some(found) = existing
                 .iter()
-                .find(|c| c.name.trim().eq_ignore_ascii_case(&name))
+                .find(|c| !c.is_protagonist && c.name.trim().eq_ignore_ascii_case(name))
             {
-                let next_gender = if !gender.is_empty() {
-                    gender
-                } else {
-                    found.gender.clone()
-                };
-                let next_role = if !role_summary.is_empty() {
-                    role_summary
-                } else {
-                    found.role_summary.clone()
-                };
-                if next_gender != found.gender || next_role != found.role_summary {
+                kept_ids.push(found.id.clone());
+                if gender != &found.gender || role_summary != &found.role_summary {
                     let now = Utc::now().to_rfc3339();
                     let _ = self.conn.execute(
                         "UPDATE book_characters SET gender = ?1, role_summary = ?2, updated_at = ?3 WHERE id = ?4",
-                        params![next_gender, next_role, now, found.id],
+                        params![gender, role_summary, now, found.id],
                     );
                 }
             } else {
-                let _ = self.upsert_character(UpsertCharacterInput {
-                    id: None,
-                    book_id: book_id.to_string(),
-                    name,
-                    gender: Some(gender),
-                    role_summary: Some(role_summary),
-                    visual_design: Some(String::new()),
-                    seed: None,
-                    lock_design: Some(true),
-                });
+                if let Ok(created) = self.upsert_character_internal(
+                    UpsertCharacterInput {
+                        id: None,
+                        book_id: book_id.to_string(),
+                        name: name.clone(),
+                        gender: Some(gender.clone()),
+                        role_summary: Some(role_summary.clone()),
+                        visual_design: Some(String::new()),
+                        seed: None,
+                        lock_design: Some(true),
+                        is_protagonist: Some(false),
+                    },
+                    false,
+                ) {
+                    kept_ids.push(created.id);
+                }
+            }
+        }
+
+        // Remove NPC characters that were deleted or renamed away in Book settings (never delete protagonist)
+        for old in &existing {
+            if !old.is_protagonist && !kept_ids.iter().any(|id| id == &old.id) {
+                let _ = self.delete_character_internal(&old.id, false);
             }
         }
 
@@ -1325,16 +1602,17 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, avatar_image_path, created_at, updated_at
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, created_at, updated_at
                  FROM book_characters
                  WHERE book_id = ?1
-                 ORDER BY created_at ASC",
+                 ORDER BY is_protagonist DESC, created_at ASC",
             )
             .map_err(|e| format!("Failed to prepare list_characters: {e}"))?;
 
         let rows = stmt
             .query_map([book_id], |row| {
                 let lock_int: i64 = row.get(7)?;
+                let protag_int: i64 = row.get(8)?;
                 Ok(CharacterProfile {
                     id: row.get(0)?,
                     book_id: row.get(1)?,
@@ -1344,9 +1622,10 @@ impl Database {
                     visual_design: row.get(5)?,
                     seed: row.get(6)?,
                     lock_design: lock_int != 0,
-                    avatar_image_path: row.get(8)?,
-                    created_at: row.get(9)?,
-                    updated_at: row.get(10)?,
+                    is_protagonist: protag_int != 0,
+                    avatar_image_path: row.get(9)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
                 })
             })
             .map_err(|e| format!("Failed to query characters: {e}"))?;
@@ -1359,13 +1638,14 @@ impl Database {
     }
 
     pub fn list_characters(&self, book_id: &str) -> Result<Vec<CharacterProfile>, String> {
+        let _ = self.ensure_protagonist_character(book_id);
         let existing = self.list_characters_raw(book_id)?;
-        if !existing.is_empty() {
-            return Ok(existing);
-        }
-        if let Ok(book) = self.get_book(book_id) {
-            if !book.characters.trim().is_empty() {
-                return self.sync_characters_from_book_text(book_id, &book.characters);
+        let has_npcs = existing.iter().any(|c| !c.is_protagonist);
+        if !has_npcs {
+            if let Ok(book) = self.get_book(book_id) {
+                if !book.characters.trim().is_empty() {
+                    return self.sync_characters_from_book_text(book_id, &book.characters);
+                }
             }
         }
         Ok(existing)
@@ -1374,12 +1654,13 @@ impl Database {
     pub fn get_character(&self, character_id: &str) -> Result<CharacterProfile, String> {
         self.conn
             .query_row(
-                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, avatar_image_path, created_at, updated_at
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, created_at, updated_at
                  FROM book_characters
                  WHERE id = ?1",
                 [character_id],
                 |row| {
                     let lock_int: i64 = row.get(7)?;
+                    let protag_int: i64 = row.get(8)?;
                     Ok(CharacterProfile {
                         id: row.get(0)?,
                         book_id: row.get(1)?,
@@ -1389,9 +1670,10 @@ impl Database {
                         visual_design: row.get(5)?,
                         seed: row.get(6)?,
                         lock_design: lock_int != 0,
-                        avatar_image_path: row.get(8)?,
-                        created_at: row.get(9)?,
-                        updated_at: row.get(10)?,
+                        is_protagonist: protag_int != 0,
+                        avatar_image_path: row.get(9)?,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
                     })
                 },
             )
@@ -1399,6 +1681,14 @@ impl Database {
     }
 
     pub fn upsert_character(&self, input: UpsertCharacterInput) -> Result<CharacterProfile, String> {
+        self.upsert_character_internal(input, true)
+    }
+
+    fn upsert_character_internal(
+        &self,
+        input: UpsertCharacterInput,
+        sync_book_text: bool,
+    ) -> Result<CharacterProfile, String> {
         let clean_name = input.name.trim().to_string();
         if clean_name.is_empty() {
             return Err("등장인물 이름을 입력해 주세요.".to_string());
@@ -1436,12 +1726,14 @@ impl Database {
             } else {
                 0
             };
+            let is_protagonist = input.is_protagonist.unwrap_or(current.is_protagonist);
+            let protag_int = if is_protagonist { 1 } else { 0 };
 
             self.conn
                 .execute(
                     "UPDATE book_characters
-                     SET name = ?1, gender = ?2, role_summary = ?3, visual_design = ?4, seed = ?5, lock_design = ?6, updated_at = ?7
-                     WHERE id = ?8",
+                     SET name = ?1, gender = ?2, role_summary = ?3, visual_design = ?4, seed = ?5, lock_design = ?6, is_protagonist = ?7, updated_at = ?8
+                     WHERE id = ?9",
                     params![
                         clean_name,
                         gender,
@@ -1449,12 +1741,21 @@ impl Database {
                         visual_design,
                         seed,
                         lock_int,
+                        protag_int,
                         now,
                         existing_id
                     ],
                 )
                 .map_err(|e| format!("Failed to update character: {e}"))?;
 
+            if is_protagonist {
+                let _ = self.conn.execute(
+                    "UPDATE books SET player_gender = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![gender, now, current.book_id],
+                );
+            } else if sync_book_text {
+                self.sync_book_characters_text(&current.book_id);
+            }
             return self.get_character(&existing_id);
         }
 
@@ -1471,12 +1772,14 @@ impl Database {
             .filter(|&s| s > 0)
             .unwrap_or_else(Self::generate_random_seed);
         let lock_int = if input.lock_design.unwrap_or(true) { 1 } else { 0 };
+        let is_protagonist = input.is_protagonist.unwrap_or(false);
+        let protag_int = if is_protagonist { 1 } else { 0 };
 
         self.conn
             .execute(
                 "INSERT INTO book_characters (
-                    id, book_id, name, gender, role_summary, visual_design, seed, lock_design, avatar_image_path, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)",
+                    id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
                 params![
                     id,
                     input.book_id,
@@ -1486,12 +1789,16 @@ impl Database {
                     visual_design,
                     seed,
                     lock_int,
+                    protag_int,
                     now,
                     now
                 ],
             )
             .map_err(|e| format!("Failed to insert character: {e}"))?;
 
+        if !is_protagonist && sync_book_text {
+            self.sync_book_characters_text(&input.book_id);
+        }
         self.get_character(&id)
     }
 
@@ -1533,27 +1840,116 @@ impl Database {
     }
 
     pub fn delete_character(&self, character_id: &str) -> Result<(), String> {
-        let old_path: Option<String> = self
+        self.delete_character_internal(character_id, true)
+    }
+
+    fn delete_character_internal(
+        &self,
+        character_id: &str,
+        sync_book_text: bool,
+    ) -> Result<(), String> {
+        let info: Option<(String, Option<String>, i64)> = self
             .conn
             .query_row(
-                "SELECT avatar_image_path FROM book_characters WHERE id = ?1",
+                "SELECT book_id, avatar_image_path, is_protagonist FROM book_characters WHERE id = ?1",
                 [character_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(|e| format!("Failed to find character: {e}"))?
-            .flatten();
+            .map_err(|e| format!("Failed to find character: {e}"))?;
+
+        if let Some((_, _, is_protag)) = &info {
+            if *is_protag != 0 {
+                return Err("주인공(나) 프로필은 삭제할 수 없어요.".to_string());
+            }
+        }
 
         self.conn
             .execute("DELETE FROM book_characters WHERE id = ?1", [character_id])
             .map_err(|e| format!("Failed to delete character: {e}"))?;
 
-        if let Some(fp) = old_path {
-            let p = Path::new(&fp);
-            if p.exists() {
-                let _ = fs::remove_file(p);
+        if let Some((book_id, old_path, _)) = info {
+            if let Some(fp) = old_path {
+                let p = Path::new(&fp);
+                if p.exists() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+            if sync_book_text {
+                self.sync_book_characters_text(&book_id);
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_json_lifecycle_and_backup_masks_keys() {
+        let dir = std::env::temp_dir().join(format!("storychat-test-{}", Uuid::new_v4()));
+        let db = Database::init(dir.clone()).expect("init db");
+
+        // Fresh install should create settings.json with setup_completed = false
+        let initial = db.get_settings().expect("get initial settings");
+        assert!(!initial.setup_completed);
+        assert!(db.settings_json_path().exists());
+
+        // Save custom folder + secret keys + setupCompleted
+        let saved = db
+            .save_settings(SaveSettingsInput {
+                agy_path: "agy".to_string(),
+                default_model: "".to_string(),
+                default_effort: "medium".to_string(),
+                player_gender: Some("male".to_string()),
+                chat_provider: Some("embedded".to_string()),
+                llm_base_url: None,
+                llm_api_key: Some("secret-llm-key".to_string()),
+                llm_model: None,
+                llm_temperature: None,
+                embedded_chat_model: Some("gemma-3-12b-it-abliterated.q4_k_m.gguf".to_string()),
+                embedded_llm_gpu: Some(true),
+                gemini_support_enabled: Some(true),
+                llm_models_dir: Some("D:\\StoryChatModels".to_string()),
+                image_prompt_provider: None,
+                image_prompt_base_url: None,
+                image_prompt_api_key: Some("secret-img-key".to_string()),
+                image_prompt_model: None,
+                image_provider: None,
+                comfyui_url: None,
+                comfyui_checkpoint: None,
+                comfyui_lora: None,
+                comfyui_lora_strength: None,
+                comfyui_width: None,
+                comfyui_height: None,
+                comfyui_steps: None,
+                comfyui_cfg: None,
+                comfyui_negative_prompt: None,
+                setup_completed: Some(true),
+                blur_media: Some(true),
+                use_image_background: Some(true),
+            })
+            .expect("save settings");
+
+        assert!(saved.setup_completed);
+        assert!(saved.blur_media);
+        assert!(saved.use_image_background);
+        assert_eq!(saved.llm_models_dir, "D:\\StoryChatModels");
+
+        // Backup must strip API keys
+        let backup_path = db.export_settings_backup().expect("export backup");
+        let backup_raw = fs::read_to_string(&backup_path).expect("read backup");
+        assert!(!backup_raw.contains("secret-llm-key"));
+        assert!(!backup_raw.contains("secret-img-key"));
+
+        // Re-importing backup preserves existing API keys
+        let imported = db.import_settings_json(&backup_raw).expect("import backup");
+        assert_eq!(imported.llm_api_key, "secret-llm-key");
+        assert_eq!(imported.image_prompt_api_key, "secret-img-key");
+        assert_eq!(imported.llm_models_dir, "D:\\StoryChatModels");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

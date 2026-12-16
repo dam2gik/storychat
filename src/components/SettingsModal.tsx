@@ -1,23 +1,40 @@
 import React, { useEffect, useState } from "react";
 import {
   ArrowDownCircle,
+  Check,
   CheckCircle2,
+  Download,
+  FileDown,
+  FileUp,
   FolderOpen,
+  Image as ImageIcon,
+  Link2,
+  Loader2,
   MessageSquareText,
   RefreshCw,
+  RotateCcw,
   Server,
+  Settings2,
   SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Wand2,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { downloadStore, useBackgroundDownloads } from "@/lib/downloadStore";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
-import type {
-  AgyStatus,
-  AppSettings,
-  LlmStatus,
-  SaveSettingsInput,
-  UpdateInfo,
+import {
+  CURATED_LOCAL_CHAT_MODELS,
+  type AgyStatus,
+  type AppSettings,
+  type CharacterGender,
+  type EmbeddedPromptEngineStatus,
+  type LlmStatus,
+  type SaveSettingsInput,
+  type UpdateInfo,
 } from "../types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -25,6 +42,8 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Select,
   SelectContent,
@@ -54,6 +73,8 @@ interface SettingsModalProps {
   checkingUpdate: boolean;
   onClose: () => void;
   onSave: (input: SaveSettingsInput) => Promise<void>;
+  onReloadSettings: (next: AppSettings) => void;
+  onOpenSetupWizard: () => void;
   onRecheckAgy: () => Promise<void>;
   onCheckUpdate: () => Promise<void>;
   onOpenUpdateModal: () => void;
@@ -68,10 +89,10 @@ const SIZE_PRESETS = [
 ];
 
 const LLM_ENDPOINT_PRESETS = [
-  { label: "Ollama", url: "http://127.0.0.1:11434/v1" },
-  { label: "LM Studio", url: "http://127.0.0.1:1234/v1" },
-  { label: "KoboldCpp", url: "http://127.0.0.1:5001/v1" },
   { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
+  { label: "LM Studio", url: "http://127.0.0.1:1234/v1" },
+  { label: "Ollama", url: "http://127.0.0.1:11434/v1" },
+  { label: "KoboldCpp", url: "http://127.0.0.1:5001/v1" },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -82,22 +103,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   checkingUpdate,
   onClose,
   onSave,
+  onReloadSettings,
+  onOpenSetupWizard,
   onRecheckAgy,
   onCheckUpdate,
   onOpenUpdateModal,
   onOpenDataDir,
 }) => {
+  const [activeTab, setActiveTab] = useState<"general" | "story" | "image">("general");
+
   const [agyPath, setAgyPath] = useState("agy");
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultEffort, setDefaultEffort] = useState("medium");
+  const [playerGender, setPlayerGender] = useState<CharacterGender>("");
 
-  const [chatProvider, setChatProvider] = useState<"agy" | "openai_compat">("agy");
-  const [llmBaseUrl, setLlmBaseUrl] = useState("http://127.0.0.1:11434/v1");
+  const [chatProvider, setChatProvider] = useState<"agy" | "embedded" | "openai_compat">(
+    "agy"
+  );
+  const [llmBaseUrl, setLlmBaseUrl] = useState("https://openrouter.ai/api/v1");
   const [llmApiKey, setLlmApiKey] = useState("");
   const [llmModel, setLlmModel] = useState("");
   const [llmTemperature, setLlmTemperature] = useState(0.85);
   const [llmStatus, setLlmStatus] = useState<LlmStatus | null>(null);
   const [checkingLlm, setCheckingLlm] = useState(false);
+
+  const [imagePromptProvider, setImagePromptProvider] = useState<
+    "same" | "embedded" | "openai_compat"
+  >("same");
+  const [imagePromptBaseUrl, setImagePromptBaseUrl] = useState("https://openrouter.ai/api/v1");
+  const [imagePromptApiKey, setImagePromptApiKey] = useState("");
+  const [imagePromptModel, setImagePromptModel] = useState("");
+  const [imgPromptLlmStatus, setImgPromptLlmStatus] = useState<LlmStatus | null>(null);
+  const [checkingImgPromptLlm, setCheckingImgPromptLlm] = useState(false);
+
+  const [embeddedStatus, setEmbeddedStatus] = useState<EmbeddedPromptEngineStatus | null>(null);
+  const [embeddedChatModel, setEmbeddedChatModel] = useState("");
+  const [embeddedLlmGpu, setEmbeddedLlmGpu] = useState(true);
+  const [geminiSupportEnabled, setGeminiSupportEnabled] = useState(true);
+  const [llmModelsDir, setLlmModelsDir] = useState("");
+  const [embeddedError, setEmbeddedError] = useState<string | null>(null);
+  const [settingsIoNote, setSettingsIoNote] = useState<{
+    kind: "ok" | "err";
+    text: string;
+  } | null>(null);
+  const importInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [customGgufOpen, setCustomGgufOpen] = useState(false);
+  const [customGgufUrl, setCustomGgufUrl] = useState("");
+  const [customGgufName, setCustomGgufName] = useState("");
 
   const [imageProvider, setImageProvider] = useState<"agy" | "comfyui">("agy");
   const [comfyuiUrl, setComfyuiUrl] = useState("http://127.0.0.1:8188");
@@ -115,19 +167,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
 
+  const backgroundTasks = useBackgroundDownloads();
+  const activeEmbeddedTask = backgroundTasks.find(
+    (t) => t.id === "embedded-llm" && t.status === "running"
+  );
+
   useEffect(() => {
     if (open && settings) {
       setAgyPath(settings.agyPath);
       setDefaultModel(settings.defaultModel);
       setDefaultEffort(settings.defaultEffort || "medium");
+      setPlayerGender(settings.playerGender || "");
       setChatProvider(
-        settings.chatProvider === "openai_compat" ? "openai_compat" : "agy"
+        settings.chatProvider === "openai_compat"
+          ? "openai_compat"
+          : settings.chatProvider === "embedded"
+          ? "embedded"
+          : "agy"
       );
-      setLlmBaseUrl(settings.llmBaseUrl || "http://127.0.0.1:11434/v1");
+      setLlmBaseUrl(settings.llmBaseUrl || "https://openrouter.ai/api/v1");
       setLlmApiKey(settings.llmApiKey || "");
       setLlmModel(settings.llmModel || "");
       setLlmTemperature(settings.llmTemperature ?? 0.85);
+      setEmbeddedChatModel(settings.embeddedChatModel || "");
+      setEmbeddedLlmGpu(settings.embeddedLlmGpu ?? true);
+      setGeminiSupportEnabled(settings.geminiSupportEnabled ?? true);
+      setLlmModelsDir(settings.llmModelsDir || "");
+      setSettingsIoNote(null);
       setLlmStatus(null);
+      setImagePromptProvider(
+        settings.imagePromptProvider === "embedded"
+          ? "embedded"
+          : settings.imagePromptProvider === "openai_compat"
+          ? "openai_compat"
+          : "same"
+      );
+      setImagePromptBaseUrl(settings.imagePromptBaseUrl || "https://openrouter.ai/api/v1");
+      setImagePromptApiKey(settings.imagePromptApiKey || "");
+      setImagePromptModel(settings.imagePromptModel || "");
+      setImgPromptLlmStatus(null);
+      setEmbeddedError(null);
+      void api
+        .getEmbeddedPromptEngineStatus()
+        .then(setEmbeddedStatus)
+        .catch(() => {});
       setImageProvider(settings.imageProvider === "comfyui" ? "comfyui" : "agy");
       setComfyuiUrl(settings.comfyuiUrl || "http://127.0.0.1:8188");
       setComfyuiCheckpoint(settings.comfyuiCheckpoint || "");
@@ -143,6 +226,89 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       );
     }
   }, [open, settings]);
+
+  // Refresh embedded status when background installation or GGUF model download completes
+  useEffect(() => {
+    if (!open) return;
+    let unlisten: (() => void) | undefined;
+    let unlistenModel: (() => void) | undefined;
+    const refreshEmb = () => {
+      void api
+        .getEmbeddedPromptEngineStatus()
+        .then(setEmbeddedStatus)
+        .catch(() => {});
+    };
+    void api
+      .onEmbeddedLlmProgress((p) => {
+        if (p.status === "done") {
+          refreshEmb();
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    void api
+      .onModelDownloadProgress((p) => {
+        if (p.status === "done" && p.fileName.toLowerCase().endsWith(".gguf")) {
+          refreshEmb();
+        }
+      })
+      .then((fn) => {
+        unlistenModel = fn;
+      });
+    return () => {
+      unlisten?.();
+      unlistenModel?.();
+    };
+  }, [open]);
+
+  const handleDownloadLocalChatModel = async (
+    modelId: string,
+    downloadUrl: string,
+    fileName: string,
+    displayName: string,
+    selectForChat = true
+  ) => {
+    setEmbeddedError(null);
+    downloadStore.upsert({
+      id: `model:${modelId}`,
+      kind: "model",
+      modelId,
+      title: displayName,
+      detail: "다운로드를 준비하고 있어요... (창을 닫아도 계속 진행돼요)",
+      percent: 0,
+      status: "running",
+    });
+    try {
+      const savedFile = await api.downloadEmbeddedLlmModel({
+        modelId,
+        downloadUrl,
+        fileName,
+      });
+      const st = await api.getEmbeddedPromptEngineStatus();
+      setEmbeddedStatus(st);
+      if (selectForChat) {
+        setEmbeddedChatModel(savedFile);
+        setChatProvider("embedded");
+      }
+      setCustomGgufOpen(false);
+      setCustomGgufUrl("");
+      setCustomGgufName("");
+    } catch (e) {
+      const msg =
+        typeof e === "string" ? e : `${displayName} 다운로드 중 문제가 생겼어요.`;
+      setEmbeddedError(msg);
+      downloadStore.upsert({
+        id: `model:${modelId}`,
+        kind: "model",
+        modelId,
+        title: displayName,
+        detail: msg,
+        percent: null,
+        status: "error",
+      });
+    }
+  };
 
   const handleCheckLlm = async () => {
     setCheckingLlm(true);
@@ -164,6 +330,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleCheckImgPromptLlm = async () => {
+    setCheckingImgPromptLlm(true);
+    try {
+      const res = await api.checkLlmStatus(imagePromptBaseUrl, imagePromptApiKey);
+      setImgPromptLlmStatus(res);
+      if (res.available && res.models.length > 0 && !imagePromptModel.trim()) {
+        const preferred =
+          res.models.find((m) => !m.toLowerCase().includes("embed")) || res.models[0];
+        setImagePromptModel(preferred);
+      }
+    } catch {
+      setImgPromptLlmStatus({
+        available: false,
+        baseUrl: imagePromptBaseUrl,
+        message: "연결 확인 중 문제가 생겼어요.",
+        models: [],
+      });
+    } finally {
+      setCheckingImgPromptLlm(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -172,11 +360,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         agyPath,
         defaultModel,
         defaultEffort,
+        playerGender,
         chatProvider,
         llmBaseUrl,
         llmApiKey,
         llmModel,
         llmTemperature,
+        embeddedChatModel,
+        embeddedLlmGpu,
+        geminiSupportEnabled,
+        llmModelsDir: llmModelsDir.trim(),
+        imagePromptProvider,
+        imagePromptBaseUrl,
+        imagePromptApiKey,
+        imagePromptModel,
         imageProvider,
         comfyuiUrl,
         comfyuiCheckpoint,
@@ -187,6 +384,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         comfyuiSteps,
         comfyuiCfg,
         comfyuiNegativePrompt,
+        setupCompleted: settings?.setupCompleted ?? true,
+        blurMedia: settings?.blurMedia ?? false,
+        useImageBackground: settings?.useImageBackground ?? false,
       });
       await onRecheckAgy();
       onClose();
@@ -206,481 +406,1246 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <SlidersHorizontal className="w-4 h-4 text-zinc-300" />
-            <span>환경 설정</span>
-          </DialogTitle>
+      <DialogContent className="max-w-2xl h-[82vh] max-h-[760px]">
+        <DialogHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pr-7">
+            <DialogTitle className="flex items-center gap-2">
+              <SlidersHorizontal className="w-4 h-4 text-amber-300" />
+              <span>환경 설정</span>
+            </DialogTitle>
+            <Tabs
+              value={activeTab}
+              onValueChange={(v) => setActiveTab(v as "general" | "story" | "image")}
+            >
+              <TabsList>
+                <TabsTrigger value="general">
+                  <Settings2 className="w-3.5 h-3.5" />
+                  <span>일반</span>
+                </TabsTrigger>
+                <TabsTrigger value="story">
+                  <MessageSquareText className="w-3.5 h-3.5" />
+                  <span>이야기 · 도우미</span>
+                </TabsTrigger>
+                <TabsTrigger value="image">
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>이미지 · 화풍</span>
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          </div>
         </DialogHeader>
 
         <form onSubmit={handleSave} className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <div className="flex-1 overflow-y-auto p-5 space-y-5">
-            {/* App Version & Auto Update Card */}
-            <div className="p-3.5 rounded-lg bg-[#111114] border border-white/[0.08]">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[12px] font-medium text-zinc-100 flex items-center gap-2">
-                    <span>StoryChat 버전</span>
-                    <Badge variant="default">
-                      v{updateInfo?.currentVersion || "0.1.0"}
-                    </Badge>
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) => setActiveTab(v as "general" | "story" | "image")}
+            className="flex-1 min-h-0 flex flex-col overflow-hidden"
+          >
+            <div className="flex-1 overflow-y-auto p-5">
+              {/* TAB 1: 일반 */}
+              <TabsContent value="general" className="mt-0 space-y-4">
+                {/* Default Player Gender */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-zinc-100">
+                      기본 주인공(내) 성별
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      새 책 추천 스토리와 채팅 시점·상대 캐릭터 구도에 자동 반영돼요.
+                    </div>
                   </div>
-                  <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
-                    {updateInfo?.message || "새 버전이 있는지 확인해 보세요."}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {updateInfo?.hasUpdate && (
-                    <Button
-                      size="xs"
-                      variant="amber-solid"
-                      onClick={() => {
-                        onClose();
-                        onOpenUpdateModal();
-                      }}
-                      className="h-7 px-2.5"
-                    >
-                      <ArrowDownCircle className="w-3.5 h-3.5" />
-                      <span>지금 업데이트</span>
-                    </Button>
-                  )}
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    disabled={checkingUpdate}
-                    onClick={() => void onCheckUpdate()}
-                    className="h-7 px-2.5"
-                  >
-                    <RefreshCw
-                      className={cn("w-3 h-3", checkingUpdate && "animate-spin")}
-                    />
-                    <span>업데이트 확인</span>
-                  </Button>
-                </div>
-              </div>
-            </div>
-
-            {/* Storyteller Connection Status */}
-            <div
-              className={cn(
-                "p-3 rounded-lg border flex items-center justify-between gap-3",
-                agyStatus?.available
-                  ? "bg-emerald-950/30 border-emerald-500/25"
-                  : "bg-rose-950/30 border-rose-500/25"
-              )}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                {agyStatus?.available ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                ) : (
-                  <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                )}
-                <div className="min-w-0">
-                  <div className="text-[12px] font-medium text-zinc-100">
-                    {agyStatus?.available ? "이야기 작가 준비됨" : "연결 확인이 필요해요"}
-                  </div>
-                  <div className="text-[11px] text-zinc-400 truncate">
-                    {agyStatus?.message || "상태를 확인하는 중이에요..."}
-                  </div>
-                </div>
-              </div>
-              <Button
-                size="xs"
-                variant="secondary"
-                onClick={handleCheck}
-                disabled={checking}
-                className="h-7 px-2.5 shrink-0"
-              >
-                <RefreshCw className={cn("w-3 h-3", checking && "animate-spin")} />
-                <span>다시 확인</span>
-              </Button>
-            </div>
-
-            {/* Chat Model Provider Section */}
-            <div className="space-y-2.5">
-              <label className="block text-[12px] font-medium text-zinc-300">
-                기본 이야기 작가 (채팅 모델)
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setChatProvider("agy")}
-                  className={cn(
-                    "p-3 rounded-lg border text-left transition cursor-pointer",
-                    chatProvider === "agy"
-                      ? "bg-white/[0.1] border-amber-400/50 text-white"
-                      : "bg-[#111114] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
-                  )}
-                >
-                  <div className="text-[12.5px] font-semibold flex items-center gap-1.5">
-                    <MessageSquareText className="w-3.5 h-3.5 text-amber-300" />
-                    <span>기본 작가</span>
-                  </div>
-                  <div className="text-[11px] text-zinc-400 mt-1">
-                    따로 설치하지 않고 바로 이야기 전개
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setChatProvider("openai_compat")}
-                  className={cn(
-                    "p-3 rounded-lg border text-left transition cursor-pointer",
-                    chatProvider === "openai_compat"
-                      ? "bg-white/[0.1] border-amber-400/50 text-white"
-                      : "bg-[#111114] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
-                  )}
-                >
-                  <div className="text-[12.5px] font-semibold flex items-center gap-1.5">
-                    <Server className="w-3.5 h-3.5 text-sky-300" />
-                    <span>내 채팅 모델 (Ollama · LM Studio 등)</span>
-                  </div>
-                  <div className="text-[11px] text-zinc-400 mt-1">
-                    로컬 모델이나 외부 호환 서버로 자유롭게 대화
-                  </div>
-                </button>
-              </div>
-
-              {chatProvider === "openai_compat" && (
-                <div className="p-3.5 rounded-lg bg-[#111114] border border-white/[0.08] space-y-3">
-                  <div className="flex flex-wrap gap-1.5">
-                    {LLM_ENDPOINT_PRESETS.map((p) => (
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        { id: "male", label: "남성" },
+                        { id: "female", label: "여성" },
+                        { id: "", label: "무관" },
+                      ] as const
+                    ).map((g) => (
                       <Button
-                        key={p.label}
-                        size="xs"
-                        variant={llmBaseUrl === p.url ? "secondary" : "outline"}
-                        onClick={() => setLlmBaseUrl(p.url)}
+                        key={g.id || "any"}
+                        size="sm"
+                        variant={playerGender === g.id ? "secondary" : "outline"}
+                        onClick={() => setPlayerGender(g.id)}
                         className={cn(
-                          llmBaseUrl === p.url &&
-                            "bg-white/[0.12] border-white/[0.28] text-white"
+                          "h-8 px-3",
+                          playerGender === g.id &&
+                            (g.id === "male"
+                              ? "bg-sky-500/20 border-sky-400/50 text-sky-100"
+                              : g.id === "female"
+                              ? "bg-rose-500/20 border-rose-400/50 text-rose-100"
+                              : "bg-white/[0.12] border-white/[0.25] text-white")
                         )}
                       >
-                        {p.label}
+                        {g.label}
                       </Button>
                     ))}
                   </div>
+                </div>
 
+                {/* Writing Depth */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-2.5">
                   <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">
-                      연결 주소
-                    </label>
-                    <div className="flex gap-1.5">
-                      <Input
-                        type="text"
-                        value={llmBaseUrl}
-                        onChange={(e) => setLlmBaseUrl(e.target.value)}
-                        placeholder="http://127.0.0.1:11434/v1"
-                        className="flex-1 h-8 bg-[#18181C] text-[12px]"
-                      />
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={checkingLlm}
-                        onClick={() => void handleCheckLlm()}
-                        className="shrink-0"
-                      >
-                        <RefreshCw
-                          className={cn("w-3 h-3", checkingLlm && "animate-spin")}
-                        />
-                        <span>모델 불러오기</span>
-                      </Button>
+                    <div className="text-[12.5px] font-semibold text-zinc-100">
+                      글쓰기 스타일
                     </div>
-
-                    {llmStatus && (
-                      <div
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      이야기 전개 속도와 문장 묘사 깊이를 조절해요.
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: "low", label: "빠른 전개", desc: "경쾌한 호흡" },
+                      { id: "medium", label: "균형 잡힌 서사", desc: "추천 기본값" },
+                      { id: "high", label: "깊이 있는 묘사", desc: "풍부한 문장" },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setDefaultEffort(opt.id)}
                         className={cn(
-                          "mt-2 px-2.5 py-1.5 rounded-md text-[11px] flex items-center gap-1.5",
-                          llmStatus.available
-                            ? "bg-emerald-950/40 text-emerald-300 border border-emerald-500/25"
-                            : "bg-rose-950/40 text-rose-300 border border-rose-500/25"
+                          "p-3 rounded-lg border text-left transition cursor-pointer",
+                          defaultEffort === opt.id
+                            ? "bg-white/[0.1] border-amber-400/45 text-white"
+                            : "bg-[#16161B] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
                         )}
                       >
-                        {llmStatus.available ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                        ) : (
-                          <XCircle className="w-3.5 h-3.5 shrink-0" />
-                        )}
-                        <span>{llmStatus.message}</span>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">
-                        사용할 채팅 모델
-                      </label>
-                      {llmStatus && llmStatus.models.length > 0 ? (
-                        <Select value={llmModel} onValueChange={setLlmModel}>
-                          <SelectTrigger>
-                            <SelectValue placeholder="채팅 모델 선택" />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {llmStatus.models.map((m) => (
-                              <SelectItem key={m} value={m}>
-                                {m}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      ) : (
-                        <Input
-                          type="text"
-                          value={llmModel}
-                          onChange={(e) => setLlmModel(e.target.value)}
-                          placeholder="예: llama3.1, gemma3, mistral-nemo"
-                          className="h-8 bg-[#18181C] text-[12px]"
-                        />
-                      )}
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">
-                        API 키 (로컬 실행 시 비워두기)
-                      </label>
-                      <Input
-                        type="password"
-                        value={llmApiKey}
-                        onChange={(e) => setLlmApiKey(e.target.value)}
-                        placeholder="선택 사항"
-                        className="h-8 bg-[#18181C] text-[12px]"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                      <span>표현 자유도 (창의성)</span>
-                      <Badge variant="amber" className="tabular-nums">
-                        {llmTemperature.toFixed(2)}
-                      </Badge>
-                    </div>
-                    <Slider
-                      min={0.2}
-                      max={1.3}
-                      step={0.05}
-                      value={[llmTemperature]}
-                      onValueChange={([v]) => setLlmTemperature(v)}
-                    />
+                        <div className="text-[12px] font-medium">{opt.label}</div>
+                        <div className="text-[10.5px] text-zinc-500 mt-0.5">{opt.desc}</div>
+                      </button>
+                    ))}
                   </div>
                 </div>
-              )}
-            </div>
 
-            {/* Visual Card Gallery for Default Illustration Model */}
-            <div className="space-y-3">
-              <label className="block text-[12px] font-medium text-zinc-300">
-                기본 이미지 모델 선택 & 설치
-              </label>
-              <ModelGalleryPicker
-                selectedProvider={imageProvider}
-                selectedModel={comfyuiCheckpoint}
-                onSelect={(prov, modelFile) => {
-                  setImageProvider(prov);
-                  setComfyuiCheckpoint(modelFile);
-                }}
-              />
-
-              {imageProvider === "comfyui" && (
-                <LoraPicker
-                  label="기본 보조 스타일 (LoRA)"
-                  loraName={comfyuiLora}
-                  loraStrength={comfyuiLoraStrength}
-                  onChangeLora={setComfyuiLora}
-                  onChangeStrength={setComfyuiLoraStrength}
-                />
-              )}
-
-              {imageProvider === "comfyui" && (
-                <div className="p-3 rounded-lg bg-[#111114] border border-white/[0.07] space-y-3">
-                  <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">
-                      이미지 비율 · 크기
-                    </label>
-                    <div className="flex flex-wrap gap-1.5">
-                      {SIZE_PRESETS.map((sz) => {
-                        const active = comfyuiWidth === sz.w && comfyuiHeight === sz.h;
-                        return (
-                          <Button
-                            key={sz.label}
-                            size="xs"
-                            variant={active ? "secondary" : "outline"}
-                            onClick={() => {
-                              setComfyuiWidth(sz.w);
-                              setComfyuiHeight(sz.h);
-                            }}
-                            className={cn(
-                              active && "bg-white/[0.12] border-white/[0.28] text-white"
-                            )}
-                          >
-                            {sz.label}
-                          </Button>
-                        );
-                      })}
+                {/* App Version & Auto Update */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
+                      <span>StoryChat 버전</span>
+                      <Badge variant="default">
+                        v{updateInfo?.currentVersion || "0.3.0"}
+                      </Badge>
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
+                      {updateInfo?.message || "새 버전이 있는지 확인해 보세요."}
                     </div>
                   </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {updateInfo?.hasUpdate && (
+                      <Button
+                        size="xs"
+                        variant="amber"
+                        onClick={() => {
+                          onClose();
+                          onOpenUpdateModal();
+                        }}
+                        className="h-7 px-2.5"
+                      >
+                        <ArrowDownCircle className="w-3.5 h-3.5" />
+                        <span>지금 업데이트</span>
+                      </Button>
+                    )}
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={checkingUpdate}
+                      onClick={() => void onCheckUpdate()}
+                      className="h-7 px-2.5"
+                    >
+                      <RefreshCw
+                        className={cn("w-3 h-3", checkingUpdate && "animate-spin")}
+                      />
+                      <span>업데이트 확인</span>
+                    </Button>
+                  </div>
+                </div>
 
-                  <Accordion type="single" collapsible>
-                    <AccordionItem value="fine-tune" className="bg-[#151519]">
-                      <AccordionTrigger className="py-2 text-[11px] text-zinc-400">
-                        <span>세부 화질 · 연결 주소 조절</span>
-                      </AccordionTrigger>
-                      <AccordionContent className="pt-2.5 space-y-2.5">
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
-                            로컬 연결 주소
+                {/* Local Storage Folder */}
+                {settings?.dataDir && (
+                  <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-zinc-100">
+                        내 책 & 이미지 저장 폴더
+                      </div>
+                      <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                        {settings.dataDir}
+                      </div>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => onOpenDataDir(settings.dataDir)}
+                      className="h-7 px-2.5 shrink-0"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
+                      <span>폴더 열기</span>
+                    </Button>
+                  </div>
+                )}
+
+                {/* Setup Wizard & settings.json Management */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[12.5px] font-semibold text-zinc-100">
+                        초기 설정 마법사 & 설정 파일 (settings.json)
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        모델 추천 마법사를 다시 열거나, 현재 설정을 JSON으로 백업·복원할 수 있어요. (백업 시 API 키는 자동 제외돼요)
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="amber"
+                      onClick={() => {
+                        onClose();
+                        onOpenSetupWizard();
+                      }}
+                      className="h-7.5 px-3 shrink-0"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" />
+                      <span>초기 설정 마법사 다시 열기</span>
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      onClick={async () => {
+                        setSettingsIoNote(null);
+                        try {
+                          const savedPath = await api.exportSettingsBackup();
+                          setSettingsIoNote({
+                            kind: "ok",
+                            text: `백업 저장 완료: ${savedPath}`,
+                          });
+                        } catch (e) {
+                          setSettingsIoNote({
+                            kind: "err",
+                            text: typeof e === "string" ? e : "설정 백업에 실패했어요.",
+                          });
+                        }
+                      }}
+                      className="h-7.5 px-2.5"
+                    >
+                      <FileDown className="w-3.5 h-3.5 text-amber-300" />
+                      <span>설정 백업 (JSON)</span>
+                    </Button>
+
+                    <input
+                      ref={importInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={async (ev) => {
+                        const file = ev.target.files?.[0];
+                        ev.target.value = "";
+                        if (!file) return;
+                        setSettingsIoNote(null);
+                        try {
+                          const text = await file.text();
+                          const next = await api.importSettingsJson(text);
+                          onReloadSettings(next);
+                          setSettingsIoNote({
+                            kind: "ok",
+                            text: "설정 파일을 불러왔어요!",
+                          });
+                        } catch (e) {
+                          setSettingsIoNote({
+                            kind: "err",
+                            text:
+                              typeof e === "string"
+                                ? e
+                                : "설정 파일을 불러오지 못했어요.",
+                          });
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => importInputRef.current?.click()}
+                      className="h-7.5 px-2.5"
+                    >
+                      <FileUp className="w-3.5 h-3.5 text-zinc-300" />
+                      <span>설정 불러오기</span>
+                    </Button>
+
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={async () => {
+                        setSettingsIoNote(null);
+                        try {
+                          const fresh = await api.resetSettings(true);
+                          onReloadSettings(fresh);
+                          setSettingsIoNote({
+                            kind: "ok",
+                            text: "설정을 기본값으로 초기화했어요.",
+                          });
+                        } catch (e) {
+                          setSettingsIoNote({
+                            kind: "err",
+                            text:
+                              typeof e === "string" ? e : "초기화에 실패했어요.",
+                          });
+                        }
+                      }}
+                      className="h-7.5 px-2.5 text-zinc-400 hover:text-zinc-100"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>기본값 초기화</span>
+                    </Button>
+                  </div>
+
+                  {settingsIoNote && (
+                    <div
+                      className={cn(
+                        "text-[11px] px-3 py-2 rounded-lg border break-all",
+                        settingsIoNote.kind === "ok"
+                          ? "bg-emerald-950/35 border-emerald-500/30 text-emerald-200"
+                          : "bg-rose-950/40 border-rose-500/30 text-rose-200"
+                      )}
+                    >
+                      {settingsIoNote.text}
+                    </div>
+                  )}
+                </div>
+              </TabsContent>
+
+              {/* TAB 2: 이야기 · 도우미 */}
+              <TabsContent value="story" className="mt-0 space-y-4">
+                {/* Connection Status */}
+                <div
+                  className={cn(
+                    "p-3 rounded-xl border flex items-center justify-between gap-3",
+                    agyStatus?.available
+                      ? "bg-emerald-950/30 border-emerald-500/25"
+                      : "bg-rose-950/30 border-rose-500/25"
+                  )}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {agyStatus?.available ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-semibold text-zinc-100">
+                        {agyStatus?.available ? "기본 작가(Gemini) 연결됨" : "연결 확인 필요"}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        {agyStatus?.message || "상태를 확인하는 중이에요..."}
+                      </div>
+                    </div>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={handleCheck}
+                    disabled={checking}
+                    className="h-7 px-2.5 shrink-0"
+                  >
+                    <RefreshCw className={cn("w-3 h-3", checking && "animate-spin")} />
+                    <span>다시 확인</span>
+                  </Button>
+                </div>
+
+                {/* Chat Provider & Gemini Support Hybrid Mode */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-zinc-100">
+                      기본 이야기 작가 (채팅 본문 & 작품 엮기)
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      무검열 자유 전개를 원하면 <strong>내장 로컬 작가</strong>를 고르고, 아래에서 8B~9B 모델을 설치해 두세요.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setChatProvider("agy")}
+                      className={cn(
+                        "p-3 rounded-lg border text-left transition cursor-pointer",
+                        chatProvider === "agy"
+                          ? "bg-white/[0.1] border-amber-400/50 text-white"
+                          : "bg-[#16161B] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      <div className="text-[12px] font-semibold flex items-center gap-1.5">
+                        <MessageSquareText className="w-3.5 h-3.5 text-amber-300" />
+                        <span>기본 (Gemini)</span>
+                      </div>
+                      <div className="text-[10.5px] text-zinc-400 mt-1">
+                        가장 자연스러운 한국어 서사
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setChatProvider("embedded")}
+                      className={cn(
+                        "p-3 rounded-lg border text-left transition cursor-pointer",
+                        chatProvider === "embedded"
+                          ? "bg-amber-400/12 border-amber-400/50 text-white"
+                          : "bg-[#16161B] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      <div className="text-[12px] font-semibold flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
+                        <span>내장 로컬 작가</span>
+                      </div>
+                      <div className="text-[10.5px] text-zinc-400 mt-1">
+                        완전 무료 · 무검열 로컬 집필
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setChatProvider("openai_compat")}
+                      className={cn(
+                        "p-3 rounded-lg border text-left transition cursor-pointer",
+                        chatProvider === "openai_compat"
+                          ? "bg-white/[0.1] border-amber-400/50 text-white"
+                          : "bg-[#16161B] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      <div className="text-[12px] font-semibold flex items-center gap-1.5">
+                        <Server className="w-3.5 h-3.5 text-sky-300" />
+                        <span>외부 API 서버</span>
+                      </div>
+                      <div className="text-[10.5px] text-zinc-400 mt-1">
+                        LM Studio · OpenRouter 연결
+                      </div>
+                    </button>
+                  </div>
+
+                  {/* Gemini Director & Memory Keeper Support Toggle */}
+                  {chatProvider !== "agy" && (
+                    <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-amber-500/[0.07] border border-amber-400/25">
+                      <div className="min-w-0">
+                        <div className="text-[12px] font-semibold text-amber-100 flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                          <span>Gemini 서포트 (장기 기억 서기 · 선택지 감독)</span>
+                          <Badge variant="amber" className="text-[9.5px] px-1.5 py-0">
+                            추천
+                          </Badge>
+                        </div>
+                        <p className="text-[11px] text-zinc-300/85 mt-0.5 leading-relaxed">
+                          채팅 본문은 로컬 모델이 검열 없이 쓰고, Gemini가 뒤에서 <strong>누적 줄거리 기억 요약 · 참신한 선택지 보강 · 스토리 추천</strong>을 무료로 받쳐 줘요.
+                        </p>
+                      </div>
+                      <Switch
+                        checked={geminiSupportEnabled}
+                        onCheckedChange={setGeminiSupportEnabled}
+                      />
+                    </div>
+                  )}
+
+                  {chatProvider === "openai_compat" && (
+                    <div className="p-3 rounded-lg bg-[#16161B] border border-white/[0.07] space-y-2.5">
+                      <div className="flex flex-wrap gap-1">
+                        {LLM_ENDPOINT_PRESETS.map((p) => (
+                          <Button
+                            key={p.label}
+                            size="xs"
+                            variant={llmBaseUrl === p.url ? "secondary" : "outline"}
+                            onClick={() => setLlmBaseUrl(p.url)}
+                          >
+                            {p.label}
+                          </Button>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="sm:col-span-2">
+                          <label className="block text-[10.5px] text-zinc-400 mb-1">
+                            서버 주소
                           </label>
                           <Input
                             type="text"
-                            value={comfyuiUrl}
-                            onChange={(e) => setComfyuiUrl(e.target.value)}
-                            placeholder="http://127.0.0.1:8188"
-                            className="h-8 bg-[#18181C] text-[12px]"
+                            value={llmBaseUrl}
+                            onChange={(e) => setLlmBaseUrl(e.target.value)}
+                            className="h-8 bg-[#121216] text-[12px]"
                           />
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between">
-                              <label className="text-[11px] text-zinc-400">
-                                그리기 정밀도
-                              </label>
-                              <Badge variant="amber" className="tabular-nums">
-                                {comfyuiSteps}
-                              </Badge>
+                        <div>
+                          <label className="block text-[10.5px] text-zinc-400 mb-1">
+                            API 키
+                          </label>
+                          <Input
+                            type="password"
+                            value={llmApiKey}
+                            onChange={(e) => setLlmApiKey(e.target.value)}
+                            placeholder="선택"
+                            className="h-8 bg-[#121216] text-[12px]"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          disabled={checkingLlm}
+                          onClick={() => void handleCheckLlm()}
+                        >
+                          <RefreshCw
+                            className={cn("w-3 h-3", checkingLlm && "animate-spin")}
+                          />
+                          <span>모델 불러오기</span>
+                        </Button>
+                        {llmStatus && (
+                          <span
+                            className={cn(
+                              "text-[11px]",
+                              llmStatus.available ? "text-emerald-300" : "text-rose-300"
+                            )}
+                          >
+                            {llmStatus.message}
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <label className="block text-[10.5px] text-zinc-400 mb-1">
+                          모델 선택
+                        </label>
+                        {llmStatus?.available && llmStatus.models.length > 0 ? (
+                          <Select value={llmModel} onValueChange={setLlmModel}>
+                            <SelectTrigger className="h-8 bg-[#121216] text-[12px]">
+                              <SelectValue placeholder="모델을 선택해 주세요" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {llmStatus.models.map((m) => (
+                                <SelectItem key={m} value={m}>
+                                  {m}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <Input
+                            type="text"
+                            value={llmModel}
+                            onChange={(e) => setLlmModel(e.target.value)}
+                            placeholder="모델 이름 입력"
+                            className="h-8 bg-[#121216] text-[12px]"
+                          />
+                        )}
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[10.5px] text-zinc-400">창의성</label>
+                          <Badge variant="amber" className="tabular-nums">
+                            {llmTemperature.toFixed(2)}
+                          </Badge>
+                        </div>
+                        <Slider
+                          min={0.2}
+                          max={1.5}
+                          step={0.05}
+                          value={[llmTemperature]}
+                          onValueChange={([v]) => setLlmTemperature(v)}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Built-in Local Chat Models Gallery (Multi-GGUF + Vulkan GPU Acceleration) */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
+                        <span>내장 로컬 모델 (무검열 대화 · 프롬프트 도우미)</span>
+                        {embeddedStatus?.installed && (
+                          <Badge variant="secondary" className="text-[10px]">
+                            설치됨 {embeddedStatus.installedModels.length}개
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                        외부 프로그램 없이 앱 안에서 바로 돌려요. 설치한 <strong>8B~9B 모델 하나</strong>로 무검열 대화부터 이미지 영어 프롬프트·캐릭터 외형까지 모두 처리합니다. (창을 닫아도 다운로드가 계속돼요)
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => setCustomGgufOpen((v) => !v)}
+                        className="h-7 px-2.5 text-[11px]"
+                      >
+                        <Link2 className="w-3 h-3" />
+                        <span>GGUF 링크 추가</span>
+                      </Button>
+                      {embeddedStatus?.installDir && (
+                        <Button
+                          size="icon-xs"
+                          variant="outline"
+                          onClick={() => void onOpenDataDir(embeddedStatus.installDir)}
+                          title="로컬 모델(.gguf) 폴더 열기"
+                          className="h-7 w-7"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </Button>
+                      )}
+                      <Button
+                        size="icon-xs"
+                        variant="outline"
+                        onClick={() =>
+                          void api
+                            .getEmbeddedPromptEngineStatus()
+                            .then(setEmbeddedStatus)
+                            .catch(() => {})
+                        }
+                        title="설치된 모델 새로고침"
+                        className="h-7 w-7"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Vulkan GPU Acceleration Toggle */}
+                  <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-[#16161B] border border-white/[0.06]">
+                    <div className="min-w-0">
+                      <div className="text-[11.5px] font-semibold text-zinc-100 flex items-center gap-1.5">
+                        <Zap className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <span>GPU 가속 사용 (Vulkan)</span>
+                      </div>
+                      <p className="text-[10.5px] text-zinc-400 mt-0.5">
+                        RTX/AMD 그래픽카드로 응답 속도를 크게 높여요. 그림을 그릴 땐 자동으로 VRAM을 비워 충돌을 막아 줘요.
+                      </p>
+                    </div>
+                    <Switch
+                      checked={embeddedLlmGpu}
+                      onCheckedChange={setEmbeddedLlmGpu}
+                    />
+                  </div>
+
+                  {/* Custom Local LLM Models Directory */}
+                  <div className="px-3 py-2.5 rounded-lg bg-[#16161B] border border-white/[0.06] space-y-1.5">
+                    <div className="text-[11.5px] font-semibold text-zinc-100 flex items-center gap-1.5">
+                      <FolderOpen className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      <span>로컬 모델(.gguf) 저장 폴더 (선택)</span>
+                    </div>
+                    <Input
+                      type="text"
+                      value={llmModelsDir}
+                      onChange={(e) => setLlmModelsDir(e.target.value)}
+                      placeholder="비워두면 기본 앱 폴더 사용 (예: D:\StoryChatModels)"
+                      className="h-8 bg-[#121216] text-[11.5px]"
+                    />
+                    <p className="text-[10.5px] text-zinc-400">
+                      대용량 모델을 D: 드라이브 등 다른 경로에 저장하려면 폴더 경로를 적고 저장하세요. 기존 기본 폴더에 있던 모델도 함께 인식돼요.
+                    </p>
+                  </div>
+
+                  {/* Custom HuggingFace GGUF URL Downloader */}
+                  {customGgufOpen && (
+                    <div className="p-3 rounded-lg bg-[#16161B] border border-amber-400/25 space-y-2">
+                      <div className="text-[11px] font-medium text-amber-200">
+                        원하는 HuggingFace `.gguf` 직링크를 넣으면 바로 내려받아 사용할 수 있어요
+                      </div>
+                      <Input
+                        type="text"
+                        value={customGgufUrl}
+                        onChange={(e) => setCustomGgufUrl(e.target.value)}
+                        placeholder="https://huggingface.co/.../resolve/main/model-Q4_K_M.gguf"
+                        className="h-8 bg-[#121216] text-[11.5px]"
+                      />
+                      <div className="flex items-center gap-2">
+                        <Input
+                          type="text"
+                          value={customGgufName}
+                          onChange={(e) => setCustomGgufName(e.target.value)}
+                          placeholder="저장할 파일명 (비워두면 자동 추출)"
+                          className="h-8 bg-[#121216] text-[11.5px] flex-1"
+                        />
+                        <Button
+                          size="xs"
+                          variant="amber"
+                          disabled={!customGgufUrl.trim()}
+                          onClick={() => {
+                            const id = `custom-gguf-${Date.now()}`;
+                            const name =
+                              customGgufName.trim() ||
+                              customGgufUrl.split("?")[0].split("/").pop() ||
+                              "custom-model.gguf";
+                            void handleDownloadLocalChatModel(
+                              id,
+                              customGgufUrl.trim(),
+                              name,
+                              name.replace(/\.gguf$/i, ""),
+                              true
+                            );
+                          }}
+                          className="h-8 px-3 shrink-0"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>다운로드</span>
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeEmbeddedTask && (
+                    <div className="p-2.5 rounded-lg bg-[#16161B] border border-amber-400/25 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-amber-200 truncate">
+                          {activeEmbeddedTask.detail}
+                        </span>
+                        {activeEmbeddedTask.percent !== null && (
+                          <span className="text-zinc-300 tabular-nums shrink-0 ml-2">
+                            {activeEmbeddedTask.percent}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
+                        <div
+                          className="h-full bg-amber-400 transition-all duration-300"
+                          style={{
+                            width: `${Math.max(activeEmbeddedTask.percent ?? 15, 4)}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Curated Local Chat & Helper Models List */}
+                  <div className="space-y-1.5">
+                    {CURATED_LOCAL_CHAT_MODELS.map((m) => {
+                      const isInstalled =
+                        embeddedStatus?.installedModels.some(
+                          (f) => f.toLowerCase() === m.fileName.toLowerCase()
+                        ) ?? false;
+                      const dlTask = backgroundTasks.find(
+                        (t) => t.id === `model:${m.id}` && t.status === "running"
+                      );
+                      const isSelected =
+                        !m.helperOnly &&
+                        (embeddedChatModel.toLowerCase() === m.fileName.toLowerCase() ||
+                          (!embeddedChatModel &&
+                            embeddedStatus?.activeModelFile.toLowerCase() ===
+                              m.fileName.toLowerCase()));
+
+                      return (
+                        <div
+                          key={m.id}
+                          onClick={() => {
+                            if (isInstalled && !m.helperOnly) {
+                              setEmbeddedChatModel(m.fileName);
+                              setChatProvider("embedded");
+                            }
+                          }}
+                          className={cn(
+                            "p-2.5 rounded-lg border transition space-y-1.5",
+                            isSelected
+                              ? "bg-amber-400/12 border-amber-400/50 cursor-pointer"
+                              : isInstalled && !m.helperOnly
+                              ? "bg-[#16161B] border-white/[0.08] hover:border-white/[0.2] cursor-pointer"
+                              : "bg-[#141418] border-white/[0.06]"
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-[12px] font-semibold text-zinc-100">
+                                  {m.name}
+                                </span>
+                                <Badge
+                                  variant={m.recommended ? "amber" : "secondary"}
+                                  className="text-[9.5px] px-1.5 py-0"
+                                >
+                                  {m.badge}
+                                </Badge>
+                                <span className="text-[10px] text-zinc-500">
+                                  {m.sizeLabel}
+                                </span>
+                              </div>
+                              <p className="text-[10.5px] text-zinc-400 mt-0.5 leading-snug">
+                                {m.summary}
+                              </p>
                             </div>
-                            <Slider
-                              min={10}
-                              max={50}
-                              step={1}
-                              value={[comfyuiSteps]}
-                              onValueChange={([v]) => setComfyuiSteps(v)}
-                            />
-                          </div>
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between">
-                              <label className="text-[11px] text-zinc-400">
-                                설명 반영 강도
-                              </label>
-                              <Badge variant="amber" className="tabular-nums">
-                                {comfyuiCfg.toFixed(1)}
-                              </Badge>
+
+                            <div className="shrink-0 flex items-center gap-1.5">
+                              {dlTask ? (
+                                <Badge variant="amber" className="text-[10px] gap-1">
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  <span>{dlTask.percent ?? 0}%</span>
+                                </Badge>
+                              ) : isInstalled ? (
+                                <>
+                                  {isSelected ? (
+                                    <Badge variant="amber" className="text-[10px] gap-1">
+                                      <Check className="w-3 h-3" />
+                                      <span>선택됨</span>
+                                    </Badge>
+                                  ) : (
+                                    <Button
+                                      size="xs"
+                                      variant="secondary"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setEmbeddedChatModel(m.fileName);
+                                        setChatProvider("embedded");
+                                      }}
+                                      className="h-7 px-2.5 text-[11px]"
+                                    >
+                                      선택
+                                    </Button>
+                                  )}
+                                  <Button
+                                    size="icon-xs"
+                                    variant="ghost"
+                                    title="모델 파일 삭제"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void api
+                                        .deleteEmbeddedLlmModel(m.fileName)
+                                        .then(() => api.getEmbeddedPromptEngineStatus())
+                                        .then((st) => {
+                                          setEmbeddedStatus(st);
+                                          if (
+                                            embeddedChatModel.toLowerCase() ===
+                                            m.fileName.toLowerCase()
+                                          ) {
+                                            setEmbeddedChatModel(st.installedModels[0] || "");
+                                          }
+                                        })
+                                        .catch(() => {});
+                                    }}
+                                    className="h-7 w-7 text-zinc-500 hover:text-rose-300"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </Button>
+                                </>
+                              ) : (
+                                <Button
+                                  size="xs"
+                                  variant={m.recommended ? "amber" : "outline"}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDownloadLocalChatModel(
+                                      m.id,
+                                      m.downloadUrl,
+                                      m.fileName,
+                                      m.name,
+                                      !m.helperOnly
+                                    );
+                                  }}
+                                  className="h-7 px-2.5 text-[11px]"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>설치</span>
+                                </Button>
+                              )}
                             </div>
-                            <Slider
-                              min={2}
-                              max={12}
-                              step={0.5}
-                              value={[comfyuiCfg]}
-                              onValueChange={([v]) => setComfyuiCfg(v)}
-                            />
                           </div>
+
+                          {dlTask && (
+                            <div className="space-y-1 pt-0.5">
+                              <div className="text-[10px] text-amber-200 truncate">
+                                {dlTask.detail}
+                              </div>
+                              <div className="h-1 w-full rounded-full bg-white/[0.08] overflow-hidden">
+                                <div
+                                  className="h-full bg-amber-400 transition-all duration-300"
+                                  style={{ width: `${Math.max(dlTask.percent ?? 5, 3)}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {/* User-added custom .gguf files detected in the llama folder */}
+                    {(embeddedStatus?.installedModels ?? [])
+                      .filter(
+                        (f) =>
+                          !CURATED_LOCAL_CHAT_MODELS.some(
+                            (c) => c.fileName.toLowerCase() === f.toLowerCase()
+                          )
+                      )
+                      .map((customFile) => {
+                        const isSelected =
+                          embeddedChatModel.toLowerCase() === customFile.toLowerCase();
+                        return (
+                          <div
+                            key={customFile}
+                            onClick={() => {
+                              setEmbeddedChatModel(customFile);
+                              setChatProvider("embedded");
+                            }}
+                            className={cn(
+                              "flex items-center justify-between gap-2 p-2.5 rounded-lg border transition cursor-pointer",
+                              isSelected
+                                ? "bg-amber-400/12 border-amber-400/50"
+                                : "bg-[#16161B] border-white/[0.08] hover:border-white/[0.2]"
+                            )}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[12px] font-semibold text-zinc-100 truncate">
+                                  {customFile.replace(/\.gguf$/i, "")}
+                                </span>
+                                <Badge variant="secondary" className="text-[9.5px] px-1.5 py-0">
+                                  직접 추가
+                                </Badge>
+                              </div>
+                              <div className="text-[10px] text-zinc-500 truncate">
+                                {customFile}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {isSelected ? (
+                                <Badge variant="amber" className="text-[10px] gap-1">
+                                  <Check className="w-3 h-3" />
+                                  <span>선택됨</span>
+                                </Badge>
+                              ) : (
+                                <Button size="xs" variant="secondary" className="h-7 px-2.5 text-[11px]">
+                                  선택
+                                </Button>
+                              )}
+                              <Button
+                                size="icon-xs"
+                                variant="ghost"
+                                title="모델 파일 삭제"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void api
+                                    .deleteEmbeddedLlmModel(customFile)
+                                    .then(() => api.getEmbeddedPromptEngineStatus())
+                                    .then((st) => {
+                                      setEmbeddedStatus(st);
+                                      if (
+                                        embeddedChatModel.toLowerCase() ===
+                                        customFile.toLowerCase()
+                                      ) {
+                                        setEmbeddedChatModel(st.installedModels[0] || "");
+                                      }
+                                    })
+                                    .catch(() => {});
+                                }}
+                                className="h-7 w-7 text-zinc-500 hover:text-rose-300"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+
+                  {embeddedError && (
+                    <div className="text-[11px] text-rose-300">{embeddedError}</div>
+                  )}
+                </div>
+
+                {/* Hybrid Image Prompt Writer */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-zinc-100">
+                      장면 이미지 프롬프트 작성 방식
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      채팅은 Gemini를 쓰면서, 이미지용 영어 설명만 내장 경량 도우미가 작성하게 분리할 수 있어요.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setImagePromptProvider("same")}
+                      className={cn(
+                        "p-3 rounded-lg border text-left transition cursor-pointer",
+                        imagePromptProvider === "same"
+                          ? "bg-white/[0.1] border-amber-400/50 text-white"
+                          : "bg-[#16161B] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      <div className="text-[12px] font-semibold">채팅 모델과 동일</div>
+                      <div className="text-[10.5px] text-zinc-400 mt-0.5">
+                        대화 모델이 이미지 설명도 함께 작성
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImagePromptProvider("embedded")}
+                      className={cn(
+                        "p-3 rounded-lg border text-left transition cursor-pointer",
+                        imagePromptProvider === "embedded"
+                          ? "bg-amber-400/12 border-amber-400/50 text-white"
+                          : "bg-[#16161B] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      <div className="text-[12px] font-semibold">내장 경량 도우미 (하이브리드)</div>
+                      <div className="text-[10.5px] text-zinc-400 mt-0.5">
+                        장면 텍스트 → 영어 이미지 설명 전용
+                      </div>
+                    </button>
+                  </div>
+
+                  <Accordion
+                    type="single"
+                    collapsible
+                    defaultValue={
+                      imagePromptProvider === "openai_compat" ? "ext-prompt" : undefined
+                    }
+                  >
+                    <AccordionItem value="ext-prompt" className="bg-[#151519]">
+                      <AccordionTrigger className="py-2 text-[11px] text-zinc-400">
+                        <span>고급 · 외부 프롬프트 서버 / 연결 경로</span>
+                      </AccordionTrigger>
+                      <AccordionContent className="pt-2.5 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-zinc-400">
+                            별도 OpenAI 호환 서버를 프롬프트 작성기로 사용
+                          </span>
+                          <Button
+                            size="xs"
+                            variant={
+                              imagePromptProvider === "openai_compat" ? "amber" : "outline"
+                            }
+                            onClick={() => setImagePromptProvider("openai_compat")}
+                          >
+                            {imagePromptProvider === "openai_compat" ? "사용 중" : "전환"}
+                          </Button>
                         </div>
 
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
-                            피하고 싶은 요소
-                          </label>
-                          <Textarea
-                            rows={2}
-                            value={comfyuiNegativePrompt}
-                            onChange={(e) => setComfyuiNegativePrompt(e.target.value)}
-                            className="bg-[#18181C] text-[11.5px] text-zinc-300"
-                          />
+                        {imagePromptProvider === "openai_compat" && (
+                          <div className="space-y-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <Input
+                                type="text"
+                                value={imagePromptBaseUrl}
+                                onChange={(e) => setImagePromptBaseUrl(e.target.value)}
+                                placeholder="https://openrouter.ai/api/v1"
+                                className="sm:col-span-2 h-8 bg-[#121216] text-[12px]"
+                              />
+                              <Input
+                                type="password"
+                                value={imagePromptApiKey}
+                                onChange={(e) => setImagePromptApiKey(e.target.value)}
+                                placeholder="API 키"
+                                className="h-8 bg-[#121216] text-[12px]"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                disabled={checkingImgPromptLlm}
+                                onClick={() => void handleCheckImgPromptLlm()}
+                              >
+                                <RefreshCw
+                                  className={cn(
+                                    "w-3 h-3",
+                                    checkingImgPromptLlm && "animate-spin"
+                                  )}
+                                />
+                                <span>모델 불러오기</span>
+                              </Button>
+                              {imgPromptLlmStatus && (
+                                <span
+                                  className={cn(
+                                    "text-[11px]",
+                                    imgPromptLlmStatus.available
+                                      ? "text-emerald-300"
+                                      : "text-rose-300"
+                                  )}
+                                >
+                                  {imgPromptLlmStatus.message}
+                                </span>
+                              )}
+                            </div>
+                            <Input
+                              type="text"
+                              value={imagePromptModel}
+                              onChange={(e) => setImagePromptModel(e.target.value)}
+                              placeholder="모델 이름 (비우면 자동)"
+                              className="h-8 bg-[#121216] text-[12px]"
+                            />
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-white/[0.06] grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10.5px] text-zinc-400 mb-1">
+                              기본 작가 실행 경로
+                            </label>
+                            <Input
+                              type="text"
+                              value={agyPath}
+                              onChange={(e) => setAgyPath(e.target.value)}
+                              placeholder="agy"
+                              className="h-8 bg-[#121216] text-[12px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10.5px] text-zinc-400 mb-1">
+                              선호 모델 (비우면 자동)
+                            </label>
+                            <Input
+                              type="text"
+                              value={defaultModel}
+                              onChange={(e) => setDefaultModel(e.target.value)}
+                              placeholder="자동 선택"
+                              className="h-8 bg-[#121216] text-[12px]"
+                            />
+                          </div>
                         </div>
                       </AccordionContent>
                     </AccordionItem>
                   </Accordion>
                 </div>
-              )}
-            </div>
+              </TabsContent>
 
-            {/* Writing Depth */}
-            <div>
-              <label className="block text-[12px] font-medium text-zinc-300 mb-1.5">
-                글쓰기 스타일
-              </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                {[
-                  { id: "low", label: "빠른 전개", desc: "경쾌한 속도" },
-                  { id: "medium", label: "균형 잡힌 서사", desc: "추천 기본값" },
-                  { id: "high", label: "깊이 있는 묘사", desc: "풍부한 문장" },
-                ].map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setDefaultEffort(opt.id)}
-                    className={cn(
-                      "p-2.5 rounded-lg border text-left transition cursor-pointer",
-                      defaultEffort === opt.id
-                        ? "bg-white/[0.1] border-white/[0.25] text-white"
-                        : "bg-[#111114] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
-                    )}
-                  >
-                    <div className="text-[12px] font-medium">{opt.label}</div>
-                    <div className="text-[10px] text-zinc-500 mt-0.5">{opt.desc}</div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Local Storage Folder */}
-            {settings?.dataDir && (
-              <div className="p-3 rounded-lg bg-[#111114] border border-white/[0.07] flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[12px] font-medium text-zinc-300">
-                    내 책 & 이미지 저장 폴더
+              {/* TAB 3: 이미지 · 화풍 */}
+              <TabsContent value="image" className="mt-0 space-y-4">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[12.5px] font-semibold text-zinc-100">
+                      기본 이미지 모델 선택 & 설치
+                    </label>
+                    <span className="text-[11px] text-zinc-500">
+                      모델 설치 중 창을 닫아도 우측 하단에서 계속 진행돼요
+                    </span>
                   </div>
-                  <div className="text-[11px] text-zinc-500 truncate mt-0.5">
-                    {settings.dataDir}
-                  </div>
+                  <ModelGalleryPicker
+                    selectedProvider={imageProvider}
+                    selectedModel={comfyuiCheckpoint}
+                    onSelect={(prov, modelFile) => {
+                      setImageProvider(prov);
+                      setComfyuiCheckpoint(modelFile);
+                    }}
+                  />
                 </div>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() => onOpenDataDir(settings.dataDir)}
-                  className="h-7 px-2.5 shrink-0"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
-                  <span>열기</span>
-                </Button>
-              </div>
-            )}
 
-            {/* Collapsible Advanced Settings */}
-            <Accordion type="single" collapsible>
-              <AccordionItem value="advanced" className="bg-[#111114]">
-                <AccordionTrigger className="py-2 text-[11.5px] text-zinc-400">
-                  <span>고급 연결 설정</span>
-                </AccordionTrigger>
-                <AccordionContent className="pt-2.5 space-y-3">
-                  <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">
-                      연결 프로그램 경로
-                    </label>
-                    <Input
-                      type="text"
-                      value={agyPath}
-                      onChange={(e) => setAgyPath(e.target.value)}
-                      placeholder="기본값"
-                      className="h-8 bg-[#18181C] text-[12px]"
+                {imageProvider === "comfyui" && (
+                  <>
+                    <LoraPicker
+                      label="기본 보조 스타일 (LoRA)"
+                      loraName={comfyuiLora}
+                      loraStrength={comfyuiLoraStrength}
+                      onChangeLora={setComfyuiLora}
+                      onChangeStrength={setComfyuiLoraStrength}
                     />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">
-                      선호 작가 모델 (비우면 자동)
-                    </label>
-                    <Input
-                      type="text"
-                      value={defaultModel}
-                      onChange={(e) => setDefaultModel(e.target.value)}
-                      placeholder="자동 선택"
-                      className="h-8 bg-[#18181C] text-[12px]"
-                    />
-                  </div>
-                </AccordionContent>
-              </AccordionItem>
-            </Accordion>
-          </div>
+
+                    <div className="p-3.5 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                      <div>
+                        <label className="block text-[11.5px] font-medium text-zinc-300 mb-1.5">
+                          이미지 비율 · 크기
+                        </label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {SIZE_PRESETS.map((sz) => {
+                            const active =
+                              comfyuiWidth === sz.w && comfyuiHeight === sz.h;
+                            return (
+                              <Button
+                                key={sz.label}
+                                size="xs"
+                                variant={active ? "secondary" : "outline"}
+                                onClick={() => {
+                                  setComfyuiWidth(sz.w);
+                                  setComfyuiHeight(sz.h);
+                                }}
+                                className={cn(
+                                  active &&
+                                    "bg-white/[0.12] border-amber-400/50 text-white"
+                                )}
+                              >
+                                {sz.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <Accordion type="single" collapsible>
+                        <AccordionItem value="fine-tune" className="bg-[#151519]">
+                          <AccordionTrigger className="py-2 text-[11px] text-zinc-400">
+                            <span>세부 화질 · 제외할 요소 · 연결 주소</span>
+                          </AccordionTrigger>
+                          <AccordionContent className="pt-2.5 space-y-3">
+                            <div>
+                              <label className="block text-[11px] text-zinc-400 mb-1">
+                                로컬 화풍 도우미 주소
+                              </label>
+                              <Input
+                                type="text"
+                                value={comfyuiUrl}
+                                onChange={(e) => setComfyuiUrl(e.target.value)}
+                                placeholder="http://127.0.0.1:8188"
+                                className="h-8 bg-[#121216] text-[12px]"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                  <label className="text-[11px] text-zinc-400">
+                                    그리기 정밀도
+                                  </label>
+                                  <Badge variant="amber" className="tabular-nums">
+                                    {comfyuiSteps}
+                                  </Badge>
+                                </div>
+                                <Slider
+                                  min={10}
+                                  max={50}
+                                  step={1}
+                                  value={[comfyuiSteps]}
+                                  onValueChange={([v]) => setComfyuiSteps(v)}
+                                />
+                              </div>
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                  <label className="text-[11px] text-zinc-400">
+                                    설명 반영 강도
+                                  </label>
+                                  <Badge variant="amber" className="tabular-nums">
+                                    {comfyuiCfg.toFixed(1)}
+                                  </Badge>
+                                </div>
+                                <Slider
+                                  min={1}
+                                  max={12}
+                                  step={0.5}
+                                  value={[comfyuiCfg]}
+                                  onValueChange={([v]) => setComfyuiCfg(v)}
+                                />
+                              </div>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-zinc-400 mb-1">
+                                피하고 싶은 요소
+                              </label>
+                              <Textarea
+                                rows={2}
+                                value={comfyuiNegativePrompt}
+                                onChange={(e) =>
+                                  setComfyuiNegativePrompt(e.target.value)
+                                }
+                                className="bg-[#121216] text-[11.5px] text-zinc-300"
+                              />
+                            </div>
+                          </AccordionContent>
+                        </AccordionItem>
+                      </Accordion>
+                    </div>
+                  </>
+                )}
+              </TabsContent>
+            </div>
+          </Tabs>
 
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={onClose}>

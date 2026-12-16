@@ -3,6 +3,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Film,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
@@ -16,7 +17,12 @@ import {
 import { toAssetUrl } from "../api";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
-import type { AppSettings, GenerateStudioImageInput, StudioImage } from "../types";
+import {
+  isAnimatedImagePath,
+  type AppSettings,
+  type GenerateStudioImageInput,
+  type StudioImage,
+} from "../types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -45,6 +51,7 @@ interface ImageStudioProps {
   blurMedia: boolean;
   onToggleBlurMedia: (next: boolean) => void;
   onGenerate: (input: GenerateStudioImageInput) => Promise<void>;
+  onAnimateImage: (img: StudioImage) => void;
   onDelete: (imageId: string) => Promise<void>;
   onOpenInExplorer: (path: string) => Promise<void>;
 }
@@ -79,6 +86,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   blurMedia,
   onToggleBlurMedia,
   onGenerate,
+  onAnimateImage,
   onDelete,
   onOpenInExplorer,
 }) => {
@@ -448,23 +456,44 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                       <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/65 backdrop-blur-sm border border-white/[0.1] text-[10px] text-zinc-200 max-w-[80%] truncate">
                         {shortModel}
                       </span>
+                      {isAnimatedImagePath(img.filePath) && (
+                        <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-emerald-500/85 text-zinc-950 font-bold text-[10px] flex items-center gap-1 shadow">
+                          <Film className="w-3 h-3" />
+                          <span>모션</span>
+                        </span>
+                      )}
                     </div>
-                    <div className="p-3 flex items-center justify-between gap-2">
+                    <div className="p-3 flex items-center justify-between gap-1.5">
                       <p className="text-[11.5px] text-zinc-300 line-clamp-2 flex-1 leading-snug">
                         {img.prompt}
                       </p>
-                      <Button
-                        size="icon-sm"
-                        variant="destructive-ghost"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void onDelete(img.id);
-                        }}
-                        title="삭제"
-                        className="shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {!isAnimatedImagePath(img.filePath) && (
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onAnimateImage(img);
+                            }}
+                            title="움직이는 이미지로 만들기"
+                            className="text-amber-300 hover:text-amber-200"
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                          </Button>
+                        )}
+                        <Button
+                          size="icon-sm"
+                          variant="destructive-ghost"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onDelete(img.id);
+                          }}
+                          title="삭제"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -508,6 +537,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
 
             <DialogFooter className="justify-between">
               <div className="flex flex-wrap items-center gap-1.5">
+                {!isAnimatedImagePath(preview.filePath) && (
+                  <Button
+                    size="sm"
+                    variant="amber"
+                    onClick={() => {
+                      const target = preview;
+                      setPreview(null);
+                      onAnimateImage(target);
+                    }}
+                  >
+                    <Film className="w-3.5 h-3.5" />
+                    <span>움직이게 만들기</span>
+                  </Button>
+                )}
                 <Button size="sm" onClick={() => loadFromImage(preview)}>
                   <Copy className="w-3.5 h-3.5" />
                   <span>이 설정 불러오기</span>

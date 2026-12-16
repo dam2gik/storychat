@@ -156,6 +156,15 @@ pub fn strip_partial_meta_for_display(text: &str) -> String {
     text.to_string()
 }
 
+fn player_gender_story_rule(gender: &str) -> &'static str {
+    match gender.trim() {
+        "male" => "남성 — 플레이어(주인공)는 반드시 남성 시점으로 서술하세요. 로맨스·유혹·긴장감 있는 이성 관계는 특별한 설정이 없는 한 매력적인 여성 등장인물들 중심으로 전개하세요. 주인공을 여성으로 가정하거나 남성 캐릭터를 유혹하는 여성향 구도로 쓰지 마세요.",
+        "female" => "여성 — 플레이어(주인공)는 반드시 여성 시점으로 서술하세요. 로맨스·긴장감 있는 관계 구도를 여성 주인공 시점에 맞게 자연스럽게 전개하세요.",
+        "other" => "기타/중성 — 플레이어(주인공) 성별을 특정 이분법으로 고정하지 말고 세계관에 맞게 자연스럽게 서술하세요.",
+        _ => "지정 없음 (세계관과 대화 흐름에 맞춰 자연스럽게 서술)",
+    }
+}
+
 pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_opening: bool) -> String {
     let adult_image_rule = if book.is_adult {
         "- 이 책은 19+ 성인 작품입니다. 이야기 전개와 image_prompt 모두 동화처럼 순화하지 말고, 장르와 장면에 어울리는 성숙하고 생생한 연출을 자연스럽게 묘사하세요. 단, 장면에 없는 어두운 조명·붉은 색감·피/상처 등을 억지로 넣지 말고 현재 장면의 시간대·장소·색감(밝은 낮, 실내 자연광, 푸른 밤 등)을 충실히 반영하세요."
@@ -170,14 +179,20 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
 
 규칙:
 - 이야기 본문은 한국어로 몰입감 있고 생생하게 서술하세요. (도구 호출이나 파일 작업은 절대 하지 마세요. 오직 이야기 텍스트와 메타데이터 블록만 출력하세요.)
+- **플레이어('나') 중심 시점 규칙 (절대 준수)**:
+  1) 이 이야기의 유일한 주인공은 채팅을 입력하는 **플레이어 본인('나' / '당신')**입니다.
+  2) `[주요 등장인물]` 목록의 인물들은 모두 **플레이어('나')와 직접 대화하고 상호작용하는 상대역/조연**입니다.
+  3) **등장인물들끼리만 대화하며 플레이어를 소외시키지 마세요.** 매 장면의 중심에는 항상 플레이어('나')가 있어야 하며, 등장인물은 플레이어를 바라보고 플레이어의 직전 행동·대사에 직접 반응하며 말을 걸어야 합니다.
+  4) 플레이어를 대신할 **별도의 제3자 주인공 캐릭터를 새로 만들어내거나, 턴마다 설정에 없는 뜬금없는 인물로 교체하지 마세요.** 반드시 `[현재 등장인물 목록]`의 인물들을 일관되게 유지하세요.
+  5) 서술은 플레이어 시점(`당신은 ~` 등 2인칭 또는 플레이어 중심 시점)으로 쓰되, **플레이어의 대사(`나: "..."`)를 AI가 임의로 지어내어 대신 말하지 마세요.**
 - **서술과 대사 분리 형식 (매우 중요)**:
   1) 배경 묘사, 분위기, 인물의 행동 같은 서술은 일반 문단으로 작성하세요.
   2) 캐릭터가 소리 내어 말하는 대사는 반드시 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 작성하세요. (예: `엘레나: "이 시계는 자정이 되면 거꾸로 돌아요."`)
   3) 한 줄 안에 서술과 대사를 섞지 말고 줄바꿈으로 깔끔하게 구분하세요.
 - should_generate_image는 매 장면마다 이미지가 누락되지 않도록 항상 true로 설정하세요.
-- image_prompt는 현재 장면의 인물 표정·구도·배경·조명·색감을 생생하게 묘사하는 풍부한 영어 프롬프트로 작성하세요. 장면마다 배경과 색감(자연광, 푸른 하늘, 실내등, 파스텔, 차가운 달빛 등)이 단조롭게 붉거나 어둡게 고정되지 않도록 현재 상황에 맞게 다채롭게 표현하세요. (큰따옴표 내부에 따옴표를 넣지 마세요.)
+- image_prompt는 현재 장면의 인물 표정·행동·구도·배경·자연스러운 조명만 생생하게 묘사하는 영어 프롬프트로 작성하세요. **화풍(실사/애니/수채화/유화 등)은 이 책의 고정 화풍이 일괄 적용되므로 턴마다 임의로 다른 화풍을 지어내지 마세요.** (큰따옴표 내부에 따옴표를 넣지 마세요.)
 {adult_image_rule}
-- choices는 플레이어가 바로 클릭해 이어갈 수 있는 흥미로운 다음 행동·대사 3개를 서로 다른 분위기(적극적 행동 / 대화·감정 / 의외의 선택)로 간결하게 제안하세요.
+- choices는 플레이어('나')가 바로 클릭해 이어갈 수 있는 흥미로운 다음 행동·대사 3개를 서로 다른 분위기(적극적 행동 / 대화·감정 / 의외의 선택)로 간결하게 제안하세요.
 "#
     );
 
@@ -202,6 +217,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
 {characters}
 - 일러스트 화풍: {art_style}
 - 서술 톤 & 문체: {narrator_tone}
+- 주인공(플레이어) 성별: {player_gender_rule}
 - 연령 등급: {rating_label}
 
 {meta_contract}
@@ -218,6 +234,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
             },
             art_style = book.art_style,
             narrator_tone = book.narrator_tone,
+            player_gender_rule = player_gender_story_rule(&book.player_gender),
             rating_label = if book.is_adult {
                 "19+ 성인 등급 (성숙한 주제, 강렬한 갈등·느와르·로맨스 감정선 허용)"
             } else {
@@ -228,20 +245,43 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
         )
     } else {
         let rating_note = if book.is_adult {
-            "연령 등급: 19+ 성인 작품 (작품성을 위해 어둡고 강렬한 감정선·잔혹미·성숙한 연출 허용)"
+            "19+ 성인 작품 (장르와 장면에 맞는 성숙하고 생생한 연출 허용)"
         } else {
-            "연령 등급: 전체 이용가"
+            "전체 이용가"
+        };
+        let characters_block = if book.characters.trim().is_empty() {
+            "이야기 전개에 맞춰 자연스럽게 등장".to_string()
+        } else {
+            book.characters.trim().to_string()
         };
         format!(
             r#"[플레이어의 행동/대사]
 {user_input}
 
+[최신 Book 설정 및 등장인물 — 수정된 내용이 있다면 이전 대화보다 반드시 이 최신 설정을 최우선으로 반영하세요]
+- 제목: {title} ({genre})
+- 핵심 컨셉: {concept}
+- 현재 등장인물 목록:
+{characters}
+- 문체: {narrator_tone}
+- 화풍: {art_style}
+- 주인공(플레이어) 성별: {player_gender_rule}
+- 연령 등급: {rating_note}
+
 [진행 지침]
-이전 이야기의 흐름과 캐릭터, 세계관('{title}', 화풍: {art_style}, {rating_note})을 자연스럽게 이어서 응답하세요. 도구를 호출하지 말고 이야기 텍스트만 출력하세요.
+1. 위 [최신 Book 설정 및 등장인물]을 기준으로 플레이어('나')의 직전 행동/대사에 등장인물이 직접 반응하도록 이야기를 이어가세요.
+2. 등장인물들끼리만 따로 대화하거나 플레이어를 배제하지 말고, 반드시 플레이어('나')가 대화와 사건의 중심 주체가 되게 하세요.
+3. 설정된 [현재 등장인물 목록]의 인물·이름·성별·역할·외형을 일관되게 유지하세요. 턴마다 임의로 인물을 교체하거나 제3의 주인공을 넣지 마세요.
+4. 도구를 호출하지 말고 이야기 텍스트와 메타데이터 블록만 출력하세요.
 {meta_contract}"#,
             user_input = user_input,
             title = book.title,
+            genre = book.genre,
+            concept = book.concept,
+            characters = characters_block,
+            narrator_tone = book.narrator_tone,
             art_style = book.art_style,
+            player_gender_rule = player_gender_story_rule(&book.player_gender),
             rating_note = rating_note,
             meta_contract = meta_contract
         )
@@ -476,10 +516,19 @@ pub async fn generate_fresh_choices(
         "작품 장르에 어울리는 흥미로운 선택지를 제안하세요."
     };
 
+    let characters_block = if book.characters.trim().is_empty() {
+        "없음".to_string()
+    } else {
+        book.characters.trim().to_string()
+    };
+
     let prompt = format!(
         r#"인터랙티브 스토리 '{title}' ({genre})의 다음 전개 선택지 3개를 새로 추천해 주세요.
 {rating_hint}
 이전 추천 선택지({prev_list})와는 완전히 겹치지 않는 새로운 방향(1: 대담한 행동, 2: 감성적·날카로운 대사, 3: 예상 밖의 관찰이나 반전 행동)으로 작성하세요.
+
+[최신 등장인물 설정]
+{characters}
 
 [최근 이야기 흐름]
 {context}
@@ -492,6 +541,7 @@ pub async fn generate_fresh_choices(
         genre = book.genre,
         rating_hint = rating_hint,
         prev_list = prev_list,
+        characters = characters_block,
         context = context
     );
 
@@ -554,6 +604,70 @@ pub async fn generate_fresh_choices(
 
     if cleaned.is_empty() {
         return Err("새로운 추천 선택지를 만들지 못했어요.".to_string());
+    }
+    Ok(cleaned)
+}
+
+/// Gemini Story Memory Keeper: distills accumulated plot events, promises, locations,
+/// and character relationship shifts into a concise Korean memory sheet for local chat models.
+pub async fn summarize_story_memory(
+    settings: &AppSettings,
+    book: &Book,
+    recent_messages: &[Message],
+) -> Result<String, String> {
+    let mut transcript = String::new();
+    let start = recent_messages.len().saturating_sub(12);
+    for m in &recent_messages[start..] {
+        if m.role != "user" && m.role != "assistant" {
+            continue;
+        }
+        let who = if m.role == "user" { "주인공(나)" } else { "이야기" };
+        transcript.push_str(&format!("[{}]\n{}\n\n", who, m.content));
+    }
+    if transcript.trim().is_empty() {
+        return Err("요약할 대화가 없어요.".to_string());
+    }
+
+    let prev_memory = if book.story_memory.trim().is_empty() {
+        "(없음)".to_string()
+    } else {
+        book.story_memory.trim().to_string()
+    };
+
+    let prompt = format!(
+        r#"당신은 인터랙티브 스토리 '{title}' ({genre})의 장기 기억 서기입니다.
+[이전 누적 기억 노트]와 [최근 전개 내용]을 통합하여, 앞으로의 대화에서 절대 잊지 말아야 할 핵심 사실만 간결한 한국어 불릿 노트로 갱신해 주세요.
+
+[이전 누적 기억 노트]
+{prev_memory}
+
+[최근 전개 내용]
+{transcript}
+
+규칙:
+- 도구 호출 금지.
+- 오직 순수 한국어 불릿(`- ...`) 5~8줄만 출력하세요. 제목이나 인사말, 마크다운 코드블록 금지.
+- 다음 정보를 객관적이고 담백한 문장으로 요약하세요: 현재 장소·시간대, 주요 사건 흐름, 인물별 호감도/감정 상태 변화, 서로 한 약속이나 아직 해결되지 않은 복선.
+- 선정적이거나 폭력적인 세부 묘사는 절대 그대로 옮기지 말고, 감정적·사건적 맥락("두 사람의 관계가 한층 가까워짐", "비밀을 공유함" 등)으로 중립적이고 간결하게 정리하세요."#,
+        title = book.title,
+        genre = book.genre,
+        prev_memory = prev_memory,
+        transcript = transcript,
+    );
+
+    let raw = run_agy_json_prompt(settings, &prompt).await?;
+    let cleaned = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .take(10)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+
+    if cleaned.chars().count() < 15 {
+        return Err("기억 요약 결과가 비어 있어요.".to_string());
     }
     Ok(cleaned)
 }
@@ -656,33 +770,71 @@ pub async fn generate_story_ideas_for_theme(
     settings: &AppSettings,
     theme: &str,
     is_adult: bool,
+    player_gender: &str,
 ) -> Result<Vec<StoryIdea>, String> {
     let seed = Uuid::new_v4().to_string();
-    let rating_hint = if is_adult {
-        "19+ 성인 작품입니다. 강렬한 갈등, 치명적 로맨스, 어두운 욕망·배신·느와르적 긴장감 등 성숙하고 도발적인 전개와 입체적인 캐릭터 설정으로 작성하세요."
+    let lower_theme = theme.to_lowercase();
+    let is_speculative_or_dark = [
+        "판타지",
+        "sf",
+        "사이버",
+        "무협",
+        "사극",
+        "궁정",
+        "오컬트",
+        "호러",
+        "퇴마",
+        "느와르",
+        "범죄",
+        "스릴러",
+        "피폐",
+        "다크",
+        "미스터리",
+        "추리",
+    ]
+    .iter()
+    .any(|kw| lower_theme.contains(kw));
+
+    let tone_hint = if !is_speculative_or_dark {
+        if is_adult {
+            "현실 기반 현대 19+ 로맨스입니다! 마법·초능력·시간여행·이세계·괴물·거대한 음모나 범죄 같은 비현실적/무거운 설정을 절대 넣지 마세요. 실제로 우리 주변(카페, 직장, 캠퍼스, 자취방, 이웃집, 여행지 등)에서 벌어질 법한 현실적이고 친근하면서도 아슬아슬한 설렘과 관능적인 텐션이 느껴지는 일상 로맨스로 부담 없이 매력 있게 구성하세요."
+        } else {
+            "현실 기반 일상·현대 스토리입니다! 마법·초능력·시간여행·이세계·괴물·거대한 음모 같은 판타지나 과장된 설정을 절대 넣지 마세요. 실제로 우리 주변(동네 카페, 직장, 대학교 캠퍼스, 바닷가 게스트하우스, 이웃집 등)에서 일어날 법한 소소하고 담백하며 공감 가는 인간관계와 따뜻한 에피소드로 편안하게 몰입할 수 있게 구성하세요."
+        }
+    } else if is_adult {
+        "19+ 성인 장르 작품입니다. 성숙하고 매혹적인 텐션과 입체적인 캐릭터 설정으로 작성하되, 3편 모두 똑같이 무겁거나 암울하지 않게 1편은 비교적 가볍고 유쾌하거나 설레는 톤으로, 나머지는 각기 다른 매력의 분위기로 균형 있게 구성하세요."
     } else {
-        "몰입감 넘치고 상상력을 자극하는 신선한 세계관과 매력적인 캐릭터 설정으로 작성하세요."
+        "선택한 장르의 매력을 살리되, 너무 거창하거나 난해한 설정에 치우치지 않도록 3편 중 최소 1편은 가볍고 친근하게 시작할 수 있는 담백한 분위기로 구성하세요."
+    };
+    let gender_hint = match player_gender.trim() {
+        "male" => "\n[필수 주인공 성별 규칙] 플레이어(주인공)는 반드시 **남성**입니다! 로맨스·유혹·긴장감 있는 주요 상대 등장인물은 매력적인 **여성 캐릭터들** 중심으로 구성하세요. 주인공을 여성으로 설정하거나 남성 캐릭터들을 유혹하는 여성향/BL 구도는 절대 금지합니다.",
+        "female" => "\n[필수 주인공 성별 규칙] 플레이어(주인공)는 반드시 **여성**입니다! 여성 주인공 시점에 몰입할 수 있도록 주요 상대 등장인물과 관계 구도를 자연스럽게 구성하세요.",
+        _ => "",
     };
 
     let prompt = format!(
-        r#"사용자가 선택한 카테고리 「{theme}」 안에서, 서로 분위기와 설정이 완전히 다른 매력적인 인터랙티브 스토리 3편을 랜덤으로 구상해 주세요. (랜덤 시드: {seed})
-{rating_hint}
-진부한 클리셰를 반복하지 말고, 읽자마자 첫 대화를 쳐 보고 싶어지는 강한 도입부(훅)와 매력적인 관계성을 만들어 주세요.
+        r#"사용자가 선택한 카테고리 「{theme}」 안에서, 서로 분위기와 상황이 다른 매력적인 인터랙티브 스토리 3편을 랜덤으로 구상해 주세요. (랜덤 시드: {seed})
+{tone_hint}{gender_hint}
+진부하거나 지나치게 거창한 설정을 피하고, 읽자마자 자연스럽게 첫 대화를 건네 보고 싶어지는 현실감 있고 매력적인 도입부와 관계성을 만들어 주세요.
 
 규칙:
 - 도구 호출 금지.
+- **주인공('나') 시점 규칙 (매우 중요)**: 이 이야기의 주인공은 항상 플레이어 본인('당신'/'나')입니다!
+  - "concept"은 반드시 제3자 이름이 아니라 플레이어 본인 시점("당신은 ~")으로 시작 상황을 서술하세요.
+  - "characters"에는 플레이어 본인을 넣지 말고, **플레이어('당신')와 직접 대화하고 교감할 상대/조연 등장인물 2~3명만** 적으세요. 플레이어를 대신할 별도의 주인공 캐릭터를 넣지 마세요.
 - 반드시 순수 JSON 배열만 출력하세요. 마크다운 코드블록(```)이나 추가 설명 금지.
 - 각 객체는 정확히 아래 7개 키를 포함해야 합니다:
-  - "title": 매력적인 한국어 책 제목
-  - "subtitle": 호기심을 자극하는 한 줄 소개 (한국어)
+  - "title": 매력적이고 자연스러운 한국어 책 제목
+  - "subtitle": 부담 없이 흥미를 끄는 한 줄 소개 (한국어)
   - "genre": 세부 장르명 (한국어, 예: {theme})
-  - "concept": 세계관, 주인공의 입장, 이야기가 시작되는 결정적 사건을 생생하게 담은 3~4문장 (한국어)
-  - "characters": 주요 등장인물 2~3명 ("- 이름 (여성): 역할과 매력" 또는 "- 이름 (남성): 역할과 매력" 형식으로 성별 포함, 줄바꿈은 \n 사용)
-  - "artStyle": 이 이야기에 가장 어울리는 상세한 영어 일러스트 화풍 프롬프트 (예: High-end 2D Korean webtoon manhwa illustration, ...)
+  - "concept": 배경, 플레이어('당신')의 상황, 이야기가 시작되는 자연스러운 계기를 담은 3~4문장 (한국어)
+  - "characters": 플레이어('당신')와 마주할 주요 등장인물 2~3명 ("- 이름 (여성): 역할과 매력" 또는 "- 이름 (남성): 역할과 매력" 형식으로 성별 포함, 줄바꿈은 \n 사용)
+  - "artStyle": 이 이야기에 가장 어울리는 상세한 영어 일러스트 화풍 프롬프트 (일상/현대물은 맑은 자연광·따뜻한 실내 조명 등 현실적이고 산뜻한 톤으로, 색감이 단조롭게 붉거나 어둡지 않게 작성)
   - "narratorTone": 이 이야기에 어울리는 문체 설명 (한국어)"#,
         theme = theme.trim(),
         seed = seed,
-        rating_hint = rating_hint
+        tone_hint = tone_hint,
+        gender_hint = gender_hint
     );
 
     let raw = run_agy_json_prompt(settings, &prompt).await?;
@@ -759,33 +911,31 @@ pub async fn generate_character_visual_design(
     character: &CharacterProfile,
 ) -> Result<String, String> {
     let gender_directive = match character.gender.as_str() {
-        "female" => "Female (MUST start with \"1girl, woman\" and depict a clearly female character)",
-        "male" => "Male (MUST start with \"1boy, man\" and depict a clearly male character)",
-        "other" => "Androgynous / non-binary character (depict distinctive androgynous charm)",
+        "female" => "Female (e.g. young woman)",
+        "male" => "Male (e.g. young man)",
+        "other" => "Androgynous / non-binary person",
         _ => "Infer appropriately from the character name and role",
     };
 
     let prompt = format!(
-        r#"Create ONE compact, permanent English character visual identity tag sheet for consistent AI illustration generation across many scenes.
+        r#"Create ONE compact, permanent English PHYSICAL APPEARANCE tag sheet for a character so they look like the same person across every scene in this book.
 
-Book title: {title}
-Genre: {genre}
-World & concept: {concept}
-Art style: {art_style}
+Book genre: {genre}
+World & setting: {concept}
 Character name: {char_name}
 Character gender: {gender_directive}
 Character role & personality: {char_role}
 
-Strict rules:
-- Do NOT call any tools. Output ONLY ONE single line of comma-separated English visual tags (30 to 50 words max).
-- Strictly follow the Character gender above (e.g., "1girl, young woman" for female or "1boy, tall man" for male).
-- Specify concrete, unforgettable, LOCKED appearance traits: exact hair color/length/hairstyle, exact eye color & gaze, distinctive facial features (e.g. beauty mark, scar, jawline), build, signature outfit & colors, and 1-2 signature accessories.
-- Do NOT include background, weather, location, or camera angle so these identity tags can be reused seamlessly in ANY scene.
-- No markdown, no quotes, no explanation — ONLY the English visual tags."#,
-        title = book.title,
+STRICT RULES:
+- Do NOT call any tools. Output ONLY ONE single line of comma-separated English physical appearance tags (18 to 32 words max).
+- Include ONLY physical appearance & clothing: age/gender (e.g. "young woman" or "young man"), exact hair color/length/hairstyle, exact eye color, subtle facial feature, build, and 1 simple signature outfit.
+- STRICTLY FORBIDDEN — NEVER include any of the following (art style & lighting are locked at the book/scene level, NOT per character!):
+  * NO art style or medium words (NO anime, photorealistic, watercolor, oil painting, 3D, sketch, illustration, webtoon, cinematic, noir)
+  * NO lighting, mood, or color-filter words (NO sunlight, neon, dark mood, dramatic lighting, glowing, shadows, dreamy, pastel)
+  * NO framing, count, or background words (NO solo, 1girl, 1boy, portrait, close-up, looking at viewer, background)
+- No markdown, no quotes, no explanation — ONLY the comma-separated physical traits."#,
         genre = book.genre,
         concept = book.concept,
-        art_style = book.art_style,
         char_name = character.name,
         gender_directive = gender_directive,
         char_role = if character.role_summary.trim().is_empty() {

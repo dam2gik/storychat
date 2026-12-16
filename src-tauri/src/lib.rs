@@ -3,13 +3,15 @@ mod comfyui;
 mod db;
 mod export;
 mod llm;
+mod local_llm;
 mod models;
 mod updater;
 
 use db::Database;
 use models::{
-    AgyStatus, AppSettings, Book, CharacterProfile, ChatTurnResult, ComfyUiStatus, CreateBookInput,
-    ExportResult, GenerateStudioImageInput, LibraryImage, LlmStatus, LocalArtEngineStatus, Message,
+    AgyStatus, AnimateImageInput, AnimateImageResult, AppSettings, Book, CharacterProfile,
+    ChatTurnResult, ComfyUiStatus, CreateBookInput, EmbeddedPromptEngineStatus, ExportResult,
+    GenerateStudioImageInput, LibraryImage, LlmStatus, LocalArtEngineStatus, Message,
     SaveSettingsInput, StoryIdea, StudioImage, ThemeSuggestion, UpdateBookInput, UpdateInfo,
     UpsertCharacterInput, Work,
 };
@@ -23,36 +25,135 @@ fn gender_label_ko(gender: &str) -> &'static str {
     }
 }
 
+/// Strip art-style, lighting, mood, background, and portrait-framing tokens from a character's
+/// visual_design so character appearance sheets NEVER hijack or clash with the book's fixed art style
+/// or a scene's composition/lighting.
+fn sanitize_character_visual_design(raw: &str) -> String {
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+        // Art style & medium words (belong strictly to book.art_style!)
+        "anime",
+        "photorealistic",
+        "hyperrealistic",
+        "realistic photo",
+        "dslr",
+        "watercolor",
+        "oil painting",
+        "gouache",
+        "impasto",
+        "sketch",
+        "3d render",
+        "unreal engine",
+        "pixel art",
+        "webtoon",
+        "manga",
+        "cel shad",
+        "illustration",
+        "art style",
+        "artstyle",
+        "masterpiece",
+        "best quality",
+        "painterly",
+        "ink wash",
+        "cyberpunk",
+        "noir",
+        "film still",
+        "movie still",
+        "studio ghibli",
+        "concept art",
+        // Lighting, mood & color-grading words (belong to each scene or neutral studio portrait!)
+        "lighting",
+        "sunlight",
+        "moonlight",
+        "backlight",
+        "rim light",
+        "shadow",
+        "neon",
+        "glowing",
+        "glow",
+        "moody",
+        "dramatic",
+        "cinematic",
+        "atmospheric",
+        "dreamy",
+        "pastel palette",
+        "color palette",
+        "dark mood",
+        "bokeh",
+        "depth of field",
+        "50mm",
+        "35mm",
+        "85mm",
+        "film grain",
+        // Portrait framing, count & background words (must not leak into multi-person scenes!)
+        "solo",
+        "1girl",
+        "1boy",
+        "2girls",
+        "2boys",
+        "portrait",
+        "upper body",
+        "close-up",
+        "closeup",
+        "head and shoulders",
+        "looking at viewer",
+        "centered",
+        "background",
+        "backdrop",
+        "studio",
+    ];
+
+    let cleaned_tokens: Vec<String> = raw
+        .split(|c| c == ',' || c == '\n' || c == ';')
+        .map(|s| s.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '`')))
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            let lower = s.to_lowercase();
+            !FORBIDDEN_SUBSTRINGS.iter().any(|bad| lower.contains(bad))
+        })
+        .map(|s| s.to_string())
+        .collect();
+
+    cleaned_tokens.join(", ")
+}
+
 fn ensure_gender_in_visual_design(gender: &str, design: &str) -> String {
-    let trimmed = design.trim();
-    let lower = trimmed.to_lowercase();
+    let cleaned = sanitize_character_visual_design(design);
+    let lower = cleaned.to_lowercase();
     let prefix = match gender {
         "female"
-            if !lower.contains("1girl")
-                && !lower.contains("woman")
+            if !lower.contains("woman")
                 && !lower.contains("female")
-                && !lower.contains("girl") =>
+                && !lower.contains("girl")
+                && !lower.contains("lady") =>
         {
-            "1girl, female"
+            "young woman"
         }
         "male"
-            if !lower.contains("1boy")
-                && !lower.contains("man")
+            if !lower.contains("man")
                 && !lower.contains("male")
                 && !lower.contains("boy") =>
         {
-            "1boy, male"
+            "young man"
         }
-        "other" if !lower.contains("androgynous") => "androgynous character",
+        "other" if !lower.contains("androgynous") => "androgynous person",
         _ => "",
     };
 
     if prefix.is_empty() {
-        trimmed.to_string()
-    } else if trimmed.is_empty() {
+        cleaned
+    } else if cleaned.is_empty() {
         prefix.to_string()
     } else {
-        format!("{prefix}, {trimmed}")
+        format!("{prefix}, {cleaned}")
+    }
+}
+
+fn portrait_subject_tag(gender: &str) -> &'static str {
+    match gender {
+        "female" => "1girl, solo",
+        "male" => "1boy, solo",
+        "other" => "1person, solo, androgynous",
+        _ => "1person, solo",
     }
 }
 
@@ -62,7 +163,26 @@ fn enrich_book_with_character_sheets(book: &Book, characters: &[CharacterProfile
     }
     let mut enriched = book.clone();
     let mut lines = Vec::new();
-    for c in characters {
+
+    for c in characters.iter().filter(|c| c.is_protagonist) {
+        let mut line = format!("★ 주인공(플레이어 본인 '나'): {}", c.name);
+        let g_label = gender_label_ko(&c.gender);
+        if !g_label.is_empty() {
+            line.push_str(&format!(" ({g_label})"));
+        }
+        if !c.role_summary.trim().is_empty() {
+            line.push_str(&format!(" — {}", c.role_summary.trim()));
+        }
+        if c.lock_design && !c.visual_design.trim().is_empty() {
+            line.push_str(&format!(
+                " [주인공 고정 외형: {}]",
+                ensure_gender_in_visual_design(&c.gender, &c.visual_design)
+            ));
+        }
+        lines.push(line);
+    }
+
+    for c in characters.iter().filter(|c| !c.is_protagonist) {
         let mut line = format!("- {}", c.name);
         let g_label = gender_label_ko(&c.gender);
         if !g_label.is_empty() {
@@ -100,6 +220,34 @@ fn character_matches_text(char_name: &str, haystack_lower: &str) -> bool {
     false
 }
 
+fn protagonist_present_in_scene(protag: &CharacterProfile, haystack_lower: &str) -> bool {
+    if protag.name.trim() != "나" && character_matches_text(&protag.name, haystack_lower) {
+        return true;
+    }
+    [
+        "couple",
+        "two people",
+        "man and woman",
+        "boy and girl",
+        "1boy, 1girl",
+        "1girl, 1boy",
+        "holding hands",
+        "embrace",
+        "hugging",
+        "kiss",
+        "together",
+        "both of them",
+        "둘이",
+        "함께",
+        "서로",
+        "마주 앉",
+        "손을 잡",
+        "끌어안",
+    ]
+    .iter()
+    .any(|kw| haystack_lower.contains(kw))
+}
+
 fn build_scene_character_consistency(
     characters: &[CharacterProfile],
     message_text: &str,
@@ -116,11 +264,38 @@ fn build_scene_character_consistency(
         return (prompt.to_string(), String::new(), Vec::new());
     }
 
-    let matched: Vec<&CharacterProfile> = locked
+    let locked_npcs: Vec<&CharacterProfile> = locked
+        .iter()
+        .copied()
+        .filter(|c| !c.is_protagonist)
+        .collect();
+
+    let mut matched: Vec<&CharacterProfile> = locked_npcs
         .iter()
         .copied()
         .filter(|c| character_matches_text(&c.name, &haystack_lower))
         .collect();
+
+    // If the book has a single main locked NPC and the turn uses pronouns instead of repeating their name,
+    // keep their visual identity locked instead of morphing into a random person.
+    if matched.is_empty() && locked_npcs.len() == 1 {
+        let mentions_person = [
+            "그녀", "그가", "그의", "그를", "woman", "girl", "man", "boy", "1girl", "1boy",
+            "she ", "he ", "smiling", "portrait", "looking", "eyes", "hair",
+        ]
+        .iter()
+        .any(|kw| haystack_lower.contains(kw));
+        if mentions_person {
+            matched.push(locked_npcs[0]);
+        }
+    }
+
+    // Also include the protagonist's locked visual identity when they appear in a 2-person / shared scene
+    for protag in locked.iter().copied().filter(|c| c.is_protagonist) {
+        if protagonist_present_in_scene(protag, &haystack_lower) {
+            matched.push(protag);
+        }
+    }
 
     if matched.is_empty() {
         return (prompt.to_string(), String::new(), Vec::new());
@@ -129,8 +304,15 @@ fn build_scene_character_consistency(
     let mut design_tags: Vec<String> = Vec::new();
     let mut identity_lines: Vec<String> = Vec::new();
     let mut ref_images: Vec<(String, PathBuf)> = Vec::new();
+    let mut female_count = 0usize;
+    let mut male_count = 0usize;
 
     for c in matched {
+        match c.gender.as_str() {
+            "female" => female_count += 1,
+            "male" => male_count += 1,
+            _ => {}
+        }
         let design = ensure_gender_in_visual_design(&c.gender, &c.visual_design);
         if !design.is_empty() {
             design_tags.push(design.clone());
@@ -144,26 +326,129 @@ fn build_scene_character_consistency(
         }
     }
 
+    let mut count_tags: Vec<String> = Vec::new();
+    if female_count == 1 {
+        count_tags.push("1girl".to_string());
+    } else if female_count > 1 {
+        count_tags.push(format!("{female_count}girls"));
+    }
+    if male_count == 1 {
+        count_tags.push("1boy".to_string());
+    } else if male_count > 1 {
+        count_tags.push(format!("{male_count}boys"));
+    }
+
+    // Scene composition & lighting stay primary; character physical appearance traits follow cleanly
+    // without overriding the book's fixed art style or injecting solo/portrait tags.
     let comfyui_prompt = if design_tags.is_empty() {
         prompt.to_string()
+    } else if count_tags.is_empty() {
+        format!("{}, {}", prompt.trim(), design_tags.join(", "))
     } else {
         format!(
-            "consistent character design, {}, {}",
-            design_tags.join(", "),
-            prompt.trim()
+            "{}, {}, {}",
+            count_tags.join(", "),
+            prompt.trim(),
+            design_tags.join(", ")
         )
     };
 
     (comfyui_prompt, identity_lines.join("\n"), ref_images)
 }
 
-fn use_compat_llm(book: Option<&Book>, settings: &AppSettings) -> bool {
-    let provider = book
-        .and_then(|b| b.chat_provider.as_deref())
+fn resolve_chat_provider<'a>(book: Option<&'a Book>, settings: &'a AppSettings) -> &'a str {
+    book.and_then(|b| b.chat_provider.as_deref())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or(settings.chat_provider.as_str());
-    provider == "openai_compat"
+        .unwrap_or(settings.chat_provider.as_str())
+}
+
+fn settings_for_embedded_llm(
+    settings: &AppSettings,
+    embedded_url: &str,
+    model_name: &str,
+) -> AppSettings {
+    let mut cloned = settings.clone();
+    cloned.llm_base_url = embedded_url.to_string();
+    cloned.llm_api_key = String::new();
+    cloned.llm_model = model_name.to_string();
+    cloned
+}
+
+async fn try_embedded_helper_settings(
+    data_dir: &std::path::Path,
+    settings: &AppSettings,
+) -> Option<AppSettings> {
+    let custom_dir = Some(settings.llm_models_dir.as_str());
+    let st = local_llm::get_status(data_dir, custom_dir).await;
+    if !st.installed {
+        return None;
+    }
+    let url = local_llm::ensure_running(data_dir, custom_dir).await.ok()?;
+    Some(settings_for_embedded_llm(settings, &url, "local-helper"))
+}
+
+/// Background Gemini Director & Memory Keeper when chatting via a local model:
+/// 1) Upgrades suggested choices with creative, non-repetitive Korean hooks from Gemini.
+/// 2) Every 2 assistant turns, distills accumulated plot & relationship state into `books.story_memory`
+///    so the local 8B~9B model never loses long-term memory.
+/// Never blocks the chat response and silently skips on any failure/refusal.
+fn spawn_gemini_support_after_turn(
+    app: AppHandle,
+    settings: AppSettings,
+    book: Book,
+    assistant_message_id: String,
+    initial_choices: Vec<String>,
+) {
+    if !settings.gemini_support_enabled {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let messages = {
+            let state = app.state::<AppState>();
+            let Ok(db) = state.db.lock() else {
+                return;
+            };
+            db.list_messages(&book.id).unwrap_or_default()
+        };
+
+        // 1) Upgrade choices with Gemini Director
+        if let Ok(fresh_choices) =
+            agy::generate_fresh_choices(&settings, &book, &messages, &initial_choices).await
+        {
+            if !fresh_choices.is_empty() {
+                let saved_ok = {
+                    let state = app.state::<AppState>();
+                    let Ok(db) = state.db.lock() else {
+                        return;
+                    };
+                    db.update_message_choices(&assistant_message_id, &fresh_choices)
+                        .is_ok()
+                };
+                if saved_ok {
+                    let _ = app.emit(
+                        "message-choices-updated",
+                        models::MessageChoicesUpdatedPayload {
+                            book_id: book.id.clone(),
+                            message_id: assistant_message_id.clone(),
+                            choices: fresh_choices,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 2) Update long-term story memory every 2 assistant turns
+        let ai_turns = messages.iter().filter(|m| m.role == "assistant").count();
+        if ai_turns >= 2 && (ai_turns % 2 == 0 || book.story_memory.trim().is_empty()) {
+            if let Ok(summary) = agy::summarize_story_memory(&settings, &book, &messages).await {
+                let state = app.state::<AppState>();
+                if let Ok(db) = state.db.lock() {
+                    let _ = db.update_book_story_memory(&book.id, &summary);
+                };
+            }
+        }
+    });
 }
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -239,6 +524,80 @@ async fn install_local_art_engine(app: AppHandle) -> Result<LocalArtEngineStatus
 }
 
 #[tauri::command]
+async fn get_embedded_prompt_engine_status(
+    state: State<'_, AppState>,
+) -> Result<EmbeddedPromptEngineStatus, String> {
+    let (data_dir, custom_dir) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "잠시 저장소에 접근할 수 없어요.".to_string())?;
+        let dir = db.get_settings().map(|s| s.llm_models_dir).unwrap_or_default();
+        (db.data_dir.clone(), dir)
+    };
+    Ok(local_llm::get_status(&data_dir, Some(&custom_dir)).await)
+}
+
+#[tauri::command]
+async fn install_embedded_prompt_engine(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EmbeddedPromptEngineStatus, String> {
+    let (data_dir, custom_dir) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "잠시 저장소에 접근할 수 없어요.".to_string())?;
+        let dir = db.get_settings().map(|s| s.llm_models_dir).unwrap_or_default();
+        (db.data_dir.clone(), dir)
+    };
+    local_llm::install_embedded_prompt_engine(&app, &data_dir, Some(&custom_dir)).await
+}
+
+#[tauri::command]
+async fn download_embedded_llm_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+    download_url: String,
+    file_name: String,
+) -> Result<String, String> {
+    let (data_dir, custom_dir) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "잠시 저장소에 접근할 수 없어요.".to_string())?;
+        let dir = db.get_settings().map(|s| s.llm_models_dir).unwrap_or_default();
+        (db.data_dir.clone(), dir)
+    };
+    local_llm::download_gguf_model(
+        &app,
+        &data_dir,
+        Some(&custom_dir),
+        &model_id,
+        &download_url,
+        &file_name,
+    )
+    .await
+}
+
+#[tauri::command]
+fn delete_embedded_llm_model(
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<(), String> {
+    let (data_dir, custom_dir) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "잠시 저장소에 접근할 수 없어요.".to_string())?;
+        let dir = db.get_settings().map(|s| s.llm_models_dir).unwrap_or_default();
+        (db.data_dir.clone(), dir)
+    };
+    local_llm::delete_gguf_model(&data_dir, Some(&custom_dir), &file_name)
+}
+
+#[tauri::command]
 async fn download_comfyui_model(
     app: AppHandle,
     model_id: String,
@@ -309,6 +668,30 @@ fn save_settings(
 }
 
 #[tauri::command]
+fn export_settings_backup(state: State<'_, AppState>) -> Result<String, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.export_settings_backup()
+}
+
+#[tauri::command]
+fn import_settings_json(
+    state: State<'_, AppState>,
+    raw_json: String,
+) -> Result<AppSettings, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.import_settings_json(&raw_json)
+}
+
+#[tauri::command]
+fn reset_settings(
+    state: State<'_, AppState>,
+    keep_setup_completed: Option<bool>,
+) -> Result<AppSettings, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.reset_settings(keep_setup_completed.unwrap_or(true))
+}
+
+#[tauri::command]
 async fn generate_random_themes(
     state: State<'_, AppState>,
     is_adult: bool,
@@ -325,16 +708,46 @@ async fn generate_story_ideas(
     state: State<'_, AppState>,
     theme: String,
     is_adult: bool,
+    player_gender: Option<String>,
 ) -> Result<Vec<StoryIdea>, String> {
-    let settings = {
+    let (settings, data_dir) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        db.get_settings()?
+        (db.get_settings()?, db.data_dir.clone())
     };
-    if use_compat_llm(None, &settings) {
-        llm::generate_story_ideas_for_theme(&settings, &theme, is_adult).await
-    } else {
-        agy::generate_story_ideas_for_theme(&settings, &theme, is_adult).await
+    let effective_gender = player_gender
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(settings.player_gender.as_str());
+
+    // Korean creative story recommendations use Gemini whenever Gemini is active or Gemini Support is ON,
+    // so story premises always stay crisp & natural even when main chat runs locally.
+    let provider = resolve_chat_provider(None, &settings);
+    if !settings.gemini_support_enabled {
+        if provider == "openai_compat" {
+            return llm::generate_story_ideas_for_theme(&settings, &theme, is_adult, effective_gender)
+                .await;
+        }
+        if provider == "embedded" {
+            if let Ok((url, model_name)) = local_llm::ensure_running_chat(
+                &data_dir,
+                Some(&settings.llm_models_dir),
+                Some(&settings.embedded_chat_model),
+                settings.embedded_llm_gpu,
+            )
+            .await
+            {
+                let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+                if let Ok(ideas) =
+                    llm::generate_story_ideas_for_theme(&emb, &theme, is_adult, effective_gender)
+                        .await
+                {
+                    return Ok(ideas);
+                }
+            }
+        }
     }
+    agy::generate_story_ideas_for_theme(&settings, &theme, is_adult, effective_gender).await
 }
 
 #[tauri::command]
@@ -395,25 +808,31 @@ async fn start_book_opening(
     state: State<'_, AppState>,
     book_id: String,
 ) -> Result<ChatTurnResult, String> {
-    let (book, settings, turn_index) = {
+    let (book, settings, data_dir, turn_index) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let raw_book = db.get_book(&book_id)?;
         let chars = db.list_characters(&book_id).unwrap_or_default();
         let book = enrich_book_with_character_sheets(&raw_book, &chars);
         let settings = db.get_settings()?;
+        let data_dir = db.data_dir.clone();
         let turn_index = db.next_turn_index(&book_id)?;
-        (book, settings, turn_index)
+        (book, settings, data_dir, turn_index)
     };
 
-    let output = if use_compat_llm(Some(&book), &settings) {
-        llm::run_story_chat_turn(
-            &app,
-            &settings,
-            &book,
-            &[],
-            "이야기의 매혹적인 첫 장면을 열어 주세요. 세계관과 분위기를 감각적으로 보여주고, 플레이어가 이야기에 뛰어들 수 있도록 상황을 제시해 주세요. (첫 장면이므로 should_generate_image는 반드시 true로 설정하세요.)",
+    let opening_directive = "이야기의 매혹적인 첫 장면을 열어 주세요. 세계관과 분위기를 감각적으로 보여주고, 플레이어가 이야기에 뛰어들 수 있도록 상황을 제시해 주세요. (첫 장면이므로 should_generate_image는 반드시 true로 설정하세요.)";
+    let provider = resolve_chat_provider(Some(&book), &settings);
+    let output = if provider == "openai_compat" {
+        llm::run_story_chat_turn(&app, &settings, &book, &[], opening_directive).await?
+    } else if provider == "embedded" {
+        let (url, model_name) = local_llm::ensure_running_chat(
+            &data_dir,
+            Some(&settings.llm_models_dir),
+            Some(&settings.embedded_chat_model),
+            settings.embedded_llm_gpu,
         )
-        .await?
+        .await?;
+        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        llm::run_story_chat_turn(&app, &emb, &book, &[], opening_directive).await?
     } else {
         let prompt = agy::build_chat_prompt(&book, "", true, true);
         agy::run_story_chat_turn(&app, &settings, &book, &prompt).await?
@@ -447,6 +866,16 @@ async fn start_book_opening(
         (sys_msg, ai_msg)
     };
 
+    if provider == "embedded" || provider == "openai_compat" {
+        spawn_gemini_support_after_turn(
+            app.clone(),
+            settings.clone(),
+            book.clone(),
+            assistant_message.id.clone(),
+            assistant_message.choices.clone(),
+        );
+    }
+
     Ok(ChatTurnResult {
         user_message,
         assistant_message,
@@ -468,12 +897,13 @@ async fn send_chat_message(
         return Err("메시지를 입력해 주세요.".to_string());
     }
 
-    let (book, settings, history_before, user_message, is_first_turn) = {
+    let (book, settings, data_dir, history_before, user_message, is_first_turn) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let raw_book = db.get_book(&book_id)?;
         let chars = db.list_characters(&book_id).unwrap_or_default();
         let book = enrich_book_with_character_sheets(&raw_book, &chars);
         let settings = db.get_settings()?;
+        let data_dir = db.data_dir.clone();
         let history_before = db.list_messages(&book_id)?;
         let is_first = book.agy_conversation_id.is_none();
         let turn_index = db.next_turn_index(&book_id)?;
@@ -487,11 +917,22 @@ async fn send_chat_message(
             &[],
             turn_index,
         )?;
-        (book, settings, history_before, user_msg, is_first)
+        (book, settings, data_dir, history_before, user_msg, is_first)
     };
 
-    let output = if use_compat_llm(Some(&book), &settings) {
+    let provider = resolve_chat_provider(Some(&book), &settings);
+    let output = if provider == "openai_compat" {
         llm::run_story_chat_turn(&app, &settings, &book, &history_before, trimmed).await?
+    } else if provider == "embedded" {
+        let (url, model_name) = local_llm::ensure_running_chat(
+            &data_dir,
+            Some(&settings.llm_models_dir),
+            Some(&settings.embedded_chat_model),
+            settings.embedded_llm_gpu,
+        )
+        .await?;
+        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        llm::run_story_chat_turn(&app, &emb, &book, &history_before, trimmed).await?
     } else {
         let prompt = agy::build_chat_prompt(&book, trimmed, is_first_turn, false);
         agy::run_story_chat_turn(&app, &settings, &book, &prompt).await?
@@ -515,6 +956,16 @@ async fn send_chat_message(
         )?
     };
 
+    if provider == "embedded" || provider == "openai_compat" {
+        spawn_gemini_support_after_turn(
+            app.clone(),
+            settings.clone(),
+            book.clone(),
+            assistant_message.id.clone(),
+            assistant_message.choices.clone(),
+        );
+    }
+
     Ok(ChatTurnResult {
         user_message,
         assistant_message,
@@ -530,23 +981,55 @@ async fn refresh_choices(
     book_id: String,
     message_id: String,
 ) -> Result<Message, String> {
-    let (book, settings, messages, prev_choices) = {
+    let (book, settings, data_dir, messages, prev_choices) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let book = db.get_book(&book_id)?;
+        let raw_book = db.get_book(&book_id)?;
+        let chars = db.list_characters(&book_id).unwrap_or_default();
+        let book = enrich_book_with_character_sheets(&raw_book, &chars);
         let settings = db.get_settings()?;
+        let data_dir = db.data_dir.clone();
         let messages = db.list_messages(&book_id)?;
         let prev = messages
             .iter()
             .find(|m| m.id == message_id)
             .map(|m| m.choices.clone())
             .unwrap_or_default();
-        (book, settings, messages, prev)
+        (book, settings, data_dir, messages, prev)
     };
 
-    let new_choices = if use_compat_llm(Some(&book), &settings) {
+    // Korean choice generation uses Gemini whenever Gemini Support is ON (or Gemini is the main writer)
+    let provider = resolve_chat_provider(Some(&book), &settings);
+    let new_choices = if settings.gemini_support_enabled || provider == "agy" {
+        match agy::generate_fresh_choices(&settings, &book, &messages, &prev_choices).await {
+            Ok(c) => c,
+            Err(_) if provider == "openai_compat" => {
+                llm::generate_fresh_choices(&settings, &book, &messages, &prev_choices).await?
+            }
+            Err(_) if provider == "embedded" => {
+                let (url, model_name) = local_llm::ensure_running_chat(
+                    &data_dir,
+                    Some(&settings.llm_models_dir),
+                    Some(&settings.embedded_chat_model),
+                    settings.embedded_llm_gpu,
+                )
+                .await?;
+                let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+                llm::generate_fresh_choices(&emb, &book, &messages, &prev_choices).await?
+            }
+            Err(e) => return Err(e),
+        }
+    } else if provider == "openai_compat" {
         llm::generate_fresh_choices(&settings, &book, &messages, &prev_choices).await?
     } else {
-        agy::generate_fresh_choices(&settings, &book, &messages, &prev_choices).await?
+        let (url, model_name) = local_llm::ensure_running_chat(
+            &data_dir,
+            Some(&settings.llm_models_dir),
+            Some(&settings.embedded_chat_model),
+            settings.embedded_llm_gpu,
+        )
+        .await?;
+        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        llm::generate_fresh_choices(&emb, &book, &messages, &prev_choices).await?
     };
 
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -559,12 +1042,13 @@ async fn regenerate_last_turn(
     state: State<'_, AppState>,
     book_id: String,
 ) -> Result<ChatTurnResult, String> {
-    let (book, settings, history_before, last_assistant, last_user_text) = {
+    let (book, settings, data_dir, history_before, last_assistant, last_user_text) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let raw_book = db.get_book(&book_id)?;
         let chars = db.list_characters(&book_id).unwrap_or_default();
         let book = enrich_book_with_character_sheets(&raw_book, &chars);
         let settings = db.get_settings()?;
+        let data_dir = db.data_dir.clone();
         let messages = db.list_messages(&book_id)?;
         let last_ai = messages
             .iter()
@@ -581,19 +1065,30 @@ async fn regenerate_last_turn(
             .into_iter()
             .filter(|m| m.id != last_ai.id)
             .collect();
-        (book, settings, hist, last_ai, last_user)
+        (book, settings, data_dir, hist, last_ai, last_user)
     };
 
-    let output = if use_compat_llm(Some(&book), &settings) {
-        let directive = match last_user_text.as_deref() {
-            Some(u) if !u.trim().is_empty() => format!(
-                "직전 장면을 새로운 시선과 다른 대사로 다시 써 주세요. 플레이어의 행동: {}",
-                u.trim()
-            ),
-            _ => "이야기의 첫 장면을 완전히 새로운 분위기와 다른 구도로 다시 열어 주세요."
-                .to_string(),
-        };
-        llm::run_story_chat_turn(&app, &settings, &book, &history_before, &directive).await?
+    let regen_directive = match last_user_text.as_deref() {
+        Some(u) if !u.trim().is_empty() => format!(
+            "직전 장면을 새로운 시선과 다른 대사로 다시 써 주세요. 플레이어의 행동: {}",
+            u.trim()
+        ),
+        _ => "이야기의 첫 장면을 완전히 새로운 분위기와 다른 구도로 다시 열어 주세요."
+            .to_string(),
+    };
+    let provider = resolve_chat_provider(Some(&book), &settings);
+    let output = if provider == "openai_compat" {
+        llm::run_story_chat_turn(&app, &settings, &book, &history_before, &regen_directive).await?
+    } else if provider == "embedded" {
+        let (url, model_name) = local_llm::ensure_running_chat(
+            &data_dir,
+            Some(&settings.llm_models_dir),
+            Some(&settings.embedded_chat_model),
+            settings.embedded_llm_gpu,
+        )
+        .await?;
+        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        llm::run_story_chat_turn(&app, &emb, &book, &history_before, &regen_directive).await?
     } else {
         let prompt = agy::build_regenerate_prompt(&book, last_user_text.as_deref());
         agy::run_story_chat_turn(&app, &settings, &book, &prompt).await?
@@ -642,11 +1137,13 @@ async fn generate_scene_image(
     scene_title: Option<String>,
     caption: Option<String>,
     turn_index: Option<i64>,
+    use_custom_prompt: Option<bool>,
 ) -> Result<LibraryImage, String> {
-    let (book, settings, images_dir, characters, target_msg_content) = {
+    let (book, settings, data_dir, images_dir, mut characters, target_msg_content) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let book = db.get_book(&book_id)?;
         let settings = db.get_settings()?;
+        let data_dir = db.data_dir.clone();
         let images_dir = db.book_images_dir(&book_id)?;
         let characters = db.list_characters(&book_id).unwrap_or_default();
         let msg_content = if let Some(ref mid) = message_id {
@@ -658,14 +1155,156 @@ async fn generate_scene_image(
         } else {
             String::new()
         };
-        (book, settings, images_dir, characters, msg_content)
+        (book, settings, data_dir, images_dir, characters, msg_content)
     };
+
+    // Auto-lock visual_design for any locked character in this scene who doesn't have one yet,
+    // so characters stay visually consistent across turns even if the user never manually generated profiles!
+    {
+        let scene_haystack = format!(
+            "{}\n{}\n{}",
+            target_msg_content,
+            scene_title.as_deref().unwrap_or(""),
+            prompt
+        )
+        .to_lowercase();
+        let total_locked_npcs = characters
+            .iter()
+            .filter(|c| c.lock_design && !c.is_protagonist)
+            .count();
+        let mut updated_any_design = false;
+
+        for idx in 0..characters.len() {
+            let matches_scene = if characters[idx].is_protagonist {
+                protagonist_present_in_scene(&characters[idx], &scene_haystack)
+            } else {
+                total_locked_npcs == 1
+                    || character_matches_text(&characters[idx].name, &scene_haystack)
+            };
+            let needs_design = characters[idx].lock_design
+                && characters[idx].visual_design.trim().is_empty()
+                && matches_scene;
+            if !needs_design {
+                continue;
+            }
+
+            let char_snapshot = characters[idx].clone();
+            let _ = app.emit(
+                "image-progress",
+                models::ImageProgressPayload {
+                    book_id: book.id.clone(),
+                    message_id: message_id.clone(),
+                    status: "generating".to_string(),
+                    detail: format!("{} 외형을 고정하고 있어요...", char_snapshot.name),
+                },
+            );
+
+            let provider = resolve_chat_provider(Some(&book), &settings);
+            let synthesized = if provider == "openai_compat" {
+                llm::generate_character_visual_design_via_llm(&settings, &book, &char_snapshot).await
+            } else if let Some(emb) = try_embedded_helper_settings(&data_dir, &settings).await {
+                match llm::generate_character_visual_design_via_llm(&emb, &book, &char_snapshot).await
+                {
+                    Ok(d) => Ok(d),
+                    Err(_) => {
+                        agy::generate_character_visual_design(&settings, &book, &char_snapshot).await
+                    }
+                }
+            } else {
+                agy::generate_character_visual_design(&settings, &book, &char_snapshot).await
+            };
+
+            if let Ok(raw_design) = synthesized {
+                let normalized = ensure_gender_in_visual_design(&char_snapshot.gender, &raw_design);
+                if !normalized.trim().is_empty() {
+                    if let Ok(db) = state.db.lock() {
+                        if let Ok(saved) = db.upsert_character(UpsertCharacterInput {
+                            id: Some(char_snapshot.id.clone()),
+                            book_id: book.id.clone(),
+                            name: char_snapshot.name.clone(),
+                            gender: Some(char_snapshot.gender.clone()),
+                            role_summary: Some(char_snapshot.role_summary.clone()),
+                            visual_design: Some(normalized),
+                            seed: Some(char_snapshot.seed),
+                            lock_design: Some(char_snapshot.lock_design),
+                            is_protagonist: Some(char_snapshot.is_protagonist),
+                        }) {
+                            characters[idx] = saved;
+                            updated_any_design = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if updated_any_design {
+            let _ = app.emit("characters-updated", &book.id);
+        }
+    }
+
+    // Hybrid Mode: when user enabled the built-in lightweight prompt helper ("embedded")
+    // or a custom OpenAI-compatible endpoint ("openai_compat") and did NOT supply a manual override,
+    // craft the detailed English visual prompt directly from the Korean story scene.
+    let mut effective_prompt = prompt.clone();
+    if !use_custom_prompt.unwrap_or(false) && !target_msg_content.trim().is_empty() {
+        if settings.image_prompt_provider == "embedded" {
+            let _ = app.emit(
+                "image-progress",
+                models::ImageProgressPayload {
+                    book_id: book.id.clone(),
+                    message_id: message_id.clone(),
+                    status: "generating".to_string(),
+                    detail: "내장 프롬프트 도우미가 장면 설명을 작성하고 있어요...".to_string(),
+                },
+            );
+            if let Ok(embedded_url) =
+                local_llm::ensure_running(&data_dir, Some(&settings.llm_models_dir)).await
+            {
+                if let Ok(crafted) = llm::generate_scene_image_prompt(
+                    &settings,
+                    &book,
+                    &characters,
+                    scene_title.as_deref().unwrap_or(""),
+                    &target_msg_content,
+                    Some(&embedded_url),
+                    None,
+                )
+                .await
+                {
+                    effective_prompt = crafted;
+                }
+            }
+        } else if settings.image_prompt_provider == "openai_compat" {
+            let _ = app.emit(
+                "image-progress",
+                models::ImageProgressPayload {
+                    book_id: book.id.clone(),
+                    message_id: message_id.clone(),
+                    status: "generating".to_string(),
+                    detail: "외부 프롬프트 모델로 장면 설명을 작성하는 중이에요...".to_string(),
+                },
+            );
+            if let Ok(crafted) = llm::generate_scene_image_prompt(
+                &settings,
+                &book,
+                &characters,
+                scene_title.as_deref().unwrap_or(""),
+                &target_msg_content,
+                None,
+                None,
+            )
+            .await
+            {
+                effective_prompt = crafted;
+            }
+        }
+    }
 
     let (comfyui_prompt, identity_block, ref_images) = build_scene_character_consistency(
         &characters,
         &target_msg_content,
         scene_title.as_deref().unwrap_or(""),
-        &prompt,
+        &effective_prompt,
     );
 
     let effective_provider = book
@@ -691,7 +1330,7 @@ async fn generate_scene_image(
             &settings,
             &book,
             message_id.as_deref(),
-            &prompt,
+            &effective_prompt,
             &images_dir,
             &ref_images,
             &identity_block,
@@ -715,7 +1354,7 @@ async fn generate_scene_image(
         &saved_path.to_string_lossy(),
         &final_caption,
         &final_scene_title,
-        &prompt,
+        &effective_prompt,
         &book.art_style,
         turn_index.unwrap_or(0),
     )
@@ -757,20 +1396,29 @@ async fn generate_character_design(
     book_id: String,
     character_id: String,
 ) -> Result<CharacterProfile, String> {
-    let (book, settings, character) = {
+    let (book, settings, data_dir, character) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         (
             db.get_book(&book_id)?,
             db.get_settings()?,
+            db.data_dir.clone(),
             db.get_character(&character_id)?,
         )
     };
 
-    let design = if use_compat_llm(Some(&book), &settings) {
+    let provider = resolve_chat_provider(Some(&book), &settings);
+    let design = if provider == "openai_compat" {
         llm::generate_character_visual_design_via_llm(&settings, &book, &character).await?
+    } else if let Some(emb) = try_embedded_helper_settings(&data_dir, &settings).await {
+        match llm::generate_character_visual_design_via_llm(&emb, &book, &character).await {
+            Ok(d) => d,
+            Err(_) => agy::generate_character_visual_design(&settings, &book, &character).await?,
+        }
     } else {
         agy::generate_character_visual_design(&settings, &book, &character).await?
     };
+
+    let clean_design = ensure_gender_in_visual_design(&character.gender, &design);
 
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.upsert_character(UpsertCharacterInput {
@@ -779,9 +1427,10 @@ async fn generate_character_design(
         name: character.name,
         gender: Some(character.gender),
         role_summary: Some(character.role_summary),
-        visual_design: Some(design),
+        visual_design: Some(clean_design),
         seed: Some(character.seed),
         lock_design: Some(character.lock_design),
+        is_protagonist: Some(character.is_protagonist),
     })
 }
 
@@ -793,11 +1442,12 @@ async fn generate_character_avatar(
     character_id: String,
     randomize_seed: Option<bool>,
 ) -> Result<CharacterProfile, String> {
-    let (book, settings, mut character, chars_dir) = {
+    let (book, settings, data_dir, mut character, chars_dir) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         (
             db.get_book(&book_id)?,
             db.get_settings()?,
+            db.data_dir.clone(),
             db.get_character(&character_id)?,
             db.book_characters_dir(&book_id)?,
         )
@@ -806,8 +1456,14 @@ async fn generate_character_avatar(
     // Ensure the character has a locked visual design sheet before drawing their portrait
     let mut visual_design = character.visual_design.trim().to_string();
     if visual_design.is_empty() {
-        let synthesized = if use_compat_llm(Some(&book), &settings) {
+        let provider = resolve_chat_provider(Some(&book), &settings);
+        let synthesized = if provider == "openai_compat" {
             llm::generate_character_visual_design_via_llm(&settings, &book, &character).await
+        } else if let Some(emb) = try_embedded_helper_settings(&data_dir, &settings).await {
+            match llm::generate_character_visual_design_via_llm(&emb, &book, &character).await {
+                Ok(d) => Ok(d),
+                Err(_) => agy::generate_character_visual_design(&settings, &book, &character).await,
+            }
         } else {
             agy::generate_character_visual_design(&settings, &book, &character).await
         };
@@ -841,9 +1497,12 @@ async fn generate_character_avatar(
         .unwrap_or(settings.image_provider.as_str());
 
     let effective_design = ensure_gender_in_visual_design(&character.gender, &visual_design);
+    visual_design = effective_design.clone();
+    let subject_tag = portrait_subject_tag(&character.gender);
+    // Unified neutral studio portrait template so ALL character portraits in the same book
+    // share the exact same art style (from book.art_style), lighting, and clean cast-sheet backdrop.
     let portrait_prompt = format!(
-        "solo, upper body portrait, head and shoulders centered, looking at viewer, detailed eyes, expressive face, clean subtle background, {}",
-        effective_design
+        "{subject_tag}, upper body portrait, head and shoulders centered, looking at viewer, soft neutral studio lighting, clean minimalist neutral backdrop, {effective_design}"
     );
 
     let (_img_id, saved_path) = if effective_provider == "comfyui" {
@@ -961,6 +1620,7 @@ async fn generate_studio_image(
         narrator_tone: String::new(),
         auto_image: false,
         is_adult: true,
+        player_gender: String::new(),
         image_provider: Some(provider.clone()),
         image_model: if provider == "comfyui" && !model_name.is_empty() {
             Some(model_name.clone())
@@ -975,6 +1635,7 @@ async fn generate_studio_image(
         agy_model: None,
         cover_image_id: None,
         cover_image_path: None,
+        story_memory: String::new(),
         message_count: 0,
         image_count: 0,
         work_count: 0,
@@ -1024,6 +1685,126 @@ fn delete_studio_image(state: State<'_, AppState>, image_id: String) -> Result<(
 }
 
 #[tauri::command]
+async fn animate_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: AnimateImageInput,
+) -> Result<AnimateImageResult, String> {
+    let engine = input
+        .engine
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ltxv_fast")
+        .to_string();
+    let duration_secs = input.duration_secs.unwrap_or(3).clamp(2, 5);
+    let motion_prompt = input.motion_prompt.unwrap_or_default();
+    let engine_label = if engine == "wan22_quality" {
+        "Wan 2.2 5B (모션)"
+    } else {
+        "LTX-Video 2B (모션)"
+    };
+
+    if input.source_type == "studio" {
+        let (src, settings, studio_dir) = {
+            let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let src = db.get_studio_image(&input.source_id)?;
+            let settings = db.get_settings()?;
+            let dir = db.studio_images_dir()?;
+            (src, settings, dir)
+        };
+        let combined_prompt = if motion_prompt.trim().is_empty() {
+            src.prompt.clone()
+        } else {
+            format!("{}, {}", motion_prompt.trim(), src.prompt)
+        };
+        let (new_id, saved_path, w, h) = comfyui::animate_image_via_comfyui(
+            &app,
+            &settings,
+            "studio",
+            Some("studio"),
+            std::path::Path::new(&src.file_path),
+            &combined_prompt,
+            &engine,
+            duration_secs,
+            &studio_dir,
+        )
+        .await?;
+
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let created = db.insert_studio_image(
+            &new_id,
+            &saved_path.to_string_lossy(),
+            &combined_prompt,
+            &src.negative_prompt,
+            "comfyui",
+            engine_label,
+            w,
+            h,
+        )?;
+        Ok(AnimateImageResult {
+            source_type: "studio".to_string(),
+            library_image: None,
+            studio_image: Some(created),
+        })
+    } else {
+        let (src, settings, images_dir) = {
+            let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let src = db.get_image(&input.source_id)?;
+            let settings = db.get_settings()?;
+            let dir = db.book_images_dir(&src.book_id)?;
+            (src, settings, dir)
+        };
+        let combined_prompt = if motion_prompt.trim().is_empty() {
+            src.prompt.clone()
+        } else {
+            format!("{}, {}", motion_prompt.trim(), src.prompt)
+        };
+        let (new_id, saved_path, _w, _h) = comfyui::animate_image_via_comfyui(
+            &app,
+            &settings,
+            &src.book_id,
+            src.message_id.as_deref(),
+            std::path::Path::new(&src.file_path),
+            &combined_prompt,
+            &engine,
+            duration_secs,
+            &images_dir,
+        )
+        .await?;
+
+        let caption = if src.caption.contains("모션") {
+            src.caption.clone()
+        } else {
+            format!("{} (움직이는 이미지)", src.caption)
+        };
+        let scene_title = if src.scene_title.trim().is_empty() {
+            "움직이는 장면".to_string()
+        } else {
+            src.scene_title.clone()
+        };
+
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let created = db.insert_image(
+            &new_id,
+            &src.book_id,
+            src.message_id.as_deref(),
+            &saved_path.to_string_lossy(),
+            &caption,
+            &scene_title,
+            &combined_prompt,
+            engine_label,
+            src.turn_index,
+        )?;
+        Ok(AnimateImageResult {
+            source_type: "library".to_string(),
+            library_image: Some(created),
+            studio_image: None,
+        })
+    }
+}
+
+#[tauri::command]
 fn list_works(state: State<'_, AppState>, book_id: String) -> Result<Vec<Work>, String> {
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.list_works(&book_id)
@@ -1038,14 +1819,15 @@ async fn transform_book_to_work(
     format: String,
     custom_instruction: String,
 ) -> Result<Work, String> {
-    let (book, settings, messages, images, scratch_dir) = {
+    let (book, settings, data_dir, messages, images, scratch_dir) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let book = db.get_book(&book_id)?;
         let settings = db.get_settings()?;
+        let data_dir = db.data_dir.clone();
         let messages = db.list_messages(&book_id)?;
         let images = db.list_images(&book_id)?;
         let scratch_dir = db.book_dir(&book_id).join("scratch");
-        (book, settings, messages, images, scratch_dir)
+        (book, settings, data_dir, messages, images, scratch_dir)
     };
 
     if messages.is_empty() {
@@ -1058,10 +1840,31 @@ async fn transform_book_to_work(
         title.trim().to_string()
     };
 
-    let markdown = if use_compat_llm(Some(&book), &settings) {
+    let provider = resolve_chat_provider(Some(&book), &settings);
+    let markdown = if provider == "openai_compat" {
         llm::transform_book_via_llm(
             &app,
             &settings,
+            &book,
+            &messages,
+            &images,
+            &final_title,
+            &format,
+            &custom_instruction,
+        )
+        .await?
+    } else if provider == "embedded" {
+        let (url, model_name) = local_llm::ensure_running_chat(
+            &data_dir,
+            Some(&settings.llm_models_dir),
+            Some(&settings.embedded_chat_model),
+            settings.embedded_llm_gpu,
+        )
+        .await?;
+        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        llm::transform_book_via_llm(
+            &app,
+            &emb,
             &book,
             &messages,
             &images,
@@ -1163,12 +1966,19 @@ pub fn run() {
             get_local_art_engine_status,
             start_local_art_engine,
             install_local_art_engine,
+            get_embedded_prompt_engine_status,
+            install_embedded_prompt_engine,
+            download_embedded_llm_model,
+            delete_embedded_llm_model,
             download_comfyui_model,
             check_for_updates,
             download_and_install_update,
             open_external_url,
             get_settings,
             save_settings,
+            export_settings_backup,
+            import_settings_json,
+            reset_settings,
             generate_random_themes,
             generate_story_ideas,
             list_books,
@@ -1194,6 +2004,7 @@ pub fn run() {
             list_studio_images,
             generate_studio_image,
             delete_studio_image,
+            animate_image,
             list_works,
             transform_book_to_work,
             update_work,
@@ -1201,8 +2012,13 @@ pub fn run() {
             export_work,
             open_in_explorer,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running StoryChat");
+        .build(tauri::generate_context!())
+        .expect("error while building StoryChat")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                local_llm::shutdown_embedded_llm();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1240,6 +2056,7 @@ mod tests {
                 narrator_tone: None,
                 auto_image: Some(true),
                 is_adult: Some(true),
+                player_gender: Some("male".to_string()),
                 image_provider: None,
                 image_model: None,
                 lora_name: None,
@@ -1331,6 +2148,7 @@ mod tests {
                 narrator_tone: None,
                 auto_image: Some(true),
                 is_adult: Some(false),
+                player_gender: Some("male".to_string()),
                 image_provider: None,
                 image_model: None,
                 lora_name: None,
@@ -1342,27 +2160,36 @@ mod tests {
             .expect("create book");
 
         let chars = db.list_characters(&book.id).expect("list chars");
-        assert_eq!(chars.len(), 2);
-        assert_eq!(chars[0].name, "엘레나");
-        assert_eq!(chars[0].gender, "female");
-        assert_eq!(chars[0].role_summary, "비밀을 감춘 의뢰인");
-        assert_eq!(chars[1].name, "카엘");
-        assert_eq!(chars[1].gender, "male");
-        assert!(chars[0].seed > 0);
-        assert!(chars[0].lock_design);
+        assert_eq!(chars.len(), 3);
+        assert!(chars[0].is_protagonist);
+        assert_eq!(chars[0].name, "나");
+        assert_eq!(chars[0].gender, "male");
+        assert_eq!(chars[1].name, "엘레나");
+        assert_eq!(chars[1].gender, "female");
+        assert_eq!(chars[1].role_summary, "비밀을 감춘 의뢰인");
+        assert_eq!(chars[2].name, "카엘");
+        assert_eq!(chars[2].gender, "male");
+        assert!(chars[1].seed > 0);
+        assert!(chars[1].lock_design);
 
         let updated = db
             .upsert_character(UpsertCharacterInput {
-                id: Some(chars[0].id.clone()),
+                id: Some(chars[1].id.clone()),
                 book_id: book.id.clone(),
                 name: "엘레나".to_string(),
                 gender: Some("female".to_string()),
                 role_summary: Some("비밀을 감춘 의뢰인".to_string()),
                 visual_design: Some("1girl, silver long hair, emerald eyes, black lace coat".to_string()),
-                seed: Some(chars[0].seed),
+                seed: Some(chars[1].seed),
                 lock_design: Some(true),
+                is_protagonist: Some(false),
             })
             .expect("update design");
+
+        let sanitized = sanitize_character_visual_design(
+            "1girl, solo, anime watercolor style, moody neon lighting, upper body portrait, looking at viewer, silver long hair, emerald eyes, cream knit cardigan, clean background",
+        );
+        assert_eq!(sanitized, "silver long hair, emerald eyes, cream knit cardigan");
 
         let (comfy_prompt, id_block, _) = build_scene_character_consistency(
             &[updated],
@@ -1371,7 +2198,59 @@ mod tests {
             "standing inside an antique clocktower by candlelight",
         );
         assert!(comfy_prompt.contains("silver long hair, emerald eyes"));
+        assert!(!comfy_prompt.contains("portrait"));
         assert!(id_block.contains("엘레나"));
+
+        // Verify follow-up chat prompts include updated characters immediately
+        let renamed = db
+            .upsert_character(UpsertCharacterInput {
+                id: Some(chars[1].id.clone()),
+                book_id: book.id.clone(),
+                name: "세라핀".to_string(),
+                gender: Some("female".to_string()),
+                role_summary: Some("정체를 드러낸 마법사".to_string()),
+                visual_design: Some("1girl, silver long hair, emerald eyes".to_string()),
+                seed: Some(chars[1].seed),
+                lock_design: Some(true),
+                is_protagonist: Some(false),
+            })
+            .expect("rename char");
+        let synced_book = db.get_book(&book.id).expect("synced book");
+        assert!(synced_book.characters.contains("세라핀"));
+        assert!(!synced_book.characters.contains("엘레나"));
+
+        let enriched = enrich_book_with_character_sheets(&synced_book, &[renamed]);
+        let follow_up_prompt = agy::build_chat_prompt(&enriched, "말을 건다", false, false);
+        assert!(follow_up_prompt.contains("세라핀"));
+        assert!(follow_up_prompt.contains("정체를 드러낸 마법사"));
+
+        // Verify book edit sync removes deleted NPCs cleanly while preserving protagonist
+        db.update_book(UpdateBookInput {
+            id: book.id.clone(),
+            title: None,
+            subtitle: None,
+            genre: None,
+            concept: None,
+            characters: Some("- 루카스 (남성): 새로운 동료".to_string()),
+            art_style: None,
+            narrator_tone: None,
+            auto_image: None,
+            is_adult: None,
+            player_gender: None,
+            image_provider: None,
+            image_model: None,
+            lora_name: None,
+            lora_strength: None,
+            chat_provider: None,
+            chat_model: None,
+            agy_model: None,
+            cover_image_id: None,
+        })
+        .expect("update book characters");
+        let after_chars = db.list_characters(&book.id).expect("chars after book edit");
+        assert_eq!(after_chars.len(), 2);
+        assert!(after_chars[0].is_protagonist);
+        assert_eq!(after_chars[1].name, "루카스");
 
         let _ = fs::remove_dir_all(tmp);
     }

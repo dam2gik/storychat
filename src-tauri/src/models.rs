@@ -13,6 +13,7 @@ pub struct Book {
     pub narrator_tone: String,
     pub auto_image: bool,
     pub is_adult: bool,
+    pub player_gender: String,
     pub image_provider: Option<String>,
     pub image_model: Option<String>,
     pub lora_name: Option<String>,
@@ -23,6 +24,7 @@ pub struct Book {
     pub agy_model: Option<String>,
     pub cover_image_id: Option<String>,
     pub cover_image_path: Option<String>,
+    pub story_memory: String,
     pub message_count: i64,
     pub image_count: i64,
     pub work_count: i64,
@@ -42,6 +44,7 @@ pub struct CreateBookInput {
     pub narrator_tone: Option<String>,
     pub auto_image: Option<bool>,
     pub is_adult: Option<bool>,
+    pub player_gender: Option<String>,
     pub image_provider: Option<String>,
     pub image_model: Option<String>,
     pub lora_name: Option<String>,
@@ -64,6 +67,7 @@ pub struct UpdateBookInput {
     pub narrator_tone: Option<String>,
     pub auto_image: Option<bool>,
     pub is_adult: Option<bool>,
+    pub player_gender: Option<String>,
     pub image_provider: Option<String>,
     pub image_model: Option<String>,
     pub lora_name: Option<String>,
@@ -117,28 +121,115 @@ pub struct Work {
     pub updated_at: String,
 }
 
+fn default_agy_path() -> String {
+    "agy".to_string()
+}
+fn default_effort() -> String {
+    "medium".to_string()
+}
+fn default_chat_provider() -> String {
+    "agy".to_string()
+}
+fn default_llm_url() -> String {
+    "http://127.0.0.1:11434/v1".to_string()
+}
+fn default_llm_temp() -> f64 {
+    0.85
+}
+fn default_true() -> bool {
+    true
+}
+fn default_same() -> String {
+    "same".to_string()
+}
+fn default_comfyui_url() -> String {
+    "http://127.0.0.1:8188".to_string()
+}
+fn default_lora_strength() -> f64 {
+    0.75
+}
+fn default_width() -> i64 {
+    768
+}
+fn default_height() -> i64 {
+    1024
+}
+fn default_steps() -> i64 {
+    24
+}
+fn default_cfg() -> f64 {
+    6.5
+}
+fn default_negative_prompt() -> String {
+    "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality"
+        .to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default = "default_agy_path")]
     pub agy_path: String,
+    #[serde(default)]
     pub default_model: String,
+    #[serde(default = "default_effort")]
     pub default_effort: String,
+    #[serde(default)]
+    pub player_gender: String,
+    #[serde(default)]
     pub data_dir: String,
+    #[serde(default = "default_chat_provider")]
     pub chat_provider: String,
+    #[serde(default = "default_llm_url")]
     pub llm_base_url: String,
+    #[serde(default)]
     pub llm_api_key: String,
+    #[serde(default)]
     pub llm_model: String,
+    #[serde(default = "default_llm_temp")]
     pub llm_temperature: f64,
+    #[serde(default)]
+    pub embedded_chat_model: String,
+    #[serde(default = "default_true")]
+    pub embedded_llm_gpu: bool,
+    #[serde(default = "default_true")]
+    pub gemini_support_enabled: bool,
+    #[serde(default)]
+    pub llm_models_dir: String,
+    #[serde(default = "default_same")]
+    pub image_prompt_provider: String,
+    #[serde(default = "default_llm_url")]
+    pub image_prompt_base_url: String,
+    #[serde(default)]
+    pub image_prompt_api_key: String,
+    #[serde(default)]
+    pub image_prompt_model: String,
+    #[serde(default = "default_chat_provider")]
     pub image_provider: String,
+    #[serde(default = "default_comfyui_url")]
     pub comfyui_url: String,
+    #[serde(default)]
     pub comfyui_checkpoint: String,
+    #[serde(default)]
     pub comfyui_lora: String,
+    #[serde(default = "default_lora_strength")]
     pub comfyui_lora_strength: f64,
+    #[serde(default = "default_width")]
     pub comfyui_width: i64,
+    #[serde(default = "default_height")]
     pub comfyui_height: i64,
+    #[serde(default = "default_steps")]
     pub comfyui_steps: i64,
+    #[serde(default = "default_cfg")]
     pub comfyui_cfg: f64,
+    #[serde(default = "default_negative_prompt")]
     pub comfyui_negative_prompt: String,
+    #[serde(default)]
+    pub setup_completed: bool,
+    #[serde(default)]
+    pub blur_media: bool,
+    #[serde(default)]
+    pub use_image_background: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,11 +238,20 @@ pub struct SaveSettingsInput {
     pub agy_path: String,
     pub default_model: String,
     pub default_effort: String,
+    pub player_gender: Option<String>,
     pub chat_provider: Option<String>,
     pub llm_base_url: Option<String>,
     pub llm_api_key: Option<String>,
     pub llm_model: Option<String>,
     pub llm_temperature: Option<f64>,
+    pub embedded_chat_model: Option<String>,
+    pub embedded_llm_gpu: Option<bool>,
+    pub gemini_support_enabled: Option<bool>,
+    pub llm_models_dir: Option<String>,
+    pub image_prompt_provider: Option<String>,
+    pub image_prompt_base_url: Option<String>,
+    pub image_prompt_api_key: Option<String>,
+    pub image_prompt_model: Option<String>,
     pub image_provider: Option<String>,
     pub comfyui_url: Option<String>,
     pub comfyui_checkpoint: Option<String>,
@@ -162,6 +262,9 @@ pub struct SaveSettingsInput {
     pub comfyui_steps: Option<i64>,
     pub comfyui_cfg: Option<f64>,
     pub comfyui_negative_prompt: Option<String>,
+    pub setup_completed: Option<bool>,
+    pub blur_media: Option<bool>,
+    pub use_image_background: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +397,27 @@ pub struct LocalArtEngineStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EmbeddedPromptEngineStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub gpu_supported: bool,
+    pub active_model_file: String,
+    pub model_name: String,
+    pub installed_models: Vec<String>,
+    pub install_dir: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageChoicesUpdatedPayload {
+    pub book_id: String,
+    pub message_id: String,
+    pub choices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelDownloadProgressPayload {
     pub model_id: String,
     pub file_name: String,
@@ -352,6 +476,7 @@ pub struct CharacterProfile {
     pub visual_design: String,
     pub seed: i64,
     pub lock_design: bool,
+    pub is_protagonist: bool,
     pub avatar_image_path: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -368,4 +493,23 @@ pub struct UpsertCharacterInput {
     pub visual_design: Option<String>,
     pub seed: Option<i64>,
     pub lock_design: Option<bool>,
+    pub is_protagonist: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimateImageInput {
+    pub source_type: String,
+    pub source_id: String,
+    pub motion_prompt: Option<String>,
+    pub engine: Option<String>,
+    pub duration_secs: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimateImageResult {
+    pub source_type: String,
+    pub library_image: Option<LibraryImage>,
+    pub studio_image: Option<StudioImage>,
 }

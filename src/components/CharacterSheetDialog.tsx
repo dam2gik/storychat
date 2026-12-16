@@ -363,7 +363,7 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
 
           <DialogFooter className="justify-between">
             <div>
-              {character && (
+              {character && !character.isProtagonist && (
                 <Button
                   size="sm"
                   variant="destructive-ghost"

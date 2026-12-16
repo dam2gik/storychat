@@ -23,6 +23,7 @@ interface TitleBarProps {
   workCount: number;
   updateInfo: UpdateInfo | null;
   onSelectTab: (tab: WorkspaceTab) => void;
+  onOpenStoryChat: () => void;
   onOpenUpdateModal: () => void;
 }
 
@@ -34,6 +35,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   workCount,
   updateInfo,
   onSelectTab,
+  onOpenStoryChat,
   onOpenUpdateModal,
 }) => {
   const [isMaximized, setIsMaximized] = useState(false);
@@ -87,24 +89,22 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         data-tauri-drag-region
         className="flex items-center gap-2.5 pl-3.5 min-w-0 flex-1"
       >
-        <div
-          data-tauri-drag-region
-          className="flex items-center gap-2 shrink-0 pr-2"
+        <button
+          type="button"
+          onClick={onOpenStoryChat}
+          title="스토리챗으로 이동"
+          className="flex items-center gap-2 shrink-0 pr-2 hover:opacity-90 transition cursor-pointer"
         >
           <img
             src="/app-icon.png"
             alt="StoryChat"
             draggable={false}
-            data-tauri-drag-region
             className="w-6 h-6 rounded-md object-cover shadow-sm"
           />
-          <span
-            data-tauri-drag-region
-            className="text-[13px] font-semibold tracking-tight text-zinc-100"
-          >
+          <span className="text-[13px] font-semibold tracking-tight text-zinc-100">
             StoryChat
           </span>
-        </div>
+        </button>
 
         {isImageStudioMode ? (
           <>

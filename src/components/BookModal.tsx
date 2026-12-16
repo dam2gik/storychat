@@ -18,11 +18,15 @@ import {
   ADULT_CATEGORIES,
   ART_STYLE_CATEGORIES,
   ART_STYLE_PRESETS,
+  CURATED_IMAGE_MODELS,
   GENERAL_CATEGORIES,
   type ArtStyleCategory,
+  type ArtStylePreset,
   type Book,
   type CharacterGender,
   type CreateBookInput,
+  type EmbeddedPromptEngineStatus,
+  type LocalArtEngineStatus,
   type StoryIdea,
   type UpdateBookInput,
 } from "../types";
@@ -134,9 +138,135 @@ const GENDER_OPTIONS: { id: Exclude<CharacterGender, "">; label: string; activeC
   },
 ];
 
+function inferStyleCategory(
+  stylePrompt: string,
+  presetCategory?: ArtStyleCategory
+): ArtStyleCategory {
+  if (presetCategory && presetCategory !== "free") return presetCategory;
+  const lower = stylePrompt.toLowerCase();
+  if (
+    /photo|dslr|cinematic|film|editorial|noir|realistic|50mm|35mm|85mm|camera|portrait photography/.test(
+      lower
+    )
+  ) {
+    return "photo";
+  }
+  if (/3d|unreal|cyberpunk|pixel/.test(lower)) {
+    return "genre";
+  }
+  if (/watercolor|oil painting|gouache|pastel|ink wash|storybook|painterly/.test(lower)) {
+    return "painting";
+  }
+  if (/anime|webtoon|manga|cel shad|manhwa|visual novel|ghibli|illustration/.test(lower)) {
+    return "anime";
+  }
+  return "free";
+}
+
+function findInstalledMatchForCurated(
+  curatedId: string,
+  installedFiles: string[]
+): string | null {
+  const meta = CURATED_IMAGE_MODELS.find((m) => m.id === curatedId);
+  if (!meta) return null;
+  const fileLower = meta.fileName?.toLowerCase();
+  if (fileLower) {
+    const exact = installedFiles.find((f) => f.toLowerCase() === fileLower);
+    if (exact) return exact;
+  }
+  if (meta.matchKeywords?.length) {
+    const byKw = installedFiles.find((f) => {
+      const fl = f.toLowerCase();
+      return meta.matchKeywords!.some((kw) => fl.includes(kw.toLowerCase()));
+    });
+    if (byKw) return byKw;
+  }
+  return null;
+}
+
+function pickBestModelForArtStyle(
+  cat: ArtStyleCategory,
+  installedFiles: string[],
+  isAdultFlag: boolean
+): {
+  provider: "agy" | "comfyui";
+  modelFile: string;
+  label: string;
+  idealSuggestion: string | null;
+} {
+  const priorityByCat: Record<ArtStyleCategory, string[]> = {
+    photo: ["krea-2-turbo", "realvis-xl-5", "juggernaut-xl", "dreamshaper-xl"],
+    anime: isAdultFlag
+      ? ["wai-illustrious", "hassaku-xl", "noobai-xl", "animagine-xl", "kohaku-xl", "blue-pencil-xl"]
+      : ["animagine-xl", "hassaku-xl", "wai-illustrious", "kohaku-xl", "blue-pencil-xl", "noobai-xl"],
+    painting: ["dreamshaper-xl", "blue-pencil-xl", "kohaku-xl", "animagine-xl", "realvis-xl-5"],
+    genre: ["dreamshaper-xl", "juggernaut-xl", "noobai-xl", "realvis-xl-5", "wai-illustrious"],
+    free: isAdultFlag
+      ? ["wai-illustrious", "hassaku-xl", "krea-2-turbo", "realvis-xl-5", "animagine-xl"]
+      : ["animagine-xl", "realvis-xl-5", "krea-2-turbo", "dreamshaper-xl", "hassaku-xl"],
+  };
+
+  const priorities = priorityByCat[cat];
+
+  // 1) Try matching curated priority models that are already installed locally
+  for (const curatedId of priorities) {
+    const matched = findInstalledMatchForCurated(curatedId, installedFiles);
+    if (matched) {
+      const meta = CURATED_IMAGE_MODELS.find((m) => m.id === curatedId);
+      return {
+        provider: "comfyui",
+        modelFile: matched,
+        label: meta ? `${meta.name} (${matched.replace(/\.(safetensors|ckpt)$/i, "")})` : matched,
+        idealSuggestion: null,
+      };
+    }
+  }
+
+  // 2) Try matching any user-added custom checkpoint by filename keywords (e.g. gonzalomo/krea/real vs hassaku/illustrious)
+  if (installedFiles.length > 0) {
+    const photoRegex = /krea|gonzalomo|realvis|realistic|juggernaut|epicrealism|cyberrealistic|photo/i;
+    const animeRegex = /hassaku|wai|illustrious|animagine|noob|kohaku|bluepencil|anime|pony/i;
+    const customMatch =
+      cat === "photo"
+        ? installedFiles.find((f) => photoRegex.test(f))
+        : cat === "anime"
+        ? installedFiles.find((f) => animeRegex.test(f))
+        : installedFiles[0];
+
+    const idealMeta = CURATED_IMAGE_MODELS.find((m) => m.id === priorities[0]);
+
+    if (customMatch) {
+      return {
+        provider: "comfyui",
+        modelFile: customMatch,
+        label: customMatch.replace(/\.(safetensors|ckpt)$/i, ""),
+        idealSuggestion: null,
+      };
+    }
+
+    // Fallback to first installed local model, with a gentle note on the ideal model for this style
+    return {
+      provider: "comfyui",
+      modelFile: installedFiles[0],
+      label: installedFiles[0].replace(/\.(safetensors|ckpt)$/i, ""),
+      idealSuggestion: idealMeta?.name ?? null,
+    };
+  }
+
+  // 3) No local models installed — use built-in default AI illustration
+  const idealMeta = CURATED_IMAGE_MODELS.find((m) => m.id === priorities[0]);
+  return {
+    provider: "agy",
+    modelFile: "",
+    label: "기본 일러스트",
+    idealSuggestion: idealMeta?.name ?? null,
+  };
+}
+
 interface BookModalProps {
   open: boolean;
   editingBook?: Book | null;
+  defaultPlayerGender?: CharacterGender;
   onClose: () => void;
   onCreate: (input: CreateBookInput) => Promise<void>;
   onUpdate: (input: UpdateBookInput) => Promise<void>;
@@ -145,6 +275,7 @@ interface BookModalProps {
 export const BookModal: React.FC<BookModalProps> = ({
   open,
   editingBook,
+  defaultPlayerGender = "",
   onClose,
   onCreate,
   onUpdate,
@@ -163,14 +294,22 @@ export const BookModal: React.FC<BookModalProps> = ({
   );
   const [autoImage, setAutoImage] = useState(true);
   const [isAdult, setIsAdult] = useState(false);
+  const [playerGender, setPlayerGender] = useState<CharacterGender>("");
   const [imageProvider, setImageProvider] = useState<"agy" | "comfyui">("agy");
   const [imageModel, setImageModel] = useState("");
   const [loraName, setLoraName] = useState("");
   const [loraStrength, setLoraStrength] = useState(0.75);
-  const [chatProvider, setChatProvider] = useState<"" | "agy" | "openai_compat">("");
+  const [chatProvider, setChatProvider] = useState<"" | "agy" | "embedded" | "openai_compat">(
+    ""
+  );
   const [chatModel, setChatModel] = useState("");
   const [modelAccordion, setModelAccordion] = useState<string>("");
   const [saving, setSaving] = useState(false);
+  const [artEngineStatus, setArtEngineStatus] = useState<LocalArtEngineStatus | null>(null);
+  const [embeddedLlmStatus, setEmbeddedLlmStatus] = useState<EmbeddedPromptEngineStatus | null>(
+    null
+  );
+  const [autoMatchedNote, setAutoMatchedNote] = useState<string | null>(null);
 
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
   const [storyIdeas, setStoryIdeas] = useState<StoryIdea[]>([]);
@@ -186,6 +325,16 @@ export const BookModal: React.FC<BookModalProps> = ({
     setStoryIdeas([]);
     setAppliedIdeaIdx(null);
     setIdeaError(null);
+    setAutoMatchedNote(null);
+
+    void api
+      .getLocalArtEngineStatus()
+      .then(setArtEngineStatus)
+      .catch(() => {});
+    void api
+      .getEmbeddedPromptEngineStatus()
+      .then(setEmbeddedLlmStatus)
+      .catch(() => {});
 
     if (editingBook) {
       setTitle(editingBook.title);
@@ -198,6 +347,7 @@ export const BookModal: React.FC<BookModalProps> = ({
       setNarratorTone(editingBook.narratorTone);
       setAutoImage(editingBook.autoImage);
       setIsAdult(editingBook.isAdult);
+      setPlayerGender(editingBook.playerGender || "");
       setImageProvider(editingBook.imageProvider === "comfyui" ? "comfyui" : "agy");
       setImageModel(editingBook.imageModel || "");
       setLoraName(editingBook.loraName || "");
@@ -205,6 +355,8 @@ export const BookModal: React.FC<BookModalProps> = ({
       setChatProvider(
         editingBook.chatProvider === "openai_compat"
           ? "openai_compat"
+          : editingBook.chatProvider === "embedded"
+          ? "embedded"
           : editingBook.chatProvider === "agy"
           ? "agy"
           : ""
@@ -212,7 +364,8 @@ export const BookModal: React.FC<BookModalProps> = ({
       setChatModel(editingBook.chatModel || "");
       setModelAccordion(
         editingBook.imageProvider === "comfyui" ||
-          editingBook.chatProvider === "openai_compat"
+          editingBook.chatProvider === "openai_compat" ||
+          editingBook.chatProvider === "embedded"
           ? "models"
           : ""
       );
@@ -226,6 +379,18 @@ export const BookModal: React.FC<BookModalProps> = ({
       setNarratorTone("몰입감 있고 생생한 이야기 문체");
       setAutoImage(true);
       setIsAdult(false);
+      let rememberedGender: CharacterGender = defaultPlayerGender || "";
+      if (!rememberedGender) {
+        try {
+          const saved = localStorage.getItem("storychat_player_gender");
+          if (saved === "male" || saved === "female" || saved === "other") {
+            rememberedGender = saved;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      setPlayerGender(rememberedGender);
       setImageProvider("agy");
       setImageModel("");
       setLoraName("");
@@ -234,7 +399,16 @@ export const BookModal: React.FC<BookModalProps> = ({
       setChatModel("");
       setModelAccordion("");
     }
-  }, [open, editingBook]);
+  }, [open, editingBook, defaultPlayerGender]);
+
+  const handleChangePlayerGender = (next: CharacterGender) => {
+    setPlayerGender(next);
+    try {
+      localStorage.setItem("storychat_player_gender", next);
+    } catch {
+      // ignore
+    }
+  };
 
   const handleSelectCategory = async (categoryName: string, adultOverride?: boolean) => {
     const adultFlag = adultOverride ?? isAdult;
@@ -244,7 +418,7 @@ export const BookModal: React.FC<BookModalProps> = ({
     setAppliedIdeaIdx(null);
     setIdeaError(null);
     try {
-      const ideas = await api.generateStoryIdeas(categoryName, adultFlag);
+      const ideas = await api.generateStoryIdeas(categoryName, adultFlag, playerGender);
       setStoryIdeas(ideas);
     } catch (e) {
       setIdeaError(
@@ -262,6 +436,45 @@ export const BookModal: React.FC<BookModalProps> = ({
     void handleSelectCategory(randomCat);
   };
 
+  const applyAutoConfigForStyle = (
+    styleValue: string,
+    presetCategory: ArtStyleCategory | undefined,
+    adultFlag: boolean,
+    alsoSuggestChatWriter = false
+  ) => {
+    const cat = inferStyleCategory(styleValue, presetCategory);
+    const installed = artEngineStatus?.installedModels ?? [];
+    const pick = pickBestModelForArtStyle(cat, installed, adultFlag);
+
+    setImageProvider(pick.provider);
+    setImageModel(pick.modelFile);
+    // Clear LoRA when switching major style families so photo/anime LoRAs don't clash
+    if (cat === "photo") {
+      setLoraName("");
+    }
+
+    let chatNote = "";
+    if (
+      alsoSuggestChatWriter &&
+      adultFlag &&
+      (embeddedLlmStatus?.installedModels.length ?? 0) > 0
+    ) {
+      setChatProvider("embedded");
+      chatNote = " · 작가: 내장 로컬(무검열)";
+    }
+
+    const noteParts = [`이미지 모델: ${pick.label}${chatNote}`];
+    if (pick.idealSuggestion) {
+      noteParts.push(`(이 화풍 추천: ${pick.idealSuggestion})`);
+    }
+    setAutoMatchedNote(noteParts.join(" "));
+  };
+
+  const handleSelectArtStylePreset = (preset: ArtStylePreset) => {
+    setArtStyle(preset.value);
+    applyAutoConfigForStyle(preset.value, preset.category, isAdult, false);
+  };
+
   const handleApplyIdea = (idea: StoryIdea, idx: number) => {
     setTitle(idea.title);
     setSubtitle(idea.subtitle);
@@ -269,12 +482,14 @@ export const BookModal: React.FC<BookModalProps> = ({
     setConcept(idea.concept);
     const parsed = parseCharacterDrafts(idea.characters);
     setCharacterDrafts(parsed.length > 0 ? parsed : [{ name: "", gender: "", role: "" }]);
+    const nextArtStyle = idea.artStyle?.trim() ? idea.artStyle : artStyle;
     if (idea.artStyle?.trim()) {
       setArtStyle(idea.artStyle);
     }
     if (idea.narratorTone?.trim()) {
       setNarratorTone(idea.narratorTone);
     }
+    applyAutoConfigForStyle(nextArtStyle, undefined, isAdult, true);
     setAppliedIdeaIdx(idx);
   };
 
@@ -304,6 +519,7 @@ export const BookModal: React.FC<BookModalProps> = ({
           narratorTone: narratorTone.trim(),
           autoImage,
           isAdult,
+          playerGender,
           imageProvider,
           imageModel: imageProvider === "comfyui" ? imageModel : "",
           loraName: imageProvider === "comfyui" ? loraName : "",
@@ -322,6 +538,7 @@ export const BookModal: React.FC<BookModalProps> = ({
           narratorTone: narratorTone.trim(),
           autoImage,
           isAdult,
+          playerGender,
           imageProvider,
           imageModel: imageProvider === "comfyui" ? imageModel : "",
           chatProvider: chatProvider || undefined,
@@ -360,7 +577,35 @@ export const BookModal: React.FC<BookModalProps> = ({
                     <span>1. 카테고리 고르기</span>
                   </div>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center rounded-md bg-black/35 border border-white/[0.08] p-0.5">
+                      <span className="px-1.5 text-[10.5px] text-zinc-400">내 성별</span>
+                      {(
+                        [
+                          { id: "male", label: "남성" },
+                          { id: "female", label: "여성" },
+                          { id: "", label: "무관" },
+                        ] as const
+                      ).map((g) => (
+                        <button
+                          key={g.id || "any"}
+                          type="button"
+                          onClick={() => handleChangePlayerGender(g.id)}
+                          className={cn(
+                            "px-2 py-0.5 rounded text-[10.5px] transition cursor-pointer",
+                            playerGender === g.id
+                              ? g.id === "male"
+                                ? "bg-sky-500/25 text-sky-100 font-semibold"
+                                : g.id === "female"
+                                ? "bg-rose-500/25 text-rose-100 font-semibold"
+                                : "bg-white/[0.14] text-white font-medium"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          )}
+                        >
+                          {g.label}
+                        </button>
+                      ))}
+                    </div>
                     <Button
                       size="xs"
                       variant={isAdult ? "destructive" : "outline"}
@@ -675,7 +920,7 @@ export const BookModal: React.FC<BookModalProps> = ({
                     key={st.label}
                     size="xs"
                     variant={artStyle === st.value ? "secondary" : "outline"}
-                    onClick={() => setArtStyle(st.value)}
+                    onClick={() => handleSelectArtStylePreset(st)}
                     className={cn(
                       artStyle === st.value &&
                         "bg-amber-400/15 border-amber-400/50 text-amber-100"
@@ -692,6 +937,21 @@ export const BookModal: React.FC<BookModalProps> = ({
                 placeholder="비워두면 선택한 이미지 모델의 고유 화풍으로 자연스럽게 그려져요"
                 className="h-8 text-[12px] text-zinc-300"
               />
+              {autoMatchedNote && (
+                <div className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/[0.08] border border-amber-400/20 text-[11px] text-amber-100/90">
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
+                    <span className="truncate">자동 맞춤 · {autoMatchedNote}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setModelAccordion("models")}
+                    className="text-[10.5px] text-amber-300 hover:text-amber-200 underline underline-offset-2 shrink-0 cursor-pointer"
+                  >
+                    직접 변경
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Narrator Tone */}
@@ -705,6 +965,44 @@ export const BookModal: React.FC<BookModalProps> = ({
                 onChange={(e) => setNarratorTone(e.target.value)}
                 placeholder="예: 서정적이고 따뜻한 문체, 긴장감 있는 전개"
               />
+            </div>
+
+            {/* Player Protagonist Gender (Always editable for both new & existing books) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-[#111114] border border-white/[0.07]">
+              <div>
+                <div className="text-[12px] font-medium text-zinc-200">
+                  주인공(플레이어) 성별
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  선택한 성별을 기준으로 추천 스토리와 대화 시점·상대 캐릭터가 자연스럽게 맞춰져요.
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: "male", label: "남성 주인공" },
+                    { id: "female", label: "여성 주인공" },
+                    { id: "", label: "지정 안 함" },
+                  ] as const
+                ).map((g) => (
+                  <Button
+                    key={g.id || "none"}
+                    size="xs"
+                    variant={playerGender === g.id ? "secondary" : "outline"}
+                    onClick={() => handleChangePlayerGender(g.id)}
+                    className={cn(
+                      playerGender === g.id &&
+                        (g.id === "male"
+                          ? "bg-sky-500/20 border-sky-400/50 text-sky-100"
+                          : g.id === "female"
+                          ? "bg-rose-500/20 border-rose-400/50 text-rose-100"
+                          : "bg-white/[0.12] border-white/[0.25] text-white")
+                    )}
+                  >
+                    {g.label}
+                  </Button>
+                ))}
+              </div>
             </div>
 
             {/* Collapsible Detailed Chat & Image Model Picker */}
@@ -730,18 +1028,21 @@ export const BookModal: React.FC<BookModalProps> = ({
                     <div className="text-[11.5px] font-medium text-zinc-300">
                       이 책의 이야기 작가 (채팅 모델)
                     </div>
-                    <div className="grid grid-cols-3 gap-1.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                       {[
                         { id: "", label: "환경 설정 따르기" },
-                        { id: "agy", label: "기본 작가" },
-                        { id: "openai_compat", label: "내 채팅 모델" },
+                        { id: "agy", label: "기본 (Gemini)" },
+                        { id: "embedded", label: "내장 로컬 작가" },
+                        { id: "openai_compat", label: "외부 서버" },
                       ].map((opt) => (
                         <Button
                           key={opt.id || "default"}
                           size="sm"
                           variant={chatProvider === opt.id ? "secondary" : "outline"}
                           onClick={() =>
-                            setChatProvider(opt.id as "" | "agy" | "openai_compat")
+                            setChatProvider(
+                              opt.id as "" | "agy" | "embedded" | "openai_compat"
+                            )
                           }
                           className={cn(
                             "text-[11.5px]",

@@ -1,6 +1,8 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
+  Check,
+  ChevronsUpDown,
   Eye,
   EyeOff,
   Image as ImageIcon,
@@ -15,7 +17,6 @@ import type { AgyStatus, Book } from "../types";
 import { toAssetUrl } from "../api";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 
 interface SidebarProps {
   books: Book[];
@@ -26,6 +27,7 @@ interface SidebarProps {
   blurMedia: boolean;
   onToggleBlurMedia: () => void;
   onSelectBook: (bookId: string) => void;
+  onOpenStoryChat: () => void;
   onOpenImageStudio: () => void;
   onNewBook: () => void;
   onDeleteBook: (book: Book) => void;
@@ -57,35 +59,178 @@ export const Sidebar: React.FC<SidebarProps> = ({
   blurMedia,
   onToggleBlurMedia,
   onSelectBook,
+  onOpenStoryChat,
   onOpenImageStudio,
   onNewBook,
   onDeleteBook,
   onOpenSettings,
 }) => {
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!switcherOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (switcherRef.current && !switcherRef.current.contains(e.target as Node)) {
+        setSwitcherOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSwitcherOpen(false);
+    };
+    window.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [switcherOpen]);
+
   return (
-    <aside className="w-[248px] shrink-0 h-full bg-[#121214] border-r border-white/[0.07] flex flex-col select-none">
-      {/* Top Actions */}
-      <div className="p-3 border-b border-white/[0.06] space-y-1.5">
-        <Button onClick={onNewBook} className="w-full h-9 text-[13px]">
+    <aside className="w-[248px] shrink-0 h-full bg-[#111114] border-r border-white/[0.07] flex flex-col select-none">
+      {/* Workspace Dropdown Switcher (Expandable for future modules) */}
+      <div className="p-3 border-b border-white/[0.06] space-y-2">
+        <div ref={switcherRef} className="relative">
+          <button
+            type="button"
+            onClick={() => setSwitcherOpen((v) => !v)}
+            aria-expanded={switcherOpen}
+            className={cn(
+              "group relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl border transition-all duration-200 text-left cursor-pointer",
+              switcherOpen
+                ? "bg-white/[0.08] border-amber-300/40 shadow-lg"
+                : isImageStudioMode
+                ? "bg-gradient-to-r from-amber-500/[0.14] via-amber-400/[0.05] to-transparent border-amber-400/30 hover:border-amber-300/55"
+                : "bg-gradient-to-r from-white/[0.05] via-amber-400/[0.03] to-transparent border-white/[0.08] hover:border-amber-300/35 hover:bg-white/[0.06]"
+            )}
+          >
+            {/* Active Workspace Icon */}
+            <div className="relative shrink-0">
+              <div
+                className={cn(
+                  "absolute -inset-1 rounded-xl blur-md transition duration-300",
+                  isImageStudioMode
+                    ? "bg-amber-400/30 opacity-85"
+                    : "bg-amber-400/20 opacity-55 group-hover:opacity-90"
+                )}
+              />
+              {isImageStudioMode ? (
+                <div className="relative w-9 h-9 rounded-lg bg-gradient-to-br from-amber-300/25 to-amber-600/25 border border-amber-300/40 flex items-center justify-center shadow-md">
+                  <Palette className="w-4 h-4 text-amber-200" />
+                </div>
+              ) : (
+                <img
+                  src="/app-icon.png"
+                  alt="StoryChat"
+                  draggable={false}
+                  className="relative w-9 h-9 rounded-lg object-cover border border-amber-200/25 shadow-md"
+                />
+              )}
+            </div>
+
+            {/* Active Workspace Title */}
+            <div className="min-w-0 flex-1">
+              <div
+                className={cn(
+                  "font-serif text-[15px] font-semibold tracking-tight leading-tight bg-clip-text text-transparent truncate",
+                  isImageStudioMode
+                    ? "bg-gradient-to-r from-amber-100 via-amber-200 to-amber-400"
+                    : "bg-gradient-to-r from-[#FFFDF7] via-[#F4E6C8] to-[#D4B883]"
+                )}
+              >
+                {isImageStudioMode ? "Image Studio" : "StoryChat"}
+              </div>
+              <div className="text-[10px] text-zinc-400 mt-0.5 truncate">
+                {isImageStudioMode ? "이미지 · 모션 스튜디오" : "인터랙티브 스토리"}
+              </div>
+            </div>
+
+            <ChevronsUpDown className="w-3.5 h-3.5 text-zinc-400 group-hover:text-amber-200 transition shrink-0" />
+          </button>
+
+          {/* Dropdown Menu */}
+          {switcherOpen && (
+            <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 rounded-xl bg-[#16161B]/98 backdrop-blur-xl border border-white/[0.12] shadow-[0_16px_48px_rgba(0,0,0,0.7)] p-1.5 space-y-1">
+              <div className="px-2 py-1 text-[10px] font-medium tracking-wider uppercase text-zinc-500">
+                워크스페이스 전환
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenStoryChat();
+                  setSwitcherOpen(false);
+                }}
+                className={cn(
+                  "w-full flex items-center gap-2.5 px-2 py-2 rounded-lg text-left transition cursor-pointer",
+                  !isImageStudioMode
+                    ? "bg-white/[0.09] text-white"
+                    : "text-zinc-300 hover:bg-white/[0.05] hover:text-white"
+                )}
+              >
+                <img
+                  src="/app-icon.png"
+                  alt="StoryChat"
+                  draggable={false}
+                  className="w-7 h-7 rounded-md object-cover border border-amber-200/20 shrink-0"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-semibold leading-tight flex items-center gap-1.5">
+                    <span>StoryChat</span>
+                    <span className="text-[10px] font-normal text-zinc-500 tabular-nums">
+                      {books.length}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] text-zinc-400 truncate mt-0.5">
+                    AI 스토리 대화 · 서재 · 작품 엮기
+                  </div>
+                </div>
+                {!isImageStudioMode && (
+                  <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenImageStudio();
+                  setSwitcherOpen(false);
+                }}
+                className={cn(
+                  "w-full flex items-center gap-2.5 px-2 py-2 rounded-lg text-left transition cursor-pointer",
+                  isImageStudioMode
+                    ? "bg-amber-400/12 text-amber-100"
+                    : "text-zinc-300 hover:bg-white/[0.05] hover:text-white"
+                )}
+              >
+                <div className="w-7 h-7 rounded-md bg-amber-400/15 border border-amber-300/30 flex items-center justify-center shrink-0">
+                  <Palette className="w-3.5 h-3.5 text-amber-300" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-semibold leading-tight flex items-center gap-1.5">
+                    <span>Image Studio</span>
+                    {studioImageCount > 0 && (
+                      <span className="text-[10px] font-normal text-zinc-400 tabular-nums">
+                        {studioImageCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] text-zinc-400 truncate mt-0.5">
+                    자유 이미지 생성 · 움직이는 모션
+                  </div>
+                </div>
+                {isImageStudioMode && (
+                  <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                )}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* New Book Primary Action */}
+        <Button onClick={onNewBook} className="w-full h-9 text-[12.5px]">
           <Plus className="w-4 h-4 stroke-[2.2]" />
           <span>새 책 만들기</span>
-        </Button>
-
-        <Button
-          variant={isImageStudioMode ? "amber" : "outline"}
-          size="sm"
-          onClick={onOpenImageStudio}
-          className="w-full justify-between px-3 text-[12.5px]"
-        >
-          <span className="flex items-center gap-1.5">
-            <Palette className="w-3.5 h-3.5 text-amber-300" />
-            <span>이미지 스튜디오</span>
-          </span>
-          {studioImageCount > 0 && (
-            <Badge variant={isImageStudioMode ? "amber" : "secondary"}>
-              {studioImageCount}
-            </Badge>
-          )}
         </Button>
       </div>
 

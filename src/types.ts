@@ -9,6 +9,7 @@ export interface Book {
   narratorTone: string;
   autoImage: boolean;
   isAdult: boolean;
+  playerGender: CharacterGender;
   imageProvider: string | null;
   imageModel: string | null;
   loraName: string | null;
@@ -19,6 +20,7 @@ export interface Book {
   agyModel: string | null;
   coverImageId: string | null;
   coverImagePath: string | null;
+  storyMemory: string;
   messageCount: number;
   imageCount: number;
   workCount: number;
@@ -36,6 +38,7 @@ export interface CreateBookInput {
   narratorTone?: string;
   autoImage?: boolean;
   isAdult?: boolean;
+  playerGender?: CharacterGender;
   imageProvider?: string;
   imageModel?: string;
   loraName?: string;
@@ -56,6 +59,7 @@ export interface UpdateBookInput {
   narratorTone?: string;
   autoImage?: boolean;
   isAdult?: boolean;
+  playerGender?: CharacterGender;
   imageProvider?: string;
   imageModel?: string;
   loraName?: string;
@@ -116,12 +120,21 @@ export interface AppSettings {
   agyPath: string;
   defaultModel: string;
   defaultEffort: string;
+  playerGender: CharacterGender;
   dataDir: string;
-  chatProvider: "agy" | "openai_compat" | string;
+  chatProvider: "agy" | "embedded" | "openai_compat" | string;
   llmBaseUrl: string;
   llmApiKey: string;
   llmModel: string;
   llmTemperature: number;
+  embeddedChatModel: string;
+  embeddedLlmGpu: boolean;
+  geminiSupportEnabled: boolean;
+  llmModelsDir: string;
+  imagePromptProvider: "same" | "embedded" | "openai_compat" | string;
+  imagePromptBaseUrl: string;
+  imagePromptApiKey: string;
+  imagePromptModel: string;
   imageProvider: "agy" | "comfyui" | string;
   comfyuiUrl: string;
   comfyuiCheckpoint: string;
@@ -132,17 +145,29 @@ export interface AppSettings {
   comfyuiSteps: number;
   comfyuiCfg: number;
   comfyuiNegativePrompt: string;
+  setupCompleted: boolean;
+  blurMedia: boolean;
+  useImageBackground: boolean;
 }
 
 export interface SaveSettingsInput {
   agyPath: string;
   defaultModel: string;
   defaultEffort: string;
-  chatProvider: "agy" | "openai_compat";
+  playerGender: CharacterGender;
+  chatProvider: "agy" | "embedded" | "openai_compat";
   llmBaseUrl: string;
   llmApiKey: string;
   llmModel: string;
   llmTemperature: number;
+  embeddedChatModel?: string;
+  embeddedLlmGpu?: boolean;
+  geminiSupportEnabled?: boolean;
+  llmModelsDir?: string;
+  imagePromptProvider: "same" | "embedded" | "openai_compat";
+  imagePromptBaseUrl: string;
+  imagePromptApiKey: string;
+  imagePromptModel: string;
   imageProvider: "agy" | "comfyui";
   comfyuiUrl: string;
   comfyuiCheckpoint: string;
@@ -153,6 +178,9 @@ export interface SaveSettingsInput {
   comfyuiSteps: number;
   comfyuiCfg: number;
   comfyuiNegativePrompt: string;
+  setupCompleted?: boolean;
+  blurMedia?: boolean;
+  useImageBackground?: boolean;
 }
 
 export interface ComfyUiStatus {
@@ -216,6 +244,90 @@ export interface LocalArtEngineStatus {
   message: string;
 }
 
+export interface EmbeddedPromptEngineStatus {
+  installed: boolean;
+  running: boolean;
+  gpuSupported: boolean;
+  activeModelFile: string;
+  modelName: string;
+  installedModels: string[];
+  installDir: string;
+  message: string;
+}
+
+export interface MessageChoicesUpdatedPayload {
+  bookId: string;
+  messageId: string;
+  choices: string[];
+}
+
+export interface CuratedLocalChatModel {
+  id: string;
+  name: string;
+  fileName: string;
+  badge: string;
+  sizeLabel: string;
+  summary: string;
+  downloadUrl: string;
+  recommended?: boolean;
+  helperOnly?: boolean;
+}
+
+export const CURATED_LOCAL_CHAT_MODELS: CuratedLocalChatModel[] = [
+  {
+    id: "qwen3-30b-a3b-abliterated",
+    name: "Qwen3 30B-A3B 무검열 (MoE)",
+    fileName: "Qwen3-30B-A3B-abliterated.Q3_K_M.gguf",
+    badge: "최강 지능 · 30B급 고속",
+    sizeLabel: "13.7 GB",
+    summary: "30B 대형 지능인데 MoE 구조로 토큰당 3B만 연산! 32GB RAM에서 빠르고 무검열 퀄리티 최상.",
+    downloadUrl:
+      "https://huggingface.co/mradermacher/Qwen3-30B-A3B-abliterated-GGUF/resolve/main/Qwen3-30B-A3B-abliterated.Q3_K_M.gguf",
+    recommended: true,
+  },
+  {
+    id: "gemma3-12b-abliterated",
+    name: "Gemma 3 12B 무검열",
+    fileName: "gemma-3-12b-it-abliterated.q4_k_m.gguf",
+    badge: "추천 · 문장력 최상",
+    sizeLabel: "6.8 GB",
+    summary: "최신 Gemma 3 12B 완전 무검열 버전. 한국어 로맨스·감정 묘사가 매우 자연스럽고 용량도 적당해요.",
+    downloadUrl:
+      "https://huggingface.co/mlabonne/gemma-3-12b-it-abliterated-GGUF/resolve/main/gemma-3-12b-it-abliterated.q4_k_m.gguf",
+    recommended: true,
+  },
+  {
+    id: "qwen3-14b-abliterated",
+    name: "Qwen3 14B 무검열",
+    fileName: "mlabonne_Qwen3-14B-abliterated-Q4_K_M.gguf",
+    badge: "14B 고지능 · 무검열",
+    sizeLabel: "8.4 GB",
+    summary: "14B 밀집 모델 + 정밀 양자화. 복잡한 세계관 설정 유지와 입체적인 대화 전개에 강해요.",
+    downloadUrl:
+      "https://huggingface.co/bartowski/mlabonne_Qwen3-14B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-14B-abliterated-Q4_K_M.gguf",
+  },
+  {
+    id: "gemma2-9b-abliterated",
+    name: "Gemma 2 9B 무검열",
+    fileName: "gemma-2-9b-it-abliterated-Q4_K_M.gguf",
+    badge: "가벼운 9B · 무검열",
+    sizeLabel: "5.4 GB",
+    summary: "용량을 아끼면서 빠르게 돌리고 싶을 때 좋은 9B 무검열 모델이에요.",
+    downloadUrl:
+      "https://huggingface.co/bartowski/gemma-2-9b-it-abliterated-GGUF/resolve/main/gemma-2-9b-it-abliterated-Q4_K_M.gguf",
+  },
+  {
+    id: "exaone-35-78b",
+    name: "LG EXAONE 3.5 7.8B",
+    fileName: "EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf",
+    badge: "한국어 특화 · 경량",
+    sizeLabel: "4.4 GB",
+    summary: "LG AI연구원 한국어 특화 모델. 가벼운 용량으로 자연스러운 일상·로맨스 말투를 내줘요.",
+    downloadUrl:
+      "https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct-GGUF/resolve/main/EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf",
+  },
+];
+
 export interface ModelDownloadProgressPayload {
   modelId: string;
   fileName: string;
@@ -257,6 +369,27 @@ export interface GenerateStudioImageInput {
   cfg?: number;
 }
 
+export type MotionEngineId = "ltxv_fast" | "wan22_quality";
+
+export interface AnimateImageInput {
+  sourceType: "library" | "studio";
+  sourceId: string;
+  motionPrompt?: string;
+  engine?: MotionEngineId;
+  durationSecs?: number;
+}
+
+export interface AnimateImageResult {
+  sourceType: "library" | "studio";
+  libraryImage: LibraryImage | null;
+  studioImage: StudioImage | null;
+}
+
+export function isAnimatedImagePath(filePath: string | null | undefined): boolean {
+  if (!filePath) return false;
+  return /\.(webp|gif)$/i.test(filePath.trim());
+}
+
 export type CharacterGender = "" | "female" | "male" | "other";
 
 export interface CharacterProfile {
@@ -268,6 +401,7 @@ export interface CharacterProfile {
   visualDesign: string;
   seed: number;
   lockDesign: boolean;
+  isProtagonist: boolean;
   avatarImagePath: string | null;
   createdAt: string;
   updatedAt: string;
@@ -282,6 +416,7 @@ export interface UpsertCharacterInput {
   visualDesign?: string;
   seed?: number;
   lockDesign?: boolean;
+  isProtagonist?: boolean;
 }
 
 export type ImageModelCategory = "basic" | "photo" | "anime" | "semi";
@@ -573,29 +708,30 @@ export const BOOK_PRESETS: BookPreset[] = [
 ];
 
 export const GENERAL_CATEGORIES: string[] = [
-  "로맨스",
-  "로맨스 판타지",
-  "판타지",
-  "현대 판타지",
-  "무협",
-  "미스터리 · 추리",
-  "스릴러 · 호러",
-  "SF · 사이버펑크",
+  "일상 · 힐링",
+  "현대 로맨스",
+  "캠퍼스 · 청춘",
+  "오피스 · 직장",
+  "여행 · 우연한 만남",
   "현대 드라마",
-  "시대극 · 사극",
+  "로맨스 판타지",
+  "판타지 · 모험",
+  "미스터리 · 추리",
+  "SF · 사이버펑크",
+  "무협 · 사극",
 ];
 
 export const ADULT_CATEGORIES: string[] = [
+  "현실 19+ 로맨스",
+  "오피스 · 사내 비밀연애",
+  "동거 · 이웃집 로맨스",
+  "캠퍼스 · 선후배",
+  "여행지 · 우연한 밤",
   "성인 로맨스",
   "다크 로맨스 · 집착",
   "19+ 로맨스 판타지",
-  "피폐 판타지",
   "느와르 · 범죄",
-  "궁정 스캔들",
-  "심리 스릴러",
-  "블러드 · 호러",
-  "오컬트 · 퇴마",
-  "하드보일드 SF",
+  "피폐 판타지 · 오컬트",
 ];
 
 export type ArtStyleCategory = "free" | "photo" | "anime" | "painting" | "genre";

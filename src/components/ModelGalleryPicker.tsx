@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api } from "../api";
+import { downloadStore, useBackgroundDownloads } from "@/lib/downloadStore";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import {
@@ -96,16 +97,38 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
   compact = false,
   narrow = false,
 }) => {
+  const backgroundTasks = useBackgroundDownloads();
+  const activeModelTask = backgroundTasks.find(
+    (t) => t.kind === "model" && t.status === "running"
+  );
+  const activeArtEngineTask = backgroundTasks.find(
+    (t) => t.kind === "art-engine" && t.status === "running"
+  );
+
   const [engineStatus, setEngineStatus] = useState<LocalArtEngineStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [startingEngine, setStartingEngine] = useState(false);
-  const [installingEngine, setInstallingEngine] = useState(false);
+  const [installingEngineLocal, setInstallingEngineLocal] = useState(false);
   const [engineProgress, setEngineProgress] =
     useState<EngineInstallProgressPayload | null>(null);
 
-  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
-  const [downloadProgress, setDownloadProgress] =
+  const [downloadingModelIdLocal, setDownloadingModelIdLocal] = useState<string | null>(null);
+  const [downloadProgressLocal, setDownloadProgressLocal] =
     useState<ModelDownloadProgressPayload | null>(null);
+
+  const installingEngine = installingEngineLocal || Boolean(activeArtEngineTask);
+  const downloadingModelId = downloadingModelIdLocal || activeModelTask?.modelId || null;
+  const downloadProgress: ModelDownloadProgressPayload | null = activeModelTask
+    ? {
+        modelId: activeModelTask.modelId || "",
+        fileName: activeModelTask.title,
+        status: "downloading",
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: activeModelTask.percent ?? 0,
+        detail: activeModelTask.detail,
+      }
+    : downloadProgressLocal;
 
   const [showLinkInstaller, setShowLinkInstaller] = useState(false);
   const [modelCategory, setModelCategory] = useState<"all" | ImageModelCategory>("all");
@@ -153,12 +176,12 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
 
     void api
       .onModelDownloadProgress((p) => {
-        setDownloadProgress(p);
+        setDownloadProgressLocal(p);
         if (p.status === "done") {
-          setDownloadingModelId(null);
+          setDownloadingModelIdLocal(null);
           void refreshStatus();
         } else if (p.status === "error") {
-          setDownloadingModelId(null);
+          setDownloadingModelIdLocal(null);
           setNotice(p.detail);
         }
       })
@@ -170,7 +193,7 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
       .onEngineInstallProgress((p) => {
         setEngineProgress(p);
         if (p.status === "done") {
-          setInstallingEngine(false);
+          setInstallingEngineLocal(false);
           void refreshStatus();
         }
       })
@@ -240,23 +263,49 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
   };
 
   const handleInstallEngine = async () => {
-    setInstallingEngine(true);
+    setInstallingEngineLocal(true);
     setNotice(null);
+    downloadStore.upsert({
+      id: "art-engine",
+      kind: "art-engine",
+      title: "로컬 화풍 도우미",
+      detail: "설치를 준비하는 중이에요... (창을 닫아도 계속 진행돼요)",
+      percent: null,
+      status: "running",
+    });
     try {
       const st = await api.installLocalArtEngine();
       setEngineStatus(st);
     } catch (e) {
-      setNotice(typeof e === "string" ? e : "자동 설치 중 문제가 생겼어요.");
+      const msg = typeof e === "string" ? e : "자동 설치 중 문제가 생겼어요.";
+      setNotice(msg);
+      downloadStore.upsert({
+        id: "art-engine",
+        kind: "art-engine",
+        title: "로컬 화풍 도우미",
+        detail: msg,
+        percent: null,
+        status: "error",
+      });
     } finally {
-      setInstallingEngine(false);
+      setInstallingEngineLocal(false);
     }
   };
 
   const handleDirectDownload = async (model: CuratedImageModel) => {
     if (!model.directDownloadUrl || !model.fileName || downloadingModelId) return;
-    setDownloadingModelId(model.id);
+    setDownloadingModelIdLocal(model.id);
     setNotice(null);
-    setDownloadProgress({
+    downloadStore.upsert({
+      id: `model:${model.id}`,
+      kind: "model",
+      modelId: model.id,
+      title: model.name,
+      detail: "화풍 파일을 내려받기 시작했어요... (창을 닫아도 계속 진행돼요)",
+      percent: 0,
+      status: "running",
+    });
+    setDownloadProgressLocal({
       modelId: model.id,
       fileName: model.fileName,
       status: "downloading",
@@ -274,17 +323,36 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
       await refreshStatus();
       onSelect("comfyui", savedName);
     } catch (e) {
-      setNotice(typeof e === "string" ? e : "화풍 설치 중 문제가 생겼어요.");
+      const msg = typeof e === "string" ? e : "화풍 설치 중 문제가 생겼어요.";
+      setNotice(msg);
+      downloadStore.upsert({
+        id: `model:${model.id}`,
+        kind: "model",
+        modelId: model.id,
+        title: model.name,
+        detail: msg,
+        percent: null,
+        status: "error",
+      });
     } finally {
-      setDownloadingModelId(null);
+      setDownloadingModelIdLocal(null);
     }
   };
 
   const handleLinkInstall = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!linkUrl.trim() || downloadingModelId) return;
-    setDownloadingModelId("custom-link");
+    setDownloadingModelIdLocal("custom-link");
     setNotice(null);
+    downloadStore.upsert({
+      id: "model:custom-link",
+      kind: "model",
+      modelId: "custom-link",
+      title: linkFileName.trim() || "링크 화풍 모델",
+      detail: "링크에서 모델을 내려받는 중이에요... (창을 닫아도 계속 진행돼요)",
+      percent: 0,
+      status: "running",
+    });
     try {
       const savedName = await api.downloadComfyuiModel({
         modelId: "custom-link",
@@ -298,9 +366,19 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
       setLinkFileName("");
       setShowLinkInstaller(false);
     } catch (e) {
-      setNotice(typeof e === "string" ? e : "링크에서 화풍을 내려받지 못했어요.");
+      const msg = typeof e === "string" ? e : "링크에서 화풍을 내려받지 못했어요.";
+      setNotice(msg);
+      downloadStore.upsert({
+        id: "model:custom-link",
+        kind: "model",
+        modelId: "custom-link",
+        title: linkFileName.trim() || "링크 화풍 모델",
+        detail: msg,
+        percent: null,
+        status: "error",
+      });
     } finally {
-      setDownloadingModelId(null);
+      setDownloadingModelIdLocal(null);
     }
   };
 

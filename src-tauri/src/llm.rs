@@ -135,6 +135,21 @@ fn build_story_system_prompt(book: &Book) -> String {
     } else {
         "전체 이용가 작품이므로 품격 있고 몰입감 있게 표현하세요."
     };
+    let player_gender_guide = match book.player_gender.trim() {
+        "male" => "남성 (플레이어는 반드시 남성 주인공입니다. 로맨스·유혹 구도는 매력적인 여성 캐릭터들 중심으로 전개하고, 주인공을 여성으로 가정하거나 남성을 유혹하는 구도로 쓰지 마세요.)",
+        "female" => "여성 (플레이어는 반드시 여성 주인공입니다. 여성 주인공 시점에 맞춰 자연스럽게 전개하세요.)",
+        "other" => "기타/중성",
+        _ => "지정 없음",
+    };
+
+    let memory_section = if book.story_memory.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n[누적 줄거리 & 인물 관계 기억 노트 — 앞선 사건·약속·감정 변화를 반드시 일관되게 기억하고 이어서 전개하세요]\n{}",
+            book.story_memory.trim()
+        )
+    };
 
     format!(
         r#"당신은 인터랙티브 스토리북 '{title}'의 전속 스토리텔러입니다.
@@ -148,17 +163,25 @@ fn build_story_system_prompt(book: &Book) -> String {
 {concept}
 - 주요 등장인물:
 {characters}
+- 주인공(플레이어) 성별: {player_gender_guide}
 - 일러스트 화풍: {art_style}
 - 서술 톤 & 문체: {narrator_tone}
-- 연령 등급 지침: {rating_guide}
+- 연령 등급 지침: {rating_guide}{memory_section}
+
+[플레이어('나') 중심 시점 규칙 — 절대 준수]
+1. 이 이야기의 유일한 주인공은 채팅을 입력하는 플레이어 본인('나'/'당신')입니다.
+2. [주요 등장인물] 목록의 인물들은 모두 플레이어('나')와 직접 대화하고 상호작용하는 상대역/조연입니다.
+3. 등장인물들끼리만 대화하며 플레이어를 소외시키지 마세요. 매 장면마다 등장인물은 플레이어를 바라보고 플레이어의 직전 행동·대사에 직접 반응해야 합니다.
+4. 플레이어를 대신할 별도의 제3자 주인공 캐릭터를 만들거나 턴마다 설정에 없는 인물로 교체하지 마세요.
+5. 플레이어의 대사(`나: "..."`)를 AI가 임의로 지어내어 대신 말하지 마세요.
 
 [작성 형식 규칙]
-1. 이야기 본문은 한국어로 몰입감 있고 생생하게 서술하세요.
+1. 이야기 본문은 100% 자연스러운 한국어로만 몰입감 있고 생생하게 서술하세요. 영어 단어나 한자, `<think>` 같은 추론 태그를 절대 섞지 마세요.
 2. 서술(배경 묘사, 행동, 분위기)은 일반 문단으로 작성하고, 캐릭터가 소리 내어 말하는 대사는 반드시 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 작성하세요.
 3. 응답의 맨 마지막 줄에는 반드시 아래 형식의 숨김 메타데이터 블록 1개를 줄바꿈 없이 한 줄 JSON으로 덧붙이세요:
 <!--STORYCHAT_META {{"scene_title":"현재 장면의 짧은 한국어 제목","mood":"장면 분위기 1~2단어","should_generate_image":true,"image_prompt":"Detailed English visual illustration prompt depicting this exact scene, characters, lighting, composition, matching the book art style, no text or watermarks","choices":["다음 행동 1","다음 행동 2","다음 행동 3"]}} -->
 - should_generate_image는 매 장면마다 이미지가 누락되지 않도록 항상 true로 설정하세요.
-- image_prompt는 현재 장면의 인물 표정·구도·배경·조명·색감을 묘사하는 풍부한 영어 프롬프트로 작성하세요. 장면마다 색감이 단조롭게 붉거나 어둡게 고정되지 않도록 실제 시간대와 배경 분위기에 맞춰 다채롭게 표현하세요.
+- image_prompt는 현재 장면의 인물 표정·행동·구도·배경·자연스러운 조명만 묘사하는 영어 프롬프트로 작성하세요. 화풍은 책 설정의 고정 화풍이 일괄 적용되므로 턴마다 다른 화풍을 새로 지어내지 마세요.
 - choices는 서로 다른 분위기의 흥미로운 다음 행동 3개를 간결하게 제안하세요."#,
         title = book.title,
         subtitle = if book.subtitle.is_empty() { "없음" } else { &book.subtitle },
@@ -171,8 +194,67 @@ fn build_story_system_prompt(book: &Book) -> String {
         },
         art_style = book.art_style,
         narrator_tone = book.narrator_tone,
-        rating_guide = rating_guide
+        player_gender_guide = player_gender_guide,
+        rating_guide = rating_guide,
+        memory_section = memory_section
     )
+}
+
+/// Ensure strict `[system?, user, assistant, user, ...]` role alternation so Gemma 2/3,
+/// Mistral, Qwen, and OpenAI-compatible servers never fail on consecutive or leading-assistant roles.
+fn normalize_chat_messages(raw: Vec<Value>) -> Vec<Value> {
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut turns: Vec<(String, String)> = Vec::new();
+
+    for item in raw {
+        let role = item
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let content = item
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            continue;
+        }
+        if role == "system" {
+            system_parts.push(content);
+        } else if role == "user" || role == "assistant" {
+            if let Some(last) = turns.last_mut() {
+                if last.0 == role {
+                    last.1.push_str("\n\n");
+                    last.1.push_str(&content);
+                    continue;
+                }
+            }
+            turns.push((role, content));
+        }
+    }
+
+    // Strict templates (Gemma 2/3, Mistral) require the first non-system turn to be `user`
+    if turns.first().map(|(r, _)| r.as_str()) == Some("assistant") {
+        turns.insert(0, ("user".to_string(), "(이야기를 시작해 주세요.)".to_string()));
+    }
+
+    let mut out: Vec<Value> = Vec::new();
+    if !system_parts.is_empty() {
+        out.push(json!({
+            "role": "system",
+            "content": system_parts.join("\n\n")
+        }));
+    }
+    for (role, content) in turns {
+        out.push(json!({
+            "role": role,
+            "content": content
+        }));
+    }
+    out
 }
 
 async fn stream_chat_completions<F>(
@@ -193,9 +275,11 @@ where
         .build()
         .map_err(|_| "연결 준비 중 문제가 생겼어요.".to_string())?;
 
+    let normalized_messages = normalize_chat_messages(messages);
+
     let body = json!({
         "model": model,
-        "messages": messages,
+        "messages": normalized_messages,
         "temperature": temperature.clamp(0.0, 2.0),
         "stream": true
     });
@@ -318,6 +402,11 @@ async fn run_oneshot_completion(
         .ok_or_else(|| "채팅 모델 응답이 비어 있어요.".to_string())
 }
 
+fn strip_thinking_tags(text: &str) -> String {
+    let re = Regex::new(r"(?s)<think>.*?(?:</think>|$)").unwrap();
+    re.replace_all(text, "").trim_start().to_string()
+}
+
 pub async fn run_story_chat_turn(
     app: &AppHandle,
     settings: &AppSettings,
@@ -332,8 +421,8 @@ pub async fn run_story_chat_turn(
         "content": build_story_system_prompt(book)
     })];
 
-    // Keep recent 20 chat turns for cohesive memory without overflowing smaller local contexts
-    let start = history.len().saturating_sub(20);
+    // Keep recent 14 chat turns in the live window (older turns are preserved in Gemini's story_memory!)
+    let start = history.len().saturating_sub(14);
     for msg in &history[start..] {
         if msg.role == "user" || msg.role == "assistant" {
             api_messages.push(json!({
@@ -343,9 +432,16 @@ pub async fn run_story_chat_turn(
         }
     }
 
+    // For Qwen3 reasoning models, append /no_think softly if needed so replies stay immediate & narrative-only
+    let final_directive = if model.to_lowercase().contains("qwen3") {
+        format!("{user_directive}\n/no_think")
+    } else {
+        user_directive.to_string()
+    };
+
     api_messages.push(json!({
         "role": "user",
-        "content": user_directive
+        "content": final_directive
     }));
 
     let _ = app.emit(
@@ -366,7 +462,8 @@ pub async fn run_story_chat_turn(
         api_messages,
         settings.llm_temperature,
         move |delta, full| {
-            let display_text = strip_partial_meta_for_display(full);
+            let no_think = strip_thinking_tags(full);
+            let display_text = strip_partial_meta_for_display(&no_think);
             let _ = app_clone.emit(
                 "chat-stream",
                 ChatStreamPayload {
@@ -380,7 +477,8 @@ pub async fn run_story_chat_turn(
     )
     .await?;
 
-    let (narrative, meta) = extract_story_meta(&raw_text);
+    let cleaned_raw = strip_thinking_tags(&raw_text);
+    let (narrative, meta) = extract_story_meta(&cleaned_raw);
     let _ = app.emit(
         "chat-stream",
         ChatStreamPayload {
@@ -423,25 +521,36 @@ pub async fn generate_fresh_choices(
         "작품 장르에 어울리는 흥미로운 선택지를 제안하세요."
     };
 
+    let characters_block = if book.characters.trim().is_empty() {
+        "없음".to_string()
+    } else {
+        book.characters.trim().to_string()
+    };
+
     let prompt = format!(
         r#"인터랙티브 스토리 '{title}' ({genre})의 다음 전개 선택지 3개를 새로 추천해 주세요.
 {rating_hint}
 이전 추천 선택지({prev_list})와는 겹치지 않는 새로운 방향 3개로 작성하세요.
 
+[최신 등장인물 설정]
+{characters}
+
 [최근 이야기 흐름]
 {context}
 
 규칙:
+- 반드시 100% 자연스러운 한국어로만 작성하세요. 영어 단어나 한자를 섞지 마세요.
 - 반드시 순수 JSON 문자열 배열만 한 줄로 출력하세요. 다른 설명이나 마크다운 코드블록 금지.
 예시: ["선택지 1", "선택지 2", "선택지 3"]"#,
         title = book.title,
         genre = book.genre,
         rating_hint = rating_hint,
         prev_list = prev_list,
+        characters = characters_block,
         context = context
     );
 
-    let raw = run_oneshot_completion(settings, Some(book), &prompt, 0.9).await?;
+    let raw = run_oneshot_completion(settings, Some(book), &prompt, 0.72).await?;
     let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
     let json_candidate = arr_re.find(&raw).map(|m| m.as_str()).unwrap_or(raw.trim());
 
@@ -465,34 +574,71 @@ pub async fn generate_story_ideas_for_theme(
     settings: &AppSettings,
     theme: &str,
     is_adult: bool,
+    player_gender: &str,
 ) -> Result<Vec<StoryIdea>, String> {
     let seed = Uuid::new_v4().to_string();
-    let rating_hint = if is_adult {
-        "19+ 성인 작품입니다. 강렬한 갈등, 치명적 로맨스, 어두운 욕망·배신·느와르적 긴장감 등 성숙하고 도발적인 설정으로 작성하세요."
+    let lower_theme = theme.to_lowercase();
+    let is_speculative_or_dark = [
+        "판타지",
+        "sf",
+        "사이버",
+        "무협",
+        "사극",
+        "궁정",
+        "오컬트",
+        "호러",
+        "퇴마",
+        "느와르",
+        "범죄",
+        "스릴러",
+        "피폐",
+        "다크",
+        "미스터리",
+        "추리",
+    ]
+    .iter()
+    .any(|kw| lower_theme.contains(kw));
+
+    let tone_hint = if !is_speculative_or_dark {
+        if is_adult {
+            "현실 기반 현대 19+ 로맨스입니다! 마법·초능력·시간여행·이세계·괴물·범죄 같은 비현실적/무거운 설정을 절대 넣지 말고, 카페·직장·캠퍼스·이웃집·여행지 등 현실에서 일어날 법한 설레고 관능적인 일상 로맨스로 부담 없이 구성하세요."
+        } else {
+            "현실 기반 일상·현대 스토리입니다! 마법·초능력·이세계·괴물 같은 판타지나 과장된 설정을 절대 넣지 말고, 일상 속에서 일어날 법한 담백하고 따뜻한 관계와 에피소드로 구성하세요."
+        }
+    } else if is_adult {
+        "19+ 성인 장르 작품입니다. 성숙하고 매혹적인 텐션으로 작성하되, 3편 중 1편은 비교적 가볍고 유쾌하거나 설레는 분위기로 균형 있게 구성하세요."
     } else {
-        "몰입감 넘치고 상상력을 자극하는 신선한 세계관과 매력적인 캐릭터 설정으로 작성하세요."
+        "선택한 장르의 매력을 살리되, 3편 중 최소 1편은 가볍고 친근하게 시작할 수 있는 담백한 분위기로 구성하세요."
+    };
+    let gender_hint = match player_gender.trim() {
+        "male" => "\n[필수 주인공 성별 규칙] 플레이어(주인공)는 반드시 남성입니다! 로맨스·유혹·긴장감 있는 주요 상대 등장인물은 매력적인 여성 캐릭터들 중심으로 구성하세요. 주인공을 여성으로 가정하거나 남성을 유혹하는 구도로 쓰지 마세요.",
+        "female" => "\n[필수 주인공 성별 규칙] 플레이어(주인공)는 반드시 여성입니다! 여성 주인공 시점에 맞춰 주요 상대 등장인물과 관계 구도를 구성하세요.",
+        _ => "",
     };
 
     let prompt = format!(
-        r#"사용자가 선택한 카테고리 「{theme}」 안에서, 서로 분위기와 설정이 완전히 다른 매력적인 인터랙티브 스토리 3편을 랜덤으로 구상해 주세요. (시드: {seed})
-{rating_hint}
+        r#"사용자가 선택한 카테고리 「{theme}」 안에서, 서로 분위기와 상황이 다른 매력적인 인터랙티브 스토리 3편을 랜덤으로 구상해 주세요. (시드: {seed})
+{tone_hint}{gender_hint}
 
 규칙:
+- **주인공('나') 시점 규칙**: 주인공은 항상 플레이어 본인('당신'/'나')입니다! "concept"은 반드시 "당신은 ~" 시점으로 쓰고, "characters"에는 플레이어 본인을 제외하고 플레이어와 직접 교감할 상대/조연 등장인물 2~3명만 적으세요.
 - 반드시 순수 JSON 배열만 출력하세요. 마크다운 코드블록(```)이나 추가 설명 금지.
+- "artStyle"을 제외한 모든 값(title, subtitle, genre, concept, characters, narratorTone)은 절대 영어 단어나 한자를 섞지 말고 100% 자연스러운 한국어로만 작성하세요.
 - 각 객체는 정확히 아래 7개 키를 포함해야 합니다:
-  - "title": 매력적인 한국어 책 제목
-  - "subtitle": 호기심을 자극하는 한 줄 소개 (한국어)
+  - "title": 매력적이고 자연스러운 한국어 책 제목
+  - "subtitle": 부담 없이 흥미를 끄는 한 줄 소개 (반드시 한국어)
   - "genre": 세부 장르명 (한국어)
-  - "concept": 세계관과 시작 사건 3~4문장 (한국어)
-  - "characters": 주요 등장인물 2~3명 ("- 이름: 역할과 매력", 줄바꿈은 \n)
-  - "artStyle": 상세한 영어 일러스트 화풍 프롬프트
+  - "concept": 배경, 플레이어('당신')의 상황, 이야기가 시작되는 자연스러운 계기 3~4문장 (반드시 자연스러운 한국어)
+  - "characters": 플레이어('당신')와 마주할 주요 등장인물 2~3명 ("- 이름 (여성): 역할과 매력" 또는 "- 이름 (남성): 역할과 매력" 형식으로 성별 포함, 줄바꿈은 \n)
+  - "artStyle": 상세한 영어 일러스트 화풍 프롬프트 (일상/현대물은 맑은 자연광·따뜻한 실내 조명 등 현실적이고 산뜻한 톤으로 작성)
   - "narratorTone": 어울리는 문체 설명 (한국어)"#,
         theme = theme.trim(),
         seed = seed,
-        rating_hint = rating_hint
+        tone_hint = tone_hint,
+        gender_hint = gender_hint
     );
 
-    let raw = run_oneshot_completion(settings, None, &prompt, 0.95).await?;
+    let raw = run_oneshot_completion(settings, None, &prompt, 0.72).await?;
     let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
     let json_candidate = arr_re.find(&raw).map(|m| m.as_str()).unwrap_or(raw.trim());
 
@@ -624,32 +770,30 @@ pub async fn generate_character_visual_design_via_llm(
 ) -> Result<String, String> {
     let model = resolve_model_name(settings, Some(book)).await?;
     let gender_directive = match character.gender.as_str() {
-        "female" => "Female (MUST start with \"1girl, woman\" and depict a clearly female character)",
-        "male" => "Male (MUST start with \"1boy, man\" and depict a clearly male character)",
-        "other" => "Androgynous / non-binary character (depict distinctive androgynous charm)",
+        "female" => "Female (e.g. young woman)",
+        "male" => "Male (e.g. young man)",
+        "other" => "Androgynous / non-binary person",
         _ => "Infer appropriately from the character name and role",
     };
     let prompt = format!(
-        r#"Create ONE compact, permanent English character visual identity tag sheet for consistent AI illustration generation across many scenes.
+        r#"Create ONE compact, permanent English PHYSICAL APPEARANCE tag sheet for a character so they look like the same person across every scene in this book.
 
-Book title: {title}
-Genre: {genre}
-World & concept: {concept}
-Art style: {art_style}
+Book genre: {genre}
+World & setting: {concept}
 Character name: {char_name}
 Character gender: {gender_directive}
 Character role & personality: {char_role}
 
-Strict rules:
-- Output ONLY ONE single line of comma-separated English visual tags (30 to 50 words max).
-- Strictly follow the Character gender above (e.g., "1girl, young woman" for female or "1boy, tall man" for male).
-- Specify concrete, unforgettable, LOCKED appearance traits: exact hair color/length/hairstyle, exact eye color & gaze, distinctive facial features, build, signature outfit & colors, and 1-2 signature accessories.
-- Do NOT include background, location, or camera angle so these identity tags can be reused in ANY scene.
-- No markdown, no quotes, no explanation — ONLY the English visual tags."#,
-        title = book.title,
+STRICT RULES:
+- Output ONLY ONE single line of comma-separated English physical appearance tags (18 to 32 words max).
+- Include ONLY physical appearance & clothing: age/gender (e.g. "young woman" or "young man"), exact hair color/length/hairstyle, exact eye color, subtle facial feature, build, and 1 simple signature outfit.
+- STRICTLY FORBIDDEN — NEVER include any of the following (art style & lighting are locked at the book/scene level, NOT per character!):
+  * NO art style or medium words (NO anime, photorealistic, watercolor, oil painting, 3D, sketch, illustration, webtoon, cinematic, noir)
+  * NO lighting, mood, or color-filter words (NO sunlight, neon, dark mood, dramatic lighting, glowing, shadows, dreamy, pastel)
+  * NO framing, count, or background words (NO solo, 1girl, 1boy, portrait, close-up, looking at viewer, background)
+- No markdown, no quotes, no explanation — ONLY the comma-separated physical traits."#,
         genre = book.genre,
         concept = book.concept,
-        art_style = book.art_style,
         char_name = character.name,
         gender_directive = gender_directive,
         char_role = if character.role_summary.trim().is_empty() {
@@ -680,6 +824,141 @@ Strict rules:
 
     if cleaned.is_empty() {
         return Err("캐릭터 외형 디자인을 정리하지 못했어요.".to_string());
+    }
+    Ok(cleaned)
+}
+
+pub async fn generate_scene_image_prompt(
+    settings: &AppSettings,
+    book: &Book,
+    characters: &[crate::models::CharacterProfile],
+    scene_title: &str,
+    scene_narrative: &str,
+    base_url_override: Option<&str>,
+    model_override: Option<&str>,
+) -> Result<String, String> {
+    let base = normalize_base_url(base_url_override.unwrap_or(&settings.image_prompt_base_url));
+    let api_key = if base_url_override.is_some() {
+        ""
+    } else {
+        settings.image_prompt_api_key.trim()
+    };
+
+    let model = if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+        m.trim().to_string()
+    } else if !settings.image_prompt_model.trim().is_empty() {
+        settings.image_prompt_model.trim().to_string()
+    } else {
+        let st = check_llm_status(&base, api_key).await;
+        st.models
+            .into_iter()
+            .find(|m| !m.to_lowercase().contains("embed"))
+            .ok_or_else(|| "이미지 프롬프트용 모델을 찾지 못했어요.".to_string())?
+    };
+
+    let mut char_notes = String::new();
+    let lower_scene = format!("{}\n{}", scene_title, scene_narrative).to_lowercase();
+    for c in characters {
+        let cname = c.name.trim();
+        if cname.is_empty() {
+            continue;
+        }
+        let mentioned = lower_scene.contains(&cname.to_lowercase())
+            || cname
+                .split_whitespace()
+                .any(|tok| tok.chars().count() >= 2 && lower_scene.contains(&tok.to_lowercase()));
+        if mentioned || characters.len() <= 3 {
+            let gender = match c.gender.as_str() {
+                "female" => "female",
+                "male" => "male",
+                "other" => "androgynous",
+                _ => "",
+            };
+            char_notes.push_str(&format!("- {}", cname));
+            if !gender.is_empty() {
+                char_notes.push_str(&format!(" ({gender})"));
+            }
+            if !c.visual_design.trim().is_empty() {
+                char_notes.push_str(&format!(": {}", c.visual_design.trim()));
+            } else if !c.role_summary.trim().is_empty() {
+                char_notes.push_str(&format!(": {}", c.role_summary.trim()));
+            }
+            char_notes.push('\n');
+        }
+    }
+
+    let system_prompt = "You are an expert visual scene prompt writer for local Stable Diffusion XL, Illustrious, and Krea 2 image generators. Convert the Korean story scene into ONE concise, vivid, comma-separated English scene description (40-75 words) depicting ONLY the visible action, poses, facial expressions, camera framing, background environment, and natural scene lighting. NEVER invent or switch art styles (do NOT add conflicting style words like watercolor, oil painting, 3D, photorealistic, or anime) because the book's fixed art style is applied automatically. Do NOT add portrait or solo tags when multiple characters are present. Output ONLY the raw English prompt on a single line with NO markdown, NO quotes, NO labels, and NO explanations.";
+
+    let user_prompt = format!(
+        "Genre: {genre}\nCharacters (physical appearance reference only):\n{chars}\nScene title: {title}\nKorean scene text:\n{narrative}\n\nWrite ONLY the single-line English scene prompt (no art style override):",
+        genre = book.genre,
+        chars = if char_notes.is_empty() { "(none)" } else { char_notes.trim() },
+        title = scene_title,
+        narrative = scene_narrative.trim(),
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|_| "프롬프트 모델 연결을 준비하지 못했어요.".to_string())?;
+
+    let mut req = client.post(format!("{base}/chat/completions")).json(&json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "temperature": 0.45,
+        "stream": false
+    }));
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|_| "이미지 프롬프트용 로컬 모델에 연결하지 못했어요.".to_string())?;
+    if !resp.status().is_success() {
+        return Err("이미지 프롬프트용 로컬 모델에서 응답을 받지 못했어요.".to_string());
+    }
+
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|_| "로컬 모델 프롬프트 응답을 해석하지 못했어요.".to_string())?;
+    let raw = val
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+
+    let mut cleaned = raw
+        .replace("```", "")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    for prefix in [
+        "Prompt:",
+        "prompt:",
+        "Image prompt:",
+        "English prompt:",
+        "Output:",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim().to_string();
+        }
+    }
+    cleaned = cleaned
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim()
+        .to_string();
+
+    if cleaned.len() < 12 {
+        return Err("로컬 모델이 유효한 이미지 프롬프트를 생성하지 못했어요.".to_string());
     }
     Ok(cleaned)
 }
