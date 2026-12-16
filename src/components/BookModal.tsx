@@ -13,10 +13,13 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
+import { LoraPicker } from "./LoraPicker";
 import {
   ADULT_CATEGORIES,
+  ART_STYLE_CATEGORIES,
   ART_STYLE_PRESETS,
   GENERAL_CATEGORIES,
+  type ArtStyleCategory,
   type Book,
   type CharacterGender,
   type CreateBookInput,
@@ -154,6 +157,7 @@ export const BookModal: React.FC<BookModalProps> = ({
     { name: "", gender: "", role: "" },
   ]);
   const [artStyle, setArtStyle] = useState(ART_STYLE_PRESETS[0].value);
+  const [styleCategory, setStyleCategory] = useState<"all" | ArtStyleCategory>("all");
   const [narratorTone, setNarratorTone] = useState(
     "몰입감 있고 생생한 이야기 문체"
   );
@@ -161,6 +165,8 @@ export const BookModal: React.FC<BookModalProps> = ({
   const [isAdult, setIsAdult] = useState(false);
   const [imageProvider, setImageProvider] = useState<"agy" | "comfyui">("agy");
   const [imageModel, setImageModel] = useState("");
+  const [loraName, setLoraName] = useState("");
+  const [loraStrength, setLoraStrength] = useState(0.75);
   const [chatProvider, setChatProvider] = useState<"" | "agy" | "openai_compat">("");
   const [chatModel, setChatModel] = useState("");
   const [modelAccordion, setModelAccordion] = useState<string>("");
@@ -194,6 +200,8 @@ export const BookModal: React.FC<BookModalProps> = ({
       setIsAdult(editingBook.isAdult);
       setImageProvider(editingBook.imageProvider === "comfyui" ? "comfyui" : "agy");
       setImageModel(editingBook.imageModel || "");
+      setLoraName(editingBook.loraName || "");
+      setLoraStrength(editingBook.loraStrength ?? 0.75);
       setChatProvider(
         editingBook.chatProvider === "openai_compat"
           ? "openai_compat"
@@ -220,6 +228,8 @@ export const BookModal: React.FC<BookModalProps> = ({
       setIsAdult(false);
       setImageProvider("agy");
       setImageModel("");
+      setLoraName("");
+      setLoraStrength(0.75);
       setChatProvider("");
       setChatModel("");
       setModelAccordion("");
@@ -290,12 +300,14 @@ export const BookModal: React.FC<BookModalProps> = ({
           genre: genre.trim() || "판타지",
           concept: concept.trim(),
           characters: serializedCharacters,
-          artStyle: artStyle.trim() || ART_STYLE_PRESETS[0].value,
+          artStyle: artStyle.trim(),
           narratorTone: narratorTone.trim(),
           autoImage,
           isAdult,
           imageProvider,
           imageModel: imageProvider === "comfyui" ? imageModel : "",
+          loraName: imageProvider === "comfyui" ? loraName : "",
+          loraStrength: imageProvider === "comfyui" ? loraStrength : 0.75,
           chatProvider,
           chatModel: chatProvider === "openai_compat" ? chatModel.trim() : "",
         });
@@ -306,7 +318,7 @@ export const BookModal: React.FC<BookModalProps> = ({
           genre: genre.trim() || "판타지",
           concept: concept.trim(),
           characters: serializedCharacters,
-          artStyle: artStyle.trim() || ART_STYLE_PRESETS[0].value,
+          artStyle: artStyle.trim(),
           narratorTone: narratorTone.trim(),
           autoImage,
           isAdult,
@@ -629,19 +641,44 @@ export const BookModal: React.FC<BookModalProps> = ({
 
             {/* Art Style */}
             <div>
-              <label className="text-[12px] font-medium text-zinc-300 flex items-center gap-1.5 mb-1.5">
-                <Palette className="w-3.5 h-3.5 text-amber-300" />
-                <span>삽화 화풍</span>
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <label className="text-[12px] font-medium text-zinc-300 flex items-center gap-1.5">
+                  <Palette className="w-3.5 h-3.5 text-amber-300" />
+                  <span>이미지 화풍</span>
+                </label>
+                <div className="flex flex-wrap gap-1">
+                  {ART_STYLE_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setStyleCategory(cat.id)}
+                      className={cn(
+                        "px-2 py-0.5 rounded text-[10.5px] border transition cursor-pointer",
+                        styleCategory === cat.id
+                          ? "bg-amber-400/15 border-amber-400/45 text-amber-200 font-medium"
+                          : "bg-[#111114] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="flex flex-wrap gap-1.5 mb-2">
-                {ART_STYLE_PRESETS.map((st) => (
+                {ART_STYLE_PRESETS.filter(
+                  (st) =>
+                    styleCategory === "all" ||
+                    st.category === styleCategory ||
+                    st.category === "free"
+                ).map((st) => (
                   <Button
                     key={st.label}
                     size="xs"
                     variant={artStyle === st.value ? "secondary" : "outline"}
                     onClick={() => setArtStyle(st.value)}
                     className={cn(
-                      artStyle === st.value && "bg-white/[0.12] border-white/[0.25] text-white"
+                      artStyle === st.value &&
+                        "bg-amber-400/15 border-amber-400/50 text-amber-100"
                     )}
                   >
                     {st.label}
@@ -652,7 +689,7 @@ export const BookModal: React.FC<BookModalProps> = ({
                 type="text"
                 value={artStyle}
                 onChange={(e) => setArtStyle(e.target.value)}
-                placeholder="원하는 그림체 설명을 자유롭게 입력해 보세요"
+                placeholder="비워두면 선택한 이미지 모델의 고유 화풍으로 자연스럽게 그려져요"
                 className="h-8 text-[12px] text-zinc-300"
               />
             </div>
@@ -680,11 +717,11 @@ export const BookModal: React.FC<BookModalProps> = ({
               <AccordionItem value="models" className="bg-[#111114]">
                 <AccordionTrigger className="px-3.5 py-2.5">
                   <SlidersHorizontal className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                  <span className="font-semibold">세부 설정 · 채팅 모델 & 삽화 모델</span>
+                  <span className="font-semibold">세부 설정 · 채팅 모델 & 이미지 모델</span>
                   <Badge variant="amber" className="ml-1 max-w-[190px] truncate">
                     {imageProvider === "comfyui" && imageModel
                       ? imageModel.replace(/\.(safetensors|ckpt)$/i, "")
-                      : "기본 삽화"}
+                      : "기본 일러스트"}
                   </Badge>
                 </AccordionTrigger>
                 <AccordionContent className="px-3.5 pb-3.5 pt-3 space-y-4">
@@ -730,7 +767,7 @@ export const BookModal: React.FC<BookModalProps> = ({
                   {/* Per-Book Visual Image Model Picker */}
                   <div className="space-y-2 pt-2.5 border-t border-white/[0.06]">
                     <div className="text-[11.5px] font-medium text-zinc-300">
-                      이 책의 삽화 모델
+                      이 책의 이미지 모델
                     </div>
                     <ModelGalleryPicker
                       compact
@@ -741,6 +778,15 @@ export const BookModal: React.FC<BookModalProps> = ({
                         setImageModel(modelFile);
                       }}
                     />
+                    {imageProvider === "comfyui" && (
+                      <LoraPicker
+                        label="이 책의 보조 스타일 (LoRA)"
+                        loraName={loraName}
+                        loraStrength={loraStrength}
+                        onChangeLora={setLoraName}
+                        onChangeStrength={setLoraStrength}
+                      />
+                    )}
                   </div>
                 </AccordionContent>
               </AccordionItem>
@@ -752,7 +798,7 @@ export const BookModal: React.FC<BookModalProps> = ({
                 <div>
                   <div className="text-[12px] font-medium text-zinc-100 flex items-center gap-1.5">
                     <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                    <span>자동 삽화 그리기</span>
+                    <span>자동 이미지 그리기</span>
                   </div>
                   <p className="text-[11px] text-zinc-400 mt-0.5 leading-snug">
                     장면이 바뀔 때 어울리는 그림을 자동으로 그려 보관해요.
@@ -780,7 +826,7 @@ export const BookModal: React.FC<BookModalProps> = ({
                     <span>19+ 성인 콘텐츠</span>
                   </div>
                   <p className="text-[11px] text-zinc-400 mt-0.5 leading-snug">
-                    선정적·자극적인 성인 서사와 과감한 삽화 연출을 허용해요.
+                    선정적·자극적인 성인 서사와 과감한 일러스트 연출을 허용해요.
                   </p>
                 </div>
                 <Switch

@@ -365,7 +365,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
               size="xs"
               variant={useImageBackground ? "secondary" : "ghost"}
               onClick={() => onToggleImageBackground(!useImageBackground)}
-              title="생성된 삽화를 채팅 배경으로 사용"
+              title="생성된 이미지를 채팅 배경으로 사용"
               className={cn(
                 useImageBackground &&
                   "bg-white/[0.14] border-white/[0.24] text-white"
@@ -528,7 +528,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                           className="text-zinc-300 hover:text-white"
                         >
                           <ImagePlus className="w-3 h-3 text-amber-300" />
-                          <span>{attachedImages.length > 0 ? "삽화 다시" : "삽화 그리기"}</span>
+                          <span>{attachedImages.length > 0 ? "이미지 다시" : "이미지 그리기"}</span>
                         </Button>
                         <Button
                           size="xs"
@@ -995,7 +995,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
               <div className="flex items-center justify-between gap-2.5 p-2.5 rounded-lg bg-[#17171B] border border-white/[0.06]">
                 <div className="min-w-0">
                   <div className="text-[12px] font-medium text-zinc-200">
-                    자동 삽화 그리기
+                    자동 이미지 그리기
                   </div>
                   <div className="text-[10px] text-zinc-500">장면 전환 시 자동 생성</div>
                 </div>
@@ -1017,7 +1017,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                   <ImageIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                   <div className="min-w-0">
                     <div className="text-[12px] font-medium text-zinc-200">
-                      삽화를 배경으로 사용
+                      이미지를 배경으로 사용
                     </div>
                     <div className="text-[10px] text-zinc-500">
                       글이 잘 보이도록 어둡게 받쳐줘요
@@ -1061,7 +1061,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                       19+ 성인 콘텐츠
                     </div>
                     <div className="text-[10px] text-zinc-500">
-                      선정적·자극적인 서사와 과감한 삽화
+                      선정적·자극적인 서사와 과감한 일러스트
                     </div>
                   </div>
                 </div>
@@ -1087,7 +1087,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                       이미지 블러 처리
                     </div>
                     <div className="text-[10px] text-zinc-500">
-                      삽화를 흐리게 가려요 (마우스 올리면 표시)
+                      이미지를 흐리게 가려요 (마우스 올리면 표시)
                     </div>
                   </div>
                 </div>
@@ -1123,7 +1123,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 <AccordionTrigger className="px-3.5 py-2.5 hover:bg-white/[0.04] [&[data-state=closed]>svg.accordion-chevron]:rotate-180 [&[data-state=open]>svg.accordion-chevron]:rotate-0">
                   <ImageIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                   <span className="text-[11.5px] font-medium text-zinc-300">
-                    최근 삽화
+                    최근 일러스트
                   </span>
                   <Badge variant="secondary" className="text-[10px] ml-auto mr-1">
                     {images.length}장
@@ -1133,7 +1133,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 <AccordionContent className="px-3.5 pb-3 pt-2 border-t border-white/[0.05]">
                   {images.length === 0 ? (
                     <div className="py-4 px-3 rounded-lg border border-dashed border-white/[0.08] bg-[#141417]/60 text-center text-[11px] text-zinc-500">
-                      장면이 전개되면 삽화가 여기에 모여요.
+                      장면이 전개되면 일러스트가 여기에 모여요.
                     </div>
                   ) : (
                     <div className="grid grid-cols-2 gap-1.5 max-h-[192px] overflow-y-auto pr-0.5">

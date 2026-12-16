@@ -36,12 +36,14 @@ impl Database {
                 genre TEXT NOT NULL DEFAULT '판타지',
                 concept TEXT NOT NULL DEFAULT '',
                 characters TEXT NOT NULL DEFAULT '',
-                art_style TEXT NOT NULL DEFAULT '수채화 일러스트, 따뜻한 조명, 감성적인 화풍',
+                art_style TEXT NOT NULL DEFAULT '',
                 narrator_tone TEXT NOT NULL DEFAULT '몰입감 있고 서정적인 인터랙티브 스토리텔링',
                 auto_image INTEGER NOT NULL DEFAULT 1,
                 is_adult INTEGER NOT NULL DEFAULT 0,
                 image_provider TEXT,
                 image_model TEXT,
+                lora_name TEXT,
+                lora_strength REAL NOT NULL DEFAULT 0.75,
                 chat_provider TEXT,
                 chat_model TEXT,
                 agy_conversation_id TEXT,
@@ -146,6 +148,11 @@ impl Database {
         );
         let _ = conn.execute("ALTER TABLE books ADD COLUMN image_provider TEXT", []);
         let _ = conn.execute("ALTER TABLE books ADD COLUMN image_model TEXT", []);
+        let _ = conn.execute("ALTER TABLE books ADD COLUMN lora_name TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE books ADD COLUMN lora_strength REAL NOT NULL DEFAULT 0.75",
+            [],
+        );
         let _ = conn.execute("ALTER TABLE books ADD COLUMN chat_provider TEXT", []);
         let _ = conn.execute("ALTER TABLE books ADD COLUMN chat_model TEXT", []);
         let _ = conn.execute(
@@ -213,6 +220,10 @@ impl Database {
             image_provider: get_val("image_provider", "agy"),
             comfyui_url: get_val("comfyui_url", "http://127.0.0.1:8188"),
             comfyui_checkpoint: get_val("comfyui_checkpoint", ""),
+            comfyui_lora: get_val("comfyui_lora", ""),
+            comfyui_lora_strength: get_val("comfyui_lora_strength", "0.75")
+                .parse()
+                .unwrap_or(0.75),
             comfyui_width: get_val("comfyui_width", "768").parse().unwrap_or(768),
             comfyui_height: get_val("comfyui_height", "1024").parse().unwrap_or(1024),
             comfyui_steps: get_val("comfyui_steps", "24").parse().unwrap_or(24),
@@ -294,6 +305,24 @@ impl Database {
                     .to_string(),
             ),
             (
+                "comfyui_lora",
+                input
+                    .comfyui_lora
+                    .unwrap_or(current.comfyui_lora)
+                    .trim()
+                    .to_string(),
+            ),
+            (
+                "comfyui_lora_strength",
+                format!(
+                    "{:.2}",
+                    input
+                        .comfyui_lora_strength
+                        .unwrap_or(current.comfyui_lora_strength)
+                        .clamp(0.0, 1.5)
+                ),
+            ),
+            (
                 "comfyui_width",
                 input.comfyui_width.unwrap_or(current.comfyui_width).to_string(),
             ),
@@ -342,7 +371,8 @@ impl Database {
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
                     b.art_style, b.narrator_tone, b.auto_image, b.is_adult,
-                    b.image_provider, b.image_model, b.chat_provider, b.chat_model,
+                    b.image_provider, b.image_model, b.lora_name, b.lora_strength,
+                    b.chat_provider, b.chat_model,
                     b.agy_conversation_id,
                     b.agy_model, b.cover_image_id,
                     (SELECT file_path FROM images WHERE id = b.cover_image_id) AS cover_image_path,
@@ -371,17 +401,19 @@ impl Database {
                     is_adult: row.get::<_, i64>(9)? != 0,
                     image_provider: row.get(10)?,
                     image_model: row.get(11)?,
-                    chat_provider: row.get(12)?,
-                    chat_model: row.get(13)?,
-                    agy_conversation_id: row.get(14)?,
-                    agy_model: row.get(15)?,
-                    cover_image_id: row.get(16)?,
-                    cover_image_path: row.get(17)?,
-                    message_count: row.get(18)?,
-                    image_count: row.get(19)?,
-                    work_count: row.get(20)?,
-                    created_at: row.get(21)?,
-                    updated_at: row.get(22)?,
+                    lora_name: row.get(12)?,
+                    lora_strength: row.get::<_, Option<f64>>(13)?.unwrap_or(0.75),
+                    chat_provider: row.get(14)?,
+                    chat_model: row.get(15)?,
+                    agy_conversation_id: row.get(16)?,
+                    agy_model: row.get(17)?,
+                    cover_image_id: row.get(18)?,
+                    cover_image_path: row.get(19)?,
+                    message_count: row.get(20)?,
+                    image_count: row.get(21)?,
+                    work_count: row.get(22)?,
+                    created_at: row.get(23)?,
+                    updated_at: row.get(24)?,
                 })
             })
             .map_err(|e| format!("Failed to query books: {e}"))?;
@@ -400,7 +432,8 @@ impl Database {
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
                     b.art_style, b.narrator_tone, b.auto_image, b.is_adult,
-                    b.image_provider, b.image_model, b.chat_provider, b.chat_model,
+                    b.image_provider, b.image_model, b.lora_name, b.lora_strength,
+                    b.chat_provider, b.chat_model,
                     b.agy_conversation_id,
                     b.agy_model, b.cover_image_id,
                     (SELECT file_path FROM images WHERE id = b.cover_image_id) AS cover_image_path,
@@ -426,17 +459,19 @@ impl Database {
                         is_adult: row.get::<_, i64>(9)? != 0,
                         image_provider: row.get(10)?,
                         image_model: row.get(11)?,
-                        chat_provider: row.get(12)?,
-                        chat_model: row.get(13)?,
-                        agy_conversation_id: row.get(14)?,
-                        agy_model: row.get(15)?,
-                        cover_image_id: row.get(16)?,
-                        cover_image_path: row.get(17)?,
-                        message_count: row.get(18)?,
-                        image_count: row.get(19)?,
-                        work_count: row.get(20)?,
-                        created_at: row.get(21)?,
-                        updated_at: row.get(22)?,
+                        lora_name: row.get(12)?,
+                        lora_strength: row.get::<_, Option<f64>>(13)?.unwrap_or(0.75),
+                        chat_provider: row.get(14)?,
+                        chat_model: row.get(15)?,
+                        agy_conversation_id: row.get(16)?,
+                        agy_model: row.get(17)?,
+                        cover_image_id: row.get(18)?,
+                        cover_image_path: row.get(19)?,
+                        message_count: row.get(20)?,
+                        image_count: row.get(21)?,
+                        work_count: row.get(22)?,
+                        created_at: row.get(23)?,
+                        updated_at: row.get(24)?,
                     })
                 },
             )
@@ -455,6 +490,8 @@ impl Database {
         let is_adult = if input.is_adult.unwrap_or(false) { 1 } else { 0 };
         let image_provider = input.image_provider.filter(|s| !s.trim().is_empty());
         let image_model = input.image_model.filter(|s| !s.trim().is_empty());
+        let lora_name = input.lora_name.filter(|s| !s.trim().is_empty());
+        let lora_strength = input.lora_strength.unwrap_or(0.75).clamp(0.0, 1.5);
         let chat_provider = input.chat_provider.filter(|s| !s.trim().is_empty());
         let chat_model = input.chat_model.filter(|s| !s.trim().is_empty());
 
@@ -463,9 +500,10 @@ impl Database {
                 "INSERT INTO books (
                     id, title, subtitle, genre, concept, characters,
                     art_style, narrator_tone, auto_image, is_adult,
-                    image_provider, image_model, chat_provider, chat_model,
+                    image_provider, image_model, lora_name, lora_strength,
+                    chat_provider, chat_model,
                     agy_model, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     id,
                     input.title.trim(),
@@ -479,6 +517,8 @@ impl Database {
                     is_adult,
                     image_provider,
                     image_model,
+                    lora_name,
+                    lora_strength,
                     chat_provider,
                     chat_model,
                     input.agy_model.filter(|m| !m.trim().is_empty()),
@@ -531,6 +571,15 @@ impl Database {
             Some(_) => None,
             None => current.image_model,
         };
+        let lora_name = match input.lora_name {
+            Some(l) if !l.trim().is_empty() => Some(l),
+            Some(_) => None,
+            None => current.lora_name,
+        };
+        let lora_strength = input
+            .lora_strength
+            .unwrap_or(current.lora_strength)
+            .clamp(0.0, 1.5);
         let chat_provider = match input.chat_provider {
             Some(p) if !p.trim().is_empty() => Some(p),
             Some(_) => None,
@@ -553,9 +602,10 @@ impl Database {
                 "UPDATE books SET
                     title = ?1, subtitle = ?2, genre = ?3, concept = ?4, characters = ?5,
                     art_style = ?6, narrator_tone = ?7, auto_image = ?8, is_adult = ?9,
-                    image_provider = ?10, image_model = ?11, chat_provider = ?12, chat_model = ?13,
-                    agy_model = ?14, cover_image_id = ?15, updated_at = ?16
-                 WHERE id = ?17",
+                    image_provider = ?10, image_model = ?11, lora_name = ?12, lora_strength = ?13,
+                    chat_provider = ?14, chat_model = ?15,
+                    agy_model = ?16, cover_image_id = ?17, updated_at = ?18
+                 WHERE id = ?19",
                 params![
                     title,
                     subtitle,
@@ -568,6 +618,8 @@ impl Database {
                     is_adult,
                     image_provider,
                     image_model,
+                    lora_name,
+                    lora_strength,
                     chat_provider,
                     chat_model,
                     agy_model,

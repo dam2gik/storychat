@@ -165,4 +165,8 @@ export const api = {
     cb: (payload: EngineInstallProgressPayload) => void
   ): Promise<UnlistenFn> =>
     listen<EngineInstallProgressPayload>("engine-install-progress", (e) => cb(e.payload)),
+  onLocalArtEngineStatus: (
+    cb: (payload: LocalArtEngineStatus) => void
+  ): Promise<UnlistenFn> =>
+    listen<LocalArtEngineStatus>("local-art-engine-status", (e) => cb(e.payload)),
 };

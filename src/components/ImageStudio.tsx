@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toAssetUrl } from "../api";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
+import { LoraPicker } from "./LoraPicker";
 import type { AppSettings, GenerateStudioImageInput, StudioImage } from "../types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -56,11 +57,18 @@ const SIZE_PRESETS = [
 ];
 
 const QUICK_TAG_CHIPS = [
-  { label: "고화질 걸작", tag: "masterpiece, best quality, ultra-detailed" },
-  { label: "2D 웹툰 · 로판", tag: "2d korean manhwa webtoon illustration, sharp lineart" },
-  { label: "시네마틱 조명", tag: "cinematic dramatic rim lighting, atmospheric shadows" },
-  { label: "어두운 다크 판타지", tag: "dark fantasy gothic atmosphere, chiaroscuro lighting" },
-  { label: "감성 수채화", tag: "soft watercolor storybook painting, warm glow" },
+  { label: "자연광 인물 사진", tag: "photorealistic DSLR natural daylight portrait, clean neutral tones, 50mm lens" },
+  { label: "한국 드라마 스틸", tag: "modern Korean drama film still, soft natural light, 35mm cinema lens" },
+  { label: "패션 화보", tag: "high-fashion editorial studio photography, crisp clean lighting, sharp focus" },
+  { label: "35mm 필름 스냅", tag: "candid 35mm analog film photo, airy Fuji tones, subtle grain" },
+  { label: "청량한 2D 애니", tag: "crisp vibrant Japanese anime illustration, clear blue sky, bright sunlight, clean cel shading" },
+  { label: "현대 로맨스 웹툰", tag: "clean modern Korean romance webtoon art, soft pastel daylight, sharp lineart" },
+  { label: "투명 수채화", tag: "airy translucent watercolor and ink illustration, fresh botanical palette" },
+  { label: "파스텔 감성", tag: "dreamy soft pastel illustration, gentle sky blue and lavender tones" },
+  { label: "흑백 망가 펜화", tag: "monochrome black and white manga art, crisp ink hatching, screentones" },
+  { label: "3D 게임 CG", tag: "AAA 3D game render, Unreal Engine 5 shaders, crisp studio rim light" },
+  { label: "사이버펑크 블루", tag: "futuristic cyberpunk concept art, electric cyan and violet rain reflections" },
+  { label: "다크 판타지", tag: "dark fantasy illustration, cold silver moonlight, dramatic composition" },
 ];
 
 export const ImageStudio: React.FC<ImageStudioProps> = ({
@@ -76,6 +84,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
 }) => {
   const [provider, setProvider] = useState<"agy" | "comfyui">("comfyui");
   const [modelName, setModelName] = useState("");
+  const [loraName, setLoraName] = useState("");
+  const [loraStrength, setLoraStrength] = useState(0.75);
   const [prompt, setPrompt] = useState("");
   const [negativePrompt, setNegativePrompt] = useState(
     "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality"
@@ -91,6 +101,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     if (!settings) return;
     setProvider(settings.imageProvider === "comfyui" ? "comfyui" : "agy");
     setModelName(settings.comfyuiCheckpoint || "");
+    setLoraName(settings.comfyuiLora || "");
+    setLoraStrength(settings.comfyuiLoraStrength ?? 0.75);
     setWidth(settings.comfyuiWidth || 768);
     setHeight(settings.comfyuiHeight || 1024);
     setSteps(settings.comfyuiSteps || 24);
@@ -108,6 +120,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       negativePrompt: negativePrompt.trim(),
       provider,
       modelName: provider === "comfyui" ? modelName : undefined,
+      loraName: provider === "comfyui" ? loraName : undefined,
+      loraStrength: provider === "comfyui" && loraName ? loraStrength : undefined,
       width,
       height,
       steps,
@@ -150,7 +164,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       ? modelName
         ? modelName.replace(/\.(safetensors|ckpt)$/i, "")
         : "로컬 화풍 모델 (자동)"
-      : "기본 삽화";
+      : "기본 일러스트";
 
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden bg-[#0F0F11]">
@@ -231,6 +245,15 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
           </div>
 
           {/* Aspect Ratio / Size Presets */}
+          {provider === "comfyui" && (
+            <LoraPicker
+              loraName={loraName}
+              loraStrength={loraStrength}
+              onChangeLora={setLoraName}
+              onChangeStrength={setLoraStrength}
+            />
+          )}
+
           {provider === "comfyui" && (
             <div>
               <label className="block text-[12px] font-medium text-zinc-300 mb-1.5">
@@ -404,7 +427,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                 const url = toAssetUrl(img.filePath);
                 const shortModel = img.modelName
                   ? img.modelName.replace(/\.(safetensors|ckpt)$/i, "")
-                  : "기본 삽화";
+                  : "기본 일러스트";
                 return (
                   <div
                     key={img.id}
@@ -461,7 +484,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                 <span className="truncate">
                   {preview.modelName
                     ? preview.modelName.replace(/\.(safetensors|ckpt)$/i, "")
-                    : "기본 삽화"}
+                    : "기본 일러스트"}
                 </span>
                 <Badge variant="secondary" className="shrink-0 font-normal">
                   {preview.width}×{preview.height}

@@ -149,7 +149,7 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
             )}
           </DialogTitle>
           <DialogDescription>
-            프로필 이미지와 고정 외형을 설정해 두면 이야기 속 삽화에서도 같은 얼굴과 의상으로 일관되게 그려져요.
+            프로필 이미지와 고정 외형을 설정해 두면 이야기 속 일러스트에서도 같은 얼굴과 의상으로 일관되게 그려져요.
           </DialogDescription>
         </DialogHeader>
 
@@ -299,7 +299,7 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
                       캐릭터 외형 디자인 고정
                     </div>
                     <div className="text-[11px] text-zinc-400">
-                      이야기 삽화를 생성할 때마다 머리색·눈동자·의상 특징을 자동으로 유지해요.
+                      이야기 일러스트를 생성할 때마다 머리색·눈동자·의상 특징을 자동으로 유지해요.
                     </div>
                   </div>
                 </div>

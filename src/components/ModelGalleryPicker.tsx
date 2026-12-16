@@ -17,6 +17,7 @@ import {
   CURATED_IMAGE_MODELS,
   type CuratedImageModel,
   type EngineInstallProgressPayload,
+  type ImageModelCategory,
   type LocalArtEngineStatus,
   type ModelDownloadProgressPayload,
 } from "../types";
@@ -46,13 +47,46 @@ function findExactInstalledFile(
 
 function previewForExtraFile(fileName: string): string {
   const lower = fileName.toLowerCase();
+  if (lower.includes("gonzalo") || lower.includes("krea"))
+    return "/model-previews/krea2_editorial.jpg";
+  if (lower.includes("dreamshaper")) return "/model-previews/dreamshaper_3d.jpg";
+  if (lower.includes("blue_pencil") || lower.includes("bluepencil"))
+    return "/model-previews/blue_pencil_pastel.jpg";
+  if (lower.includes("kohaku")) return "/model-previews/kohaku_greenhouse.jpg";
   if (lower.includes("hassaku")) return "/model-previews/hassaku.jpg";
   if (lower.includes("wai")) return "/model-previews/wai_illustrious.jpg";
   if (lower.includes("noob")) return "/model-previews/noobai_dark.jpg";
+  if (lower.includes("realvis") || lower.includes("epicreal") || lower.includes("cyberreal"))
+    return "/model-previews/realvis_portrait.jpg";
   if (lower.includes("juggernaut") || lower.includes("real"))
     return "/model-previews/juggernaut_noir.jpg";
   if (lower.includes("animagine")) return "/model-previews/animagine.jpg";
   return "/model-previews/wai_illustrious.jpg";
+}
+
+function categoryForExtraFile(fileName: string): ImageModelCategory {
+  const lower = fileName.toLowerCase();
+  if (
+    lower.includes("gonzalo") ||
+    lower.includes("krea") ||
+    lower.includes("real") ||
+    lower.includes("juggernaut") ||
+    lower.includes("photo")
+  ) {
+    return "photo";
+  }
+  if (lower.includes("dreamshaper") || lower.includes("3d")) {
+    return "semi";
+  }
+  return "anime";
+}
+
+function tagForExtraFile(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.includes("gonzalo") || lower.includes("krea")) {
+    return "Krea 2 · 차세대 실사";
+  }
+  return "내가 추가한 화풍";
 }
 
 export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
@@ -74,6 +108,7 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
     useState<ModelDownloadProgressPayload | null>(null);
 
   const [showLinkInstaller, setShowLinkInstaller] = useState(false);
+  const [modelCategory, setModelCategory] = useState<"all" | ImageModelCategory>("all");
   const [linkUrl, setLinkUrl] = useState("");
   const [linkFileName, setLinkFileName] = useState("");
   const [linkToken, setLinkToken] = useState("");
@@ -93,11 +128,28 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
 
   useEffect(() => {
     void refreshStatus();
+    const handleFocus = () => {
+      void refreshStatus();
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+    };
   }, [refreshStatus]);
+
+  // While local helper is installed but still booting in background, re-check gently until online
+  useEffect(() => {
+    if (!engineStatus?.installed || engineStatus.running) return;
+    const timer = window.setInterval(() => {
+      void refreshStatus();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [engineStatus?.installed, engineStatus?.running, refreshStatus]);
 
   useEffect(() => {
     let unlistenDl: (() => void) | undefined;
     let unlistenEng: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
 
     void api
       .onModelDownloadProgress((p) => {
@@ -126,9 +178,22 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
         unlistenEng = fn;
       });
 
+    void api
+      .onLocalArtEngineStatus((st) => {
+        setEngineStatus(st);
+        if (st.running) {
+          setStartingEngine(false);
+          setNotice(null);
+        }
+      })
+      .then((fn) => {
+        unlistenStatus = fn;
+      });
+
     return () => {
       unlistenDl?.();
       unlistenEng?.();
+      unlistenStatus?.();
     };
   }, [refreshStatus]);
 
@@ -419,6 +484,31 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
         </div>
       )}
 
+      {/* Category Filter Pills */}
+      <div className="flex flex-wrap items-center gap-1">
+        {(
+          [
+            { id: "all", label: "전체" },
+            { id: "photo", label: "실사 · 사진" },
+            { id: "anime", label: "2D 애니 · 웹툰" },
+            { id: "semi", label: "3D · 세미리얼" },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setModelCategory(tab.id)}
+            className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition cursor-pointer ${
+              modelCategory === tab.id
+                ? "bg-white/[0.12] border-amber-400/50 text-white"
+                : "bg-[#111114] border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.15]"
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
       {/* Visual Art-Style Model Cards Grid */}
       <div
         className={`grid gap-2 ${
@@ -430,7 +520,12 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
         }`}
       >
         {/* User-added installed models shown first alongside Default AI so they're immediately visible */}
-        {extraInstalledFiles.map((fileName) => {
+        {extraInstalledFiles
+          .filter(
+            (fileName) =>
+              modelCategory === "all" || categoryForExtraFile(fileName) === modelCategory
+          )
+          .map((fileName) => {
           const isSelected =
             selectedProvider === "comfyui" &&
             selectedModel.toLowerCase() === fileName.toLowerCase();
@@ -456,7 +551,7 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
 
               <div className="relative z-10 p-2.5 flex items-center justify-between gap-1.5 mb-auto">
                 <span className="px-1.5 py-0.5 rounded bg-black/60 backdrop-blur-sm border border-white/[0.1] text-[9.5px] text-zinc-200 whitespace-nowrap truncate">
-                  내가 추가한 화풍
+                  {tagForExtraFile(fileName)}
                 </span>
                 {isSelected ? (
                   <span className="px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-bold flex items-center gap-0.5 whitespace-nowrap shrink-0">
@@ -482,7 +577,9 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
           );
         })}
 
-        {CURATED_IMAGE_MODELS.map((model) => {
+        {CURATED_IMAGE_MODELS.filter(
+          (m) => modelCategory === "all" || m.category === modelCategory
+        ).map((model) => {
           const installedFile = curatedFileMap[model.id] ?? null;
           const isReady = model.provider === "agy" || Boolean(installedFile);
           const isSelected =

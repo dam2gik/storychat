@@ -282,7 +282,7 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                     지금까지 나눈 이야기를 작품으로 엮고 있어요...
                   </div>
                   <div className="text-[11px] text-zinc-400 mt-0.5">
-                    대화 흐름을 매끄럽게 다듬고 보관함의 삽화를 알맞은 장면에 배치하는 중이에요.
+                    대화 흐름을 매끄럽게 다듬고 보관함의 일러스트를 알맞은 장면에 배치하는 중이에요.
                   </div>
                 </div>
               </div>
@@ -308,7 +308,7 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                   플레이한 이야기를 하나의 작품으로 완성하기
                 </h2>
                 <p className="text-[12.5px] text-zinc-400 mt-1 leading-relaxed">
-                  지금까지 나눈 대화 ({messageCount}개)와 삽화 ({images.length}장)를 바탕으로
+                  지금까지 나눈 대화 ({messageCount}개)와 일러스트 ({images.length}장)를 바탕으로
                   원하는 장르의 완성된 글을 만들어 드려요.
                 </p>
               </div>
@@ -466,7 +466,7 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                   className="h-7 px-2.5"
                 >
                   <FileText className="w-3.5 h-3.5 text-amber-300" />
-                  <span>문서+삽화 폴더</span>
+                  <span>문서+이미지 폴더</span>
                 </Button>
               </div>
             </div>
@@ -576,7 +576,7 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                     <span className="text-[11px] text-zinc-500 flex items-center gap-1 shrink-0 mr-1">
                       <ImagePlus className="w-3.5 h-3.5 text-amber-300" />
-                      <span>삽화 넣기:</span>
+                      <span>이미지 넣기:</span>
                     </span>
                     {images.map((img) => (
                       <Button
@@ -586,7 +586,7 @@ export const WorkStudio: React.FC<WorkStudioProps> = ({
                         onClick={() => insertImageMarkdown(img)}
                         className="shrink-0"
                       >
-                        + {img.sceneTitle || "삽화"}
+                        + {img.sceneTitle || "이미지"}
                       </Button>
                     ))}
                   </div>

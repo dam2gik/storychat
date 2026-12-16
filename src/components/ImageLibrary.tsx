@@ -62,7 +62,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     e.preventDefault();
     if (!prompt.trim() || isGeneratingStandalone) return;
     await onGenerateStandalone(
-      sceneTitle.trim() || `${book.title} 삽화`,
+      sceneTitle.trim() || `${book.title} 일러스트`,
       prompt.trim()
     );
     setSceneTitle("");
@@ -79,7 +79,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
         <div className="max-w-5xl mx-auto flex flex-col md:flex-row items-stretch md:items-center gap-2">
           <div className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-300 shrink-0 mr-1">
             <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-            <span>새 삽화 그리기</span>
+            <span>새 이미지 그리기</span>
           </div>
           <Input
             type="text"
@@ -120,10 +120,10 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
             <div className="my-14 p-10 rounded-2xl border border-dashed border-white/[0.08] bg-[#141417] text-center">
               <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto mb-3" />
               <h3 className="text-[15px] font-semibold text-zinc-200">
-                아직 보관된 삽화가 없어요
+                아직 보관된 이미지가 없어요
               </h3>
               <p className="text-[12px] text-zinc-500 mt-1.5 max-w-sm mx-auto leading-relaxed">
-                이야기를 진행하면 장면에 맞는 삽화가 자동으로 모여요.
+                이야기를 진행하면 장면에 맞는 일러스트가 자동으로 모여요.
                 위 입력창에서 표지나 캐릭터 그림을 직접 만들어 볼 수도 있어요.
               </p>
             </div>
@@ -172,7 +172,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                     <div className="p-3 flex-1 flex flex-col justify-between gap-2">
                       <div>
                         <h4 className="text-[13px] font-medium text-zinc-100 truncate">
-                          {img.sceneTitle || "장면 삽화"}
+                          {img.sceneTitle || "장면 일러스트"}
                         </h4>
                         <p className="text-[11px] text-zinc-500 line-clamp-2 mt-0.5 leading-relaxed">
                           {img.prompt}
@@ -236,7 +236,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
         {previewImage && (
           <DialogContent className="max-w-3xl">
             <DialogHeader>
-              <DialogTitle>{previewImage.sceneTitle || "장면 삽화"}</DialogTitle>
+              <DialogTitle>{previewImage.sceneTitle || "장면 일러스트"}</DialogTitle>
               <DialogDescription>
                 {previewImage.turnIndex > 0 ? `장면 ${previewImage.turnIndex} · ` : ""}
                 {new Date(previewImage.createdAt).toLocaleString("ko-KR")}

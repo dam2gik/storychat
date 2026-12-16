@@ -11,6 +11,8 @@ export interface Book {
   isAdult: boolean;
   imageProvider: string | null;
   imageModel: string | null;
+  loraName: string | null;
+  loraStrength: number;
   chatProvider: string | null;
   chatModel: string | null;
   agyConversationId: string | null;
@@ -36,6 +38,8 @@ export interface CreateBookInput {
   isAdult?: boolean;
   imageProvider?: string;
   imageModel?: string;
+  loraName?: string;
+  loraStrength?: number;
   chatProvider?: string;
   chatModel?: string;
   agyModel?: string;
@@ -54,6 +58,8 @@ export interface UpdateBookInput {
   isAdult?: boolean;
   imageProvider?: string;
   imageModel?: string;
+  loraName?: string;
+  loraStrength?: number;
   chatProvider?: string;
   chatModel?: string;
   agyModel?: string;
@@ -119,6 +125,8 @@ export interface AppSettings {
   imageProvider: "agy" | "comfyui" | string;
   comfyuiUrl: string;
   comfyuiCheckpoint: string;
+  comfyuiLora: string;
+  comfyuiLoraStrength: number;
   comfyuiWidth: number;
   comfyuiHeight: number;
   comfyuiSteps: number;
@@ -138,6 +146,8 @@ export interface SaveSettingsInput {
   imageProvider: "agy" | "comfyui";
   comfyuiUrl: string;
   comfyuiCheckpoint: string;
+  comfyuiLora: string;
+  comfyuiLoraStrength: number;
   comfyuiWidth: number;
   comfyuiHeight: number;
   comfyuiSteps: number;
@@ -200,7 +210,9 @@ export interface LocalArtEngineStatus {
   running: boolean;
   installDir: string;
   checkpointsDir: string;
+  lorasDir: string;
   installedModels: string[];
+  installedLoras: string[];
   message: string;
 }
 
@@ -237,6 +249,8 @@ export interface GenerateStudioImageInput {
   negativePrompt?: string;
   provider: "agy" | "comfyui";
   modelName?: string;
+  loraName?: string;
+  loraStrength?: number;
   width?: number;
   height?: number;
   steps?: number;
@@ -270,10 +284,13 @@ export interface UpsertCharacterInput {
   lockDesign?: boolean;
 }
 
+export type ImageModelCategory = "basic" | "photo" | "anime" | "semi";
+
 export interface CuratedImageModel {
   id: string;
   name: string;
   provider: "agy" | "comfyui";
+  category: ImageModelCategory;
   fileName?: string;
   matchKeywords?: string[];
   styleTag: string;
@@ -287,20 +304,82 @@ export interface CuratedImageModel {
 export const CURATED_IMAGE_MODELS: CuratedImageModel[] = [
   {
     id: "default-ai",
-    name: "기본 삽화",
+    name: "기본 일러스트",
     provider: "agy",
+    category: "basic",
     styleTag: "설치 불필요 · 즉시 사용",
-    summary: "동화·판타지·로맨스 등 어떤 장르든 자연스럽게 그려줘요",
+    summary: "실사·애니·수채화·판타지 등 지정한 화풍대로 자연스럽게 그려줘요",
     previewImage: "/model-previews/default_ai.jpg",
+  },
+  {
+    id: "krea-2-turbo",
+    name: "Krea 2 Turbo",
+    provider: "comfyui",
+    category: "photo",
+    fileName: "krea2_turbo_fp8_scaled.safetensors",
+    matchKeywords: ["krea2"],
+    styleTag: "차세대 초실사 · 고속",
+    summary: "자연광 인물·패션 화보·사실적 질감까지 8스텝 만에 뽑는 차세대 모델",
+    previewImage: "/model-previews/krea2_editorial.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_fp8_scaled.safetensors",
+    pageUrl: "https://huggingface.co/Comfy-Org/Krea-2",
+    sizeLabel: "12.8 GB",
+  },
+  {
+    id: "realvis-xl-5",
+    name: "RealVisXL V5.0",
+    provider: "comfyui",
+    category: "photo",
+    fileName: "RealVisXL_V5.0_fp16.safetensors",
+    matchKeywords: ["realvis"],
+    styleTag: "초고화질 실사 · 인물",
+    summary: "맑은 자연광과 자연스러운 피부 질감의 DSLR 실사 화풍 (올인원)",
+    previewImage: "/model-previews/realvis_portrait.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/SG161222/RealVisXL_V5.0/resolve/main/RealVisXL_V5.0_fp16.safetensors",
+    pageUrl: "https://huggingface.co/SG161222/RealVisXL_V5.0",
+    sizeLabel: "6.5 GB",
+  },
+  {
+    id: "juggernaut-xl",
+    name: "Juggernaut XL",
+    provider: "comfyui",
+    category: "photo",
+    fileName: "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors",
+    matchKeywords: ["juggernaut"],
+    styleTag: "영화 스틸컷 · 시네마틱",
+    summary: "영화 한 장면 같은 깊은 색감과 드라마틱한 실사 스틸 화풍",
+    previewImage: "/model-previews/juggernaut_noir.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9/resolve/main/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors",
+    pageUrl: "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9",
+    sizeLabel: "6.6 GB",
+  },
+  {
+    id: "dreamshaper-xl-turbo",
+    name: "DreamShaper XL Turbo",
+    provider: "comfyui",
+    category: "semi",
+    fileName: "DreamShaperXL_Turbo_v2_1.safetensors",
+    matchKeywords: ["dreamshaper"],
+    styleTag: "3D 게임 · 세미리얼",
+    summary: "RPG 게임 원화·3D 판타지·세미리얼 인물까지 폭넓게 소화하는 만능 모델",
+    previewImage: "/model-previews/dreamshaper_3d.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/Lykon/dreamshaper-xl-v2-turbo/resolve/main/DreamShaperXL_Turbo_v2_1.safetensors",
+    pageUrl: "https://huggingface.co/Lykon/dreamshaper-xl-v2-turbo",
+    sizeLabel: "6.5 GB",
   },
   {
     id: "animagine-xl-4",
     name: "Animagine XL 4.0",
     provider: "comfyui",
+    category: "anime",
     fileName: "animagine-xl-4.0-opt.safetensors",
     matchKeywords: ["animagine"],
-    styleTag: "2D 애니 · 웹툰",
-    summary: "밝고 선명한 2D 애니메이션·청량한 웹툰 화풍",
+    styleTag: "청량한 2D 애니 · 웹툰",
+    summary: "맑고 선명한 2D 애니메이션·청량한 현대 웹툰 일러스트",
     previewImage: "/model-previews/animagine.jpg",
     directDownloadUrl:
       "https://huggingface.co/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors",
@@ -308,23 +387,40 @@ export const CURATED_IMAGE_MODELS: CuratedImageModel[] = [
     sizeLabel: "6.5 GB",
   },
   {
-    id: "wai-illustrious",
-    name: "WAI-Illustrious v17",
+    id: "blue-pencil-xl",
+    name: "Blue Pencil XL v7",
     provider: "comfyui",
-    fileName: "waiIllustriousSDXL_v170.safetensors",
-    matchKeywords: ["wai"],
-    styleTag: "화려한 로판 · 다크 로맨스",
-    summary: "입체적인 광원과 화려한 2D 로판·성인 일러스트",
-    previewImage: "/model-previews/wai_illustrious.jpg",
+    category: "anime",
+    fileName: "blue_pencil-XL-v7.0.0.safetensors",
+    matchKeywords: ["blue_pencil"],
+    styleTag: "부드러운 파스텔 · 감성",
+    summary: "투명하고 산뜻한 파스텔 색감의 감성 애니·힐링 일러스트",
+    previewImage: "/model-previews/blue_pencil_pastel.jpg",
     directDownloadUrl:
-      "https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170/resolve/main/waiIllustriousSDXL_v170.safetensors",
-    pageUrl: "https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170",
+      "https://huggingface.co/bluepen5805/blue_pencil-XL/resolve/main/blue_pencil-XL-v7.0.0.safetensors",
+    pageUrl: "https://huggingface.co/bluepen5805/blue_pencil-XL",
+    sizeLabel: "6.5 GB",
+  },
+  {
+    id: "kohaku-xl-epsilon",
+    name: "Kohaku-XL Epsilon",
+    provider: "comfyui",
+    category: "anime",
+    fileName: "kohaku-xl-epsilon-rev2.safetensors",
+    matchKeywords: ["kohaku"],
+    styleTag: "섬세한 라노벨 · 투명 채색",
+    summary: "수채화처럼 맑은 투명 채색과 정교한 배경이 돋보이는 라노벨 화풍",
+    previewImage: "/model-previews/kohaku_greenhouse.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/KBlueLeaf/Kohaku-XL-Epsilon-rev2/resolve/main/kohaku-xl-epsilon-rev2.safetensors",
+    pageUrl: "https://huggingface.co/KBlueLeaf/Kohaku-XL-Epsilon-rev2",
     sizeLabel: "6.5 GB",
   },
   {
     id: "hassaku-xl",
     name: "Hassaku XL v3.0",
     provider: "comfyui",
+    category: "anime",
     fileName: "hassakuXLIllustrious_v30.safetensors",
     matchKeywords: ["hassaku"],
     styleTag: "깔끔한 2D 만화 · 표정",
@@ -336,32 +432,34 @@ export const CURATED_IMAGE_MODELS: CuratedImageModel[] = [
     sizeLabel: "6.5 GB",
   },
   {
+    id: "wai-illustrious",
+    name: "WAI-Illustrious v17",
+    provider: "comfyui",
+    category: "anime",
+    fileName: "waiIllustriousSDXL_v170.safetensors",
+    matchKeywords: ["wai"],
+    styleTag: "화려한 로판 · 2D 일러스트",
+    summary: "입체적인 광원과 화려한 디테일이 돋보이는 2D 로판·일러스트",
+    previewImage: "/model-previews/wai_illustrious.jpg",
+    directDownloadUrl:
+      "https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170/resolve/main/waiIllustriousSDXL_v170.safetensors",
+    pageUrl: "https://huggingface.co/LyliaEngine/waiIllustriousSDXL_v170",
+    sizeLabel: "6.5 GB",
+  },
+  {
     id: "noobai-xl",
     name: "NoobAI-XL 1.1",
     provider: "comfyui",
+    category: "anime",
     fileName: "NoobAI-XL-v1.1.safetensors",
     matchKeywords: ["noobai"],
-    styleTag: "다크 판타지 · 극적인 구도",
-    summary: "어둡고 강렬한 명암과 폭넓은 연출 표현에 강한 화풍",
+    styleTag: "다크 판타지 · 극적 구도",
+    summary: "강렬한 명암과 역동적인 카메라 구도에 강한 2D 일러스트",
     previewImage: "/model-previews/noobai_dark.jpg",
     directDownloadUrl:
       "https://huggingface.co/Laxhar/noobai-XL-1.1/resolve/main/NoobAI-XL-v1.1.safetensors",
     pageUrl: "https://huggingface.co/Laxhar/noobai-XL-1.1",
     sizeLabel: "6.5 GB",
-  },
-  {
-    id: "juggernaut-xl",
-    name: "Juggernaut XL",
-    provider: "comfyui",
-    fileName: "Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors",
-    matchKeywords: ["juggernaut"],
-    styleTag: "영화적 실사 · 느와르",
-    summary: "영화 스틸컷 같은 묵직한 질감과 사실적인 느와르 분위기",
-    previewImage: "/model-previews/juggernaut_noir.jpg",
-    directDownloadUrl:
-      "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9/resolve/main/Juggernaut-XL_v9_RunDiffusionPhoto_v2.safetensors",
-    pageUrl: "https://huggingface.co/RunDiffusion/Juggernaut-XL-v9",
-    sizeLabel: "6.6 GB",
   },
 ];
 
@@ -500,46 +598,145 @@ export const ADULT_CATEGORIES: string[] = [
   "하드보일드 SF",
 ];
 
-export const ART_STYLE_PRESETS = [
+export type ArtStyleCategory = "free" | "photo" | "anime" | "painting" | "genre";
+
+export interface ArtStylePreset {
+  label: string;
+  category: ArtStyleCategory;
+  value: string;
+}
+
+export const ART_STYLE_CATEGORIES: { id: "all" | ArtStyleCategory; label: string }[] = [
+  { id: "all", label: "전체" },
+  { id: "photo", label: "실사 · 사진" },
+  { id: "anime", label: "2D 애니 · 웹툰" },
+  { id: "painting", label: "회화 · 감성" },
+  { id: "genre", label: "3D · 특화" },
+];
+
+export const ART_STYLE_PRESETS: ArtStylePreset[] = [
   {
-    label: "2D 웹툰 · 로판 일러스트",
+    label: "모델 고유 화풍 (자유)",
+    category: "free",
+    value: "",
+  },
+  // 실사 · 사진
+  {
+    label: "자연광 인물 사진 (DSLR)",
+    category: "photo",
     value:
-      "High-end 2D Korean romance-fantasy webtoon and manhwa illustration, sharp expressive anime linework, luminous dramatic rim lighting, rich emotional storytelling composition",
+      "Photorealistic DSLR natural daylight portrait photography, crisp clean neutral colors, realistic skin texture, shallow depth of field, 50mm lens",
   },
   {
-    label: "다크 느와르 2D 만화",
+    label: "한국 드라마 스틸컷",
+    category: "photo",
     value:
-      "Dramatic 2D dark fantasy manhwa illustration, stark chiaroscuro ink shadows, intense cinematic framing, deep crimson and amber highlights, mature graphic novel aesthetic",
+      "Modern Korean drama cinematic film still, soft natural daylight or clean indoor lighting, 35mm cinema lens, authentic everyday color grading",
   },
   {
-    label: "따뜻한 수채화 일러스트",
+    label: "패션 화보 · 에디토리얼",
+    category: "photo",
     value:
-      "Warm storybook watercolor and ink illustration, soft golden lighting, delicate brush textures, emotional atmosphere",
+      "High-fashion editorial studio photography, crisp softbox lighting, minimalist luxury magazine aesthetic, razor-sharp focus, neutral balanced tones",
   },
   {
-    label: "지브리풍 셀 애니메이션",
+    label: "35mm 필름 스냅",
+    category: "photo",
     value:
-      "Hand-painted Studio Ghibli inspired anime background art, lush atmospheric clouds, nostalgic warm sunlight, expressive cel shading",
+      "Candid 35mm analog film photography, airy cool-neutral Fuji Superia tones, gentle film grain, authentic natural street light",
   },
   {
-    label: "판타지 유화 컨셉아트",
+    label: "시네마틱 블루 느와르",
+    category: "photo",
     value:
-      "Epic painterly fantasy oil painting, dramatic chiaroscuro lighting, rich baroque details, cinematic artbook illustration",
+      "Moody widescreen cinematic film still, cool rain-slicked reflections, slate blue and silver moonlight, crisp modern thriller cinematography",
+  },
+  // 2D 애니 · 웹툰
+  {
+    label: "청량한 2D 애니 · 신카이풍",
+    category: "anime",
+    value:
+      "Crisp vibrant Japanese anime illustration, clear azure sky, bright natural daylight, sparkling atmospheric clarity, clean modern cel shading",
   },
   {
-    label: "사이버펑크 시네마틱",
+    label: "현대 로맨스 웹툰",
+    category: "anime",
     value:
-      "Cinematic cyberpunk noir concept art, volumetric neon rain reflections, moody shadows, widescreen film still",
+      "Clean modern Korean romance webtoon illustration, bright pastel daylight palette, delicate expressive eyes, crisp neat lineart",
   },
   {
-    label: "동양 수묵 채색화",
+    label: "화려한 로판 일러스트",
+    category: "anime",
     value:
-      "Traditional Korean and East Asian ink wash painting with subtle mineral pigments, misty mountains, poetic negative space",
+      "High-end fantasy manhwa cover illustration, intricate lace and jewel details, luminous balanced cool-and-soft lighting, sharp expressive linework",
   },
   {
-    label: "빈티지 동화 판화",
+    label: "90년대 레트로 셀 애니",
+    category: "anime",
     value:
-      "Charming vintage children's storybook gouache and woodblock print illustration, muted earthy tones, cozy magical details",
+      "Classic 1990s Japanese hand-drawn cel anime style, soft city-pop pastel color palette, delicate ink lines, subtle nostalgic VHS clarity",
+  },
+  {
+    label: "흑백 망가 · 펜화",
+    category: "anime",
+    value:
+      "Crisp Japanese monochrome black-and-white manga illustration, expressive dip-pen ink hatching, clean screentone shading, sharp graphic contrast",
+  },
+  {
+    label: "다크 판타지 웹툰",
+    category: "anime",
+    value:
+      "Sharp dark fantasy manhwa illustration, dramatic cold moonlight and silver steel shadows, intense dynamic composition, crisp ink lineart",
+  },
+  // 회화 · 감성
+  {
+    label: "맑은 투명 수채화",
+    category: "painting",
+    value:
+      "Airy translucent watercolor and ink illustration, fresh botanical greens and sky blues, delicate cotton paper texture, bright gentle light",
+  },
+  {
+    label: "지브리풍 감성 배경화",
+    category: "painting",
+    value:
+      "Hand-painted lush Studio Ghibli inspired background art, billowing summer clouds, breezy afternoon daylight, painterly foliage and expressive cel characters",
+  },
+  {
+    label: "고전 유화 · 명화풍",
+    category: "painting",
+    value:
+      "Classical museum oil painting on canvas, expressive impasto brushwork, balanced natural gallery lighting, rich painterly depth",
+  },
+  {
+    label: "동양 수묵 담채화",
+    category: "painting",
+    value:
+      "Traditional East Asian ink wash painting with delicate jade, indigo, and mineral pigments, misty mountains, poetic negative space on hanji paper",
+  },
+  {
+    label: "파스텔 동화 일러스트",
+    category: "painting",
+    value:
+      "Dreamy soft pastel gouache storybook illustration, gentle mint, sky blue, and lavender palette, whimsical picture-book charm",
+  },
+  // 3D · 특화
+  {
+    label: "차세대 3D 게임 CG",
+    category: "genre",
+    value:
+      "AAA next-gen 3D game character render, Unreal Engine 5 realistic shaders, clean studio daylight and subtle rim light, hyper-detailed textures",
+  },
+  {
+    label: "사이버펑크 네온 블루",
+    category: "genre",
+    value:
+      "Futuristic sci-fi cyberpunk concept art, electric cyan and violet rain reflections, sleek glass architecture, crisp futuristic lighting",
+  },
+  {
+    label: "감성 픽셀아트 (도트)",
+    category: "genre",
+    value:
+      "Detailed modern high-bit pixel art scene, crisp colorful sprite palette, clear atmospheric sky, nostalgic indie RPG aesthetic",
   },
 ];
 
@@ -571,7 +768,7 @@ export const WORK_FORMATS: {
     id: "fairytale",
     label: "동화 / 그림책",
     badge: "Fairytale",
-    description: "시적이고 따뜻한 문장과 삽화가 어우러진 그림책 스타일",
+    description: "시적이고 따뜻한 문장과 일러스트가 어우러진 그림책 스타일",
   },
   {
     id: "webtoon",

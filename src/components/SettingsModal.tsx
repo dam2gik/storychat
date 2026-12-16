@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
+import { LoraPicker } from "./LoraPicker";
 import type {
   AgyStatus,
   AppSettings,
@@ -101,6 +102,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [imageProvider, setImageProvider] = useState<"agy" | "comfyui">("agy");
   const [comfyuiUrl, setComfyuiUrl] = useState("http://127.0.0.1:8188");
   const [comfyuiCheckpoint, setComfyuiCheckpoint] = useState("");
+  const [comfyuiLora, setComfyuiLora] = useState("");
+  const [comfyuiLoraStrength, setComfyuiLoraStrength] = useState(0.75);
   const [comfyuiWidth, setComfyuiWidth] = useState(768);
   const [comfyuiHeight, setComfyuiHeight] = useState(1024);
   const [comfyuiSteps, setComfyuiSteps] = useState(24);
@@ -128,6 +131,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setImageProvider(settings.imageProvider === "comfyui" ? "comfyui" : "agy");
       setComfyuiUrl(settings.comfyuiUrl || "http://127.0.0.1:8188");
       setComfyuiCheckpoint(settings.comfyuiCheckpoint || "");
+      setComfyuiLora(settings.comfyuiLora || "");
+      setComfyuiLoraStrength(settings.comfyuiLoraStrength ?? 0.75);
       setComfyuiWidth(settings.comfyuiWidth || 768);
       setComfyuiHeight(settings.comfyuiHeight || 1024);
       setComfyuiSteps(settings.comfyuiSteps || 24);
@@ -175,6 +180,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         imageProvider,
         comfyuiUrl,
         comfyuiCheckpoint,
+        comfyuiLora,
+        comfyuiLoraStrength,
         comfyuiWidth,
         comfyuiHeight,
         comfyuiSteps,
@@ -464,7 +471,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* Visual Card Gallery for Default Illustration Model */}
             <div className="space-y-3">
               <label className="block text-[12px] font-medium text-zinc-300">
-                기본 삽화 모델 선택 & 설치
+                기본 이미지 모델 선택 & 설치
               </label>
               <ModelGalleryPicker
                 selectedProvider={imageProvider}
@@ -476,10 +483,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
 
               {imageProvider === "comfyui" && (
+                <LoraPicker
+                  label="기본 보조 스타일 (LoRA)"
+                  loraName={comfyuiLora}
+                  loraStrength={comfyuiLoraStrength}
+                  onChangeLora={setComfyuiLora}
+                  onChangeStrength={setComfyuiLoraStrength}
+                />
+              )}
+
+              {imageProvider === "comfyui" && (
                 <div className="p-3 rounded-lg bg-[#111114] border border-white/[0.07] space-y-3">
                   <div>
                     <label className="block text-[11px] text-zinc-400 mb-1">
-                      삽화 비율 · 크기
+                      이미지 비율 · 크기
                     </label>
                     <div className="flex flex-wrap gap-1.5">
                       {SIZE_PRESETS.map((sz) => {
@@ -611,7 +628,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="p-3 rounded-lg bg-[#111114] border border-white/[0.07] flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="text-[12px] font-medium text-zinc-300">
-                    내 책 & 삽화 저장 폴더
+                    내 책 & 이미지 저장 폴더
                   </div>
                   <div className="text-[11px] text-zinc-500 truncate mt-0.5">
                     {settings.dataDir}

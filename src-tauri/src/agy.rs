@@ -158,7 +158,7 @@ pub fn strip_partial_meta_for_display(text: &str) -> String {
 
 pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_opening: bool) -> String {
     let adult_image_rule = if book.is_adult {
-        "- 이 책은 19+ 성인 작품입니다. 이야기 전개와 image_prompt 모두 동화처럼 순화하지 말고, 작품성과 몰입감을 위해 다크 판타지·느와르·스릴러·성인 로맨스에 걸맞은 과감하고 강렬한 연출(상처, 혈흔, 어두운 잔혹미, 퇴폐적·관능적 긴장감, 거친 사실주의적 조명과 구도 등)을 예술적으로 생생하게 묘사하세요."
+        "- 이 책은 19+ 성인 작품입니다. 이야기 전개와 image_prompt 모두 동화처럼 순화하지 말고, 장르와 장면에 어울리는 성숙하고 생생한 연출을 자연스럽게 묘사하세요. 단, 장면에 없는 어두운 조명·붉은 색감·피/상처 등을 억지로 넣지 말고 현재 장면의 시간대·장소·색감(밝은 낮, 실내 자연광, 푸른 밤 등)을 충실히 반영하세요."
     } else {
         "- 전체 이용가 작품이므로 지나치게 잔인하거나 선정적인 묘사는 피하고 품격 있게 표현하세요."
     };
@@ -174,8 +174,8 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
   1) 배경 묘사, 분위기, 인물의 행동 같은 서술은 일반 문단으로 작성하세요.
   2) 캐릭터가 소리 내어 말하는 대사는 반드시 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 작성하세요. (예: `엘레나: "이 시계는 자정이 되면 거꾸로 돌아요."`)
   3) 한 줄 안에 서술과 대사를 섞지 말고 줄바꿈으로 깔끔하게 구분하세요.
-- should_generate_image는 매 장면마다 삽화가 누락되지 않도록 항상 true로 설정하세요.
-- image_prompt는 현재 장면의 인물 표정·구도·배경·조명을 생생하게 묘사하는 풍부한 영어 프롬프트로 작성하세요. (큰따옴표 내부에 따옴표를 넣지 마세요.)
+- should_generate_image는 매 장면마다 이미지가 누락되지 않도록 항상 true로 설정하세요.
+- image_prompt는 현재 장면의 인물 표정·구도·배경·조명·색감을 생생하게 묘사하는 풍부한 영어 프롬프트로 작성하세요. 장면마다 배경과 색감(자연광, 푸른 하늘, 실내등, 파스텔, 차가운 달빛 등)이 단조롭게 붉거나 어둡게 고정되지 않도록 현재 상황에 맞게 다채롭게 표현하세요. (큰따옴표 내부에 따옴표를 넣지 마세요.)
 {adult_image_rule}
 - choices는 플레이어가 바로 클릭해 이어갈 수 있는 흥미로운 다음 행동·대사 3개를 서로 다른 분위기(적극적 행동 / 대화·감정 / 의외의 선택)로 간결하게 제안하세요.
 "#
@@ -860,15 +860,15 @@ pub async fn generate_image_via_agy_with_refs(
             detail: if is_avatar_portrait {
                 "캐릭터 프로필 초상화를 그리는 중이에요...".to_string()
             } else {
-                "장면에 어울리는 삽화를 그리는 중이에요...".to_string()
+                "장면에 어울리는 일러스트를 그리는 중이에요...".to_string()
             },
         },
     );
 
     let rating_art_direction = if book.is_adult {
-        "Mature 19+ cinematic & literary fine-art illustration. Do NOT sanitize or soften the scene into a tame children's book look. For artistic depth and dramatic authenticity, boldly render gritty realism, dark noir/horror atmosphere, dramatic chiaroscuro, battle wounds, bloodstains, visceral tension, or mature sensual mood whenever described in the scene, using high-art cinema and graphic-novel composition."
+        "Mature 19+ fine-art visual direction. Stay strictly faithful to the scene's actual lighting, color palette, and mood (do NOT force dark, red, crimson, warm amber, or bloody tones unless explicitly described in the scene). Avoid overly sanitized children's-book styling; render realistic emotion, tension, and atmosphere naturally."
     } else {
-        "General audience storybook illustration with clean, expressive atmosphere."
+        "Clean, expressive illustration strictly matching the scene's actual lighting, color palette, and chosen art style."
     };
 
     let mut ref_block = String::new();
@@ -890,23 +890,29 @@ pub async fn generate_image_via_agy_with_refs(
         "Create ONE high-quality cinematic story illustration."
     };
 
+    let style_line = if book.art_style.trim().is_empty() {
+        "Match the style and color palette described directly in the scene description (do not force a fixed warm/red tint).".to_string()
+    } else {
+        book.art_style.trim().to_string()
+    };
+
     let full_prompt = format!(
         r#"Use generate_image (or the image-generator subagent) to {framing_instruction}
 Book: "{title}"
 Art style: {art_style}
 Book genre: {genre}
-Artistic rating & direction: {rating_art_direction}
+Artistic direction: {rating_art_direction}
 {ref_block}
 Scene description: {scene_prompt}
 
 Important constraints:
 - No text, no speech bubbles, no letters, no watermarks inside the image.
 - Keep every named character's face, hair color/style, eye color, and signature outfit strictly identical to the locked visual identity and reference portrait above.
-- Rich lighting, expressive atmosphere, cohesive illustration composition matching the artistic direction above.
+- Follow the exact color palette, lighting, and visual style requested — do NOT default to dark crimson, orange, or warm candlelight unless the scene explicitly calls for it.
 - When the image is ready, reply with ONLY the exact absolute file path to the generated image file."#,
         framing_instruction = framing_instruction,
         title = book.title,
-        art_style = book.art_style,
+        art_style = style_line,
         genre = book.genre,
         rating_art_direction = rating_art_direction,
         ref_block = ref_block,
@@ -945,7 +951,7 @@ Important constraints:
 
     let mut child = cmd
         .spawn()
-        .map_err(|_| "삽화 그리기를 시작하지 못했어요. 설정에서 연결 상태를 확인해 주세요.".to_string())?;
+        .map_err(|_| "이미지 생성을 시작하지 못했어요. 설정에서 연결 상태를 확인해 주세요.".to_string())?;
 
     let stdout = child
         .stdout
@@ -1011,7 +1017,7 @@ Important constraints:
                                 book_id: book.id.clone(),
                                 message_id: message_id.map(|s| s.to_string()),
                                 status: "generating".to_string(),
-                                detail: "장면 삽화를 정성스럽게 그리는 중이에요...".to_string(),
+                                detail: "장면 일러스트를 정성스럽게 그리는 중이에요...".to_string(),
                             },
                         );
                     }
@@ -1066,7 +1072,7 @@ Important constraints:
             },
         );
         return Err(format!(
-            "삽화 이미지를 저장하지 못했어요. 다시 시도해 주세요. {}",
+            "이미지를 저장하지 못했어요. 다시 시도해 주세요. {}",
             stderr_text.trim()
         ));
     };
@@ -1089,7 +1095,7 @@ Important constraints:
             book_id: book.id.clone(),
             message_id: message_id.map(|s| s.to_string()),
             status: "done".to_string(),
-            detail: "삽화가 보관함에 저장되었어요.".to_string(),
+            detail: "이미지가 보관함에 저장되었어요.".to_string(),
         },
     );
 
@@ -1169,7 +1175,7 @@ pub async fn transform_book_via_agy(
 
     let mut image_catalog = String::new();
     if images.is_empty() {
-        image_catalog.push_str("(저장된 삽화 없음)\n");
+        image_catalog.push_str("(저장된 이미지 없음)\n");
     } else {
         for img in images.iter().rev() {
             image_catalog.push_str(&format!(
@@ -1193,14 +1199,14 @@ pub async fn transform_book_via_agy(
 - 형식 지침: {format_desc}
 - 추가 사용자 요청: {custom}
 
-[사용 가능한 삽화 라이브러리 목록]
+[사용 가능한 이미지 라이브러리 목록]
 {image_catalog}
 
 [작성 규칙]
 1. 반드시 순수 Markdown 본문만 출력하세요. (서론/인사말/메타 설명 금지, 도구 호출 금지)
 2. 플레이 로그의 대화와 사건을 단순 복붙하지 말고, 목표 형식({format_label})에 걸맞게 문장을 다듬고, 사건의 연결을 자연스럽게 보강하며, 완성도 높은 작품으로 각색하세요.
-3. 위 [사용 가능한 삽화 라이브러리 목록]에 이미지가 있다면, 해당 장면이 전개되는 가장 알맞은 위치에 아래 문법 그대로 삽화를 삽입하세요 (ID를 절대 변경하지 마세요):
-   ![삽화 캡션](storychat-img://<ID>)
+3. 위 [사용 가능한 이미지 라이브러리 목록]에 이미지가 있다면, 해당 장면이 전개되는 가장 알맞은 위치에 아래 문법 그대로 일러스트를 삽입하세요 (ID를 절대 변경하지 마세요):
+   ![이미지 캡션](storychat-img://<ID>)
 4. 한국어로 작성하세요.
 
 [원본 채팅 플레이 기록]

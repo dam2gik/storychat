@@ -7,10 +7,40 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
+
+static ENGINE_START_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+fn engine_start_lock() -> &'static AsyncMutex<()> {
+    ENGINE_START_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+async fn probe_comfyui_alive(url: &str) -> Option<String> {
+    let base = normalize_base_url(url);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    if let Ok(resp) = client.get(format!("{base}/system_stats")).send().await {
+        if resp.status().is_success() {
+            return Some(base);
+        }
+    }
+    if base.contains(":8188") {
+        let alt = "http://127.0.0.1:8000";
+        if let Ok(resp) = client.get(format!("{alt}/system_stats")).send().await {
+            if resp.status().is_success() {
+                return Some(alt.to_string());
+            }
+        }
+    }
+    None
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -83,20 +113,227 @@ pub fn scan_local_checkpoints(checkpoints_dir: &Path) -> Vec<String> {
     found
 }
 
+pub async fn fetch_loras(client: &reqwest::Client, base: &str) -> Vec<String> {
+    let url = format!("{base}/object_info/LoraLoader");
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    val.pointer("/LoraLoader/input/required/lora_name/0")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn fetch_diffusion_models(client: &reqwest::Client, base: &str) -> Vec<String> {
+    let url = format!("{base}/object_info/UNETLoader");
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    val.pointer("/UNETLoader/input/required/unet_name/0")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn fetch_text_encoders(client: &reqwest::Client, base: &str) -> Vec<String> {
+    let url = format!("{base}/object_info/CLIPLoader");
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    val.pointer("/CLIPLoader/input/required/clip_name/0")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn fetch_vaes(client: &reqwest::Client, base: &str) -> Vec<String> {
+    let url = format!("{base}/object_info/VAELoader");
+    let Ok(resp) = client.get(&url).send().await else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    val.pointer("/VAELoader/input/required/vae_name/0")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn download_companion_file(
+    app: &AppHandle,
+    book_id: &str,
+    message_id: Option<&str>,
+    url: &str,
+    dest_path: &Path,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent).map_err(|_| "모델 보조 폴더를 만들지 못했어요.".to_string())?;
+    }
+    let _ = app.emit(
+        "image-progress",
+        ImageProgressPayload {
+            book_id: book_id.to_string(),
+            message_id: message_id.map(|s| s.to_string()),
+            status: "generating".to_string(),
+            detail: format!("Krea 2 필수 구성 파일({label})을 처음 1회 내려받는 중이에요..."),
+        },
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1800))
+        .user_agent("StoryChat/0.1")
+        .build()
+        .map_err(|_| "필수 파일 다운로드를 준비하지 못했어요.".to_string())?;
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| format!("{label} 다운로드에 실패했어요. 인터넷 연결을 확인해 주세요."))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("{label} 파일을 받지 못했어요."));
+    }
+
+    let tmp = dest_path.with_extension("part");
+    let mut file = File::create(&tmp).map_err(|_| "임시 파일을 만들지 못했어요.".to_string())?;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| format!("{label} 다운로드 중 연결이 끊어졌어요."))?
+    {
+        file.write_all(&chunk)
+            .map_err(|_| "파일을 저장하지 못했어요. 디스크 용량을 확인해 주세요.".to_string())?;
+    }
+    file.flush().ok();
+    drop(file);
+    fs::rename(&tmp, dest_path).map_err(|_| "다운로드한 파일 정리에 실패했어요.".to_string())?;
+    Ok(())
+}
+
+async fn ensure_krea2_companions(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    base: &str,
+    book_id: &str,
+    message_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let install_dir = default_comfyui_dir();
+    let te_dir = install_dir.join("models").join("text_encoders");
+    let vae_dir = install_dir.join("models").join("vae");
+
+    // 1. Find or download Qwen3-VL-4B text encoder
+    let mut te_candidates = scan_local_checkpoints(&te_dir);
+    for t in fetch_text_encoders(client, base).await {
+        if !te_candidates.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            te_candidates.push(t);
+        }
+    }
+    let clip_name = if let Some(found) = te_candidates
+        .iter()
+        .find(|n| n.to_lowercase().contains("qwen3vl_4b") || n.to_lowercase().contains("qwen3-vl-4b"))
+    {
+        found.clone()
+    } else {
+        let fname = "qwen3vl_4b_fp8_scaled.safetensors";
+        let dest = te_dir.join(fname);
+        if !dest.exists() {
+            download_companion_file(
+                app,
+                book_id,
+                message_id,
+                "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+                &dest,
+                "Qwen3-VL 텍스트 인코더",
+            )
+            .await?;
+        }
+        fname.to_string()
+    };
+
+    // 2. Find or download Qwen Image VAE
+    let mut vae_candidates = scan_local_checkpoints(&vae_dir);
+    for v in fetch_vaes(client, base).await {
+        if !vae_candidates.iter().any(|x| x.eq_ignore_ascii_case(&v)) {
+            vae_candidates.push(v);
+        }
+    }
+    let vae_name = if let Some(found) = vae_candidates
+        .iter()
+        .find(|n| n.to_lowercase().contains("qwen_image_vae") || n.to_lowercase().contains("wan_2.1_vae"))
+    {
+        found.clone()
+    } else {
+        let fname = "qwen_image_vae.safetensors";
+        let dest = vae_dir.join(fname);
+        if !dest.exists() {
+            download_companion_file(
+                app,
+                book_id,
+                message_id,
+                "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/vae/qwen_image_vae.safetensors",
+                &dest,
+                "Qwen Image VAE",
+            )
+            .await?;
+        }
+        fname.to_string()
+    };
+
+    Ok((clip_name, vae_name))
+}
+
 pub async fn get_local_art_engine_status(url: &str) -> LocalArtEngineStatus {
     let install_dir = default_comfyui_dir();
     let checkpoints_dir = install_dir.join("models").join("checkpoints");
+    let diffusion_dir = install_dir.join("models").join("diffusion_models");
+    let loras_dir = install_dir.join("models").join("loras");
     let main_py = install_dir.join("main.py");
     let venv_py = install_dir.join(".venv").join("Scripts").join("python.exe");
     let desktop_exe = comfyui_desktop_exe();
     let installed = (main_py.exists() && venv_py.exists()) || desktop_exe.is_some();
 
     let mut models = scan_local_checkpoints(&checkpoints_dir);
+    for dm in scan_local_checkpoints(&diffusion_dir) {
+        if !models.iter().any(|m| m.eq_ignore_ascii_case(&dm)) {
+            models.push(dm);
+        }
+    }
+    let mut loras = scan_local_checkpoints(&loras_dir);
+    let mut active_url = normalize_base_url(url);
     let mut api_status = check_comfyui_status(url).await;
     // Also check ComfyUI Desktop's default port 8000 if 8188 wasn't reachable
     if !api_status.available && url.contains("8188") {
         let alt = check_comfyui_status("http://127.0.0.1:8000").await;
         if alt.available {
+            active_url = "http://127.0.0.1:8000".to_string();
             api_status = alt;
         }
     }
@@ -106,7 +343,26 @@ pub async fn get_local_art_engine_status(url: &str) -> LocalArtEngineStatus {
             models.push(ckpt);
         }
     }
+
+    if api_status.available {
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+        {
+            for dm in fetch_diffusion_models(&client, &active_url).await {
+                if !models.iter().any(|m| m.eq_ignore_ascii_case(&dm)) {
+                    models.push(dm);
+                }
+            }
+            for lora in fetch_loras(&client, &active_url).await {
+                if !loras.iter().any(|l| l.eq_ignore_ascii_case(&lora)) {
+                    loras.push(lora);
+                }
+            }
+        }
+    }
     models.sort();
+    loras.sort();
 
     let message = if api_status.available {
         format!("로컬 화풍 도우미가 실행 중이에요 · 설치된 화풍 {}개", models.len())
@@ -122,12 +378,22 @@ pub async fn get_local_art_engine_status(url: &str) -> LocalArtEngineStatus {
         running: api_status.available,
         install_dir: install_dir.to_string_lossy().to_string(),
         checkpoints_dir: checkpoints_dir.to_string_lossy().to_string(),
+        loras_dir: loras_dir.to_string_lossy().to_string(),
         installed_models: models,
+        installed_loras: loras,
         message,
     }
 }
 
 pub async fn start_local_art_engine(url: &str) -> Result<LocalArtEngineStatus, String> {
+    // Serialize startup attempts so app auto-launch + user click + image generation
+    // never spawn duplicate ComfyUI instances on port 8188.
+    let _guard = engine_start_lock().lock().await;
+
+    if probe_comfyui_alive(url).await.is_some() {
+        return Ok(get_local_art_engine_status(url).await);
+    }
+
     let status = get_local_art_engine_status(url).await;
     if status.running {
         return Ok(status);
@@ -157,16 +423,62 @@ pub async fn start_local_art_engine(url: &str) -> Result<LocalArtEngineStatus, S
         return Err("로컬 화풍 도우미 실행 파일을 찾지 못했어요.".to_string());
     }
 
-    // Wait briefly up to 20s for startup
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        let next = get_local_art_engine_status(url).await;
-        if next.running {
-            return Ok(next);
+    // Wait up to 45s for cold boot (PyTorch + ComfyUI init on Windows can take 20-35s)
+    for _ in 0..45 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if probe_comfyui_alive(url).await.is_some() {
+            return Ok(get_local_art_engine_status(url).await);
         }
     }
 
     Ok(get_local_art_engine_status(url).await)
+}
+
+pub async fn ensure_local_art_engine_running(
+    app: &AppHandle,
+    url: &str,
+    book_id: &str,
+    message_id: Option<&str>,
+) -> Result<String, String> {
+    if let Some(active) = probe_comfyui_alive(url).await {
+        return Ok(active);
+    }
+
+    let install_dir = default_comfyui_dir();
+    let installed = (install_dir.join("main.py").exists()
+        && install_dir
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe")
+            .exists())
+        || comfyui_desktop_exe().is_some();
+
+    if !installed {
+        return Err(
+            "로컬 화풍 도우미가 아직 설치되어 있지 않아요. 설정에서 먼저 설치해 주세요."
+                .to_string(),
+        );
+    }
+
+    let _ = app.emit(
+        "image-progress",
+        ImageProgressPayload {
+            book_id: book_id.to_string(),
+            message_id: message_id.map(|s| s.to_string()),
+            status: "generating".to_string(),
+            detail: "로컬 화풍 도우미를 자동으로 켜는 중이에요... (잠시만 기다려 주세요)"
+                .to_string(),
+        },
+    );
+
+    let st = start_local_art_engine(url).await?;
+    let _ = app.emit("local-art-engine-status", &st);
+
+    if let Some(active) = probe_comfyui_alive(url).await {
+        return Ok(active);
+    }
+
+    Err("로컬 화풍 도우미가 아직 준비 중이에요. 잠시 후 다시 시도해 주세요.".to_string())
 }
 
 async fn download_and_launch_comfyui_desktop(
@@ -450,8 +762,17 @@ pub async fn download_comfyui_model(
         return Err("올바른 다운로드 링크를 입력해 주세요.".to_string());
     }
 
-    let checkpoints_dir = default_comfyui_dir().join("models").join("checkpoints");
-    fs::create_dir_all(&checkpoints_dir)
+    let lower_url = raw_url.to_lowercase();
+    let lower_name = suggested_file_name.to_lowercase();
+    let is_diffusion_download = lower_url.contains("/diffusion_models/")
+        || lower_name.contains("krea2")
+        || lower_name.contains("krea_2");
+    let target_dir = if is_diffusion_download {
+        default_comfyui_dir().join("models").join("diffusion_models")
+    } else {
+        default_comfyui_dir().join("models").join("checkpoints")
+    };
+    fs::create_dir_all(&target_dir)
         .map_err(|_| "화풍 모델 폴더를 준비하지 못했어요.".to_string())?;
 
     let mut clean_name: String = suggested_file_name
@@ -482,8 +803,8 @@ pub async fn download_comfyui_model(
         clean_name.push_str(".safetensors");
     }
 
-    let final_path = checkpoints_dir.join(&clean_name);
-    let part_path = checkpoints_dir.join(format!("{clean_name}.part"));
+    let final_path = target_dir.join(&clean_name);
+    let part_path = target_dir.join(format!("{clean_name}.part"));
 
     let _ = app.emit(
         "model-download-progress",
@@ -698,13 +1019,13 @@ pub async fn check_comfyui_status(url: &str) -> ComfyUiStatus {
         Ok(_) => ComfyUiStatus {
             available: false,
             url: base,
-            message: "로컬 삽화 프로그램에서 응답을 받지 못했어요.".to_string(),
+            message: "로컬 이미지 프로그램에서 응답을 받지 못했어요.".to_string(),
             checkpoints: Vec::new(),
         },
         Err(_) => ComfyUiStatus {
             available: false,
             url: base,
-            message: "로컬 삽화 프로그램이 아직 켜져 있지 않아요.".to_string(),
+            message: "로컬 이미지 프로그램이 아직 켜져 있지 않아요.".to_string(),
             checkpoints: Vec::new(),
         },
     }
@@ -743,11 +1064,12 @@ pub async fn generate_image_via_comfyui_with_options(
     size_override: Option<(i64, i64)>,
     progress_detail: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
-    let base = normalize_base_url(&settings.comfyui_url);
+    let base =
+        ensure_local_art_engine_running(app, &settings.comfyui_url, &book.id, message_id).await?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|_| "삽화 준비 중 문제가 생겼어요. 다시 시도해 주세요.".to_string())?;
+        .map_err(|_| "이미지 준비 중 문제가 생겼어요. 다시 시도해 주세요.".to_string())?;
 
     let _ = app.emit(
         "image-progress",
@@ -756,7 +1078,7 @@ pub async fn generate_image_via_comfyui_with_options(
             message_id: message_id.map(|s| s.to_string()),
             status: "generating".to_string(),
             detail: progress_detail
-                .unwrap_or("장면에 어울리는 삽화를 그리는 중이에요...")
+                .unwrap_or("장면에 어울리는 이미지를 그리는 중이에요...")
                 .to_string(),
         },
     );
@@ -805,65 +1127,227 @@ pub async fn generate_image_via_comfyui_with_options(
         u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])
     });
 
-    let workflow = json!({
-        "3": {
-            "class_type": "KSampler",
-            "inputs": {
-                "seed": seed,
-                "steps": steps,
-                "cfg": cfg,
-                "sampler_name": "dpmpp_2m",
-                "scheduler": "karras",
-                "denoise": 1.0,
-                "model": ["4", 0],
-                "positive": ["6", 0],
-                "negative": ["7", 0],
-                "latent_image": ["5", 0]
+    // Resolve optional LoRA (per-book overrides global setting)
+    let active_lora: Option<(String, f64)> = if let Some(bl) = book
+        .lora_name
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some((bl.to_string(), book.lora_strength.clamp(0.0, 1.5)))
+    } else if !settings.comfyui_lora.trim().is_empty() {
+        Some((
+            settings.comfyui_lora.trim().to_string(),
+            settings.comfyui_lora_strength.clamp(0.0, 1.5),
+        ))
+    } else {
+        None
+    };
+
+    // Detect whether the chosen model is a diffusion-only Krea 2 model (lives in models/diffusion_models/)
+    let diffusion_models = fetch_diffusion_models(&client, &base).await;
+    let is_diffusion_model = diffusion_models
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&checkpoint))
+        || default_comfyui_dir()
+            .join("models")
+            .join("diffusion_models")
+            .join(&checkpoint)
+            .exists();
+
+    let workflow = if is_diffusion_model {
+        let (clip_name, vae_name) =
+            ensure_krea2_companions(app, &client, &base, &book.id, message_id).await?;
+
+        // Krea 2 Turbo excels with natural language, 8 steps (or user's low step count), and CFG 1.0
+        let krea_prompt = if book.art_style.trim().is_empty() {
+            scene_prompt.trim().to_string()
+        } else {
+            format!("{}, {}", book.art_style.trim(), scene_prompt.trim())
+        };
+        let krea_steps = if steps >= 16 { 8 } else { steps.clamp(4, 15) };
+        let model_src = if active_lora.is_some() {
+            json!(["10", 0])
+        } else {
+            json!(["4", 0])
+        };
+
+        let mut wf = json!({
+            "3": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": seed,
+                    "steps": krea_steps,
+                    "cfg": 1.0,
+                    "sampler_name": "euler",
+                    "scheduler": "simple",
+                    "denoise": 1.0,
+                    "model": model_src,
+                    "positive": ["6", 0],
+                    "negative": ["7", 0],
+                    "latent_image": ["5", 0]
+                }
+            },
+            "4": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": checkpoint,
+                    "weight_dtype": "default"
+                }
+            },
+            "11": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": clip_name,
+                    "type": "krea2"
+                }
+            },
+            "12": {
+                "class_type": "VAELoader",
+                "inputs": {
+                    "vae_name": vae_name
+                }
+            },
+            "5": {
+                "class_type": "EmptySD3LatentImage",
+                "inputs": {
+                    "width": width,
+                    "height": height,
+                    "batch_size": 1
+                }
+            },
+            "6": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "text": krea_prompt,
+                    "clip": ["11", 0]
+                }
+            },
+            "7": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "text": "",
+                    "clip": ["11", 0]
+                }
+            },
+            "8": {
+                "class_type": "VAEDecode",
+                "inputs": {
+                    "samples": ["3", 0],
+                    "vae": ["12", 0]
+                }
+            },
+            "9": {
+                "class_type": "SaveImage",
+                "inputs": {
+                    "filename_prefix": "StoryChat_Krea2",
+                    "images": ["8", 0]
+                }
             }
-        },
-        "4": {
-            "class_type": "CheckpointLoaderSimple",
-            "inputs": {
-                "ckpt_name": checkpoint
-            }
-        },
-        "5": {
-            "class_type": "EmptyLatentImage",
-            "inputs": {
-                "width": width,
-                "height": height,
-                "batch_size": 1
-            }
-        },
-        "6": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {
-                "text": positive_prompt,
-                "clip": ["4", 1]
-            }
-        },
-        "7": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {
-                "text": negative_prompt,
-                "clip": ["4", 1]
-            }
-        },
-        "8": {
-            "class_type": "VAEDecode",
-            "inputs": {
-                "samples": ["3", 0],
-                "vae": ["4", 2]
-            }
-        },
-        "9": {
-            "class_type": "SaveImage",
-            "inputs": {
-                "filename_prefix": "StoryChat",
-                "images": ["8", 0]
+        });
+
+        if let Some((lora_file, lora_strength)) = active_lora {
+            if let Some(map) = wf.as_object_mut() {
+                map.insert(
+                    "10".to_string(),
+                    json!({
+                        "class_type": "LoraLoaderModelOnly",
+                        "inputs": {
+                            "lora_name": lora_file,
+                            "strength_model": lora_strength,
+                            "model": ["4", 0]
+                        }
+                    }),
+                );
             }
         }
-    });
+        wf
+    } else {
+        let (model_src, clip_src) = if active_lora.is_some() {
+            (json!(["10", 0]), json!(["10", 1]))
+        } else {
+            (json!(["4", 0]), json!(["4", 1]))
+        };
+
+        let mut wf = json!({
+            "3": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": seed,
+                    "steps": steps,
+                    "cfg": cfg,
+                    "sampler_name": "dpmpp_2m",
+                    "scheduler": "karras",
+                    "denoise": 1.0,
+                    "model": model_src,
+                    "positive": ["6", 0],
+                    "negative": ["7", 0],
+                    "latent_image": ["5", 0]
+                }
+            },
+            "4": {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": {
+                    "ckpt_name": checkpoint
+                }
+            },
+            "5": {
+                "class_type": "EmptyLatentImage",
+                "inputs": {
+                    "width": width,
+                    "height": height,
+                    "batch_size": 1
+                }
+            },
+            "6": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "text": positive_prompt,
+                    "clip": clip_src
+                }
+            },
+            "7": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "text": negative_prompt,
+                    "clip": clip_src
+                }
+            },
+            "8": {
+                "class_type": "VAEDecode",
+                "inputs": {
+                    "samples": ["3", 0],
+                    "vae": ["4", 2]
+                }
+            },
+            "9": {
+                "class_type": "SaveImage",
+                "inputs": {
+                    "filename_prefix": "StoryChat",
+                    "images": ["8", 0]
+                }
+            }
+        });
+
+        if let Some((lora_file, lora_strength)) = active_lora {
+            if let Some(map) = wf.as_object_mut() {
+                map.insert(
+                    "10".to_string(),
+                    json!({
+                        "class_type": "LoraLoader",
+                        "inputs": {
+                            "lora_name": lora_file,
+                            "strength_model": lora_strength,
+                            "strength_clip": lora_strength,
+                            "model": ["4", 0],
+                            "clip": ["4", 1]
+                        }
+                    }),
+                );
+            }
+        }
+        wf
+    };
 
     let client_id = Uuid::new_v4().to_string();
     let queue_resp = client
@@ -875,21 +1359,21 @@ pub async fn generate_image_via_comfyui_with_options(
         .send()
         .await
         .map_err(|_| {
-            "로컬 삽화 프로그램이 꺼져 있는 것 같아요. 먼저 실행한 뒤 다시 시도해 주세요.".to_string()
+            "로컬 이미지 프로그램이 꺼져 있는 것 같아요. 먼저 실행한 뒤 다시 시도해 주세요.".to_string()
         })?;
 
     if !queue_resp.status().is_success() {
-        return Err("삽화 요청을 처리하지 못했어요. 설정에서 선택한 화풍을 확인해 주세요.".to_string());
+        return Err("이미지 요청을 처리하지 못했어요. 설정에서 선택한 화풍을 확인해 주세요.".to_string());
     }
 
     let queue_json: Value = queue_resp
         .json()
         .await
-        .map_err(|_| "삽화 응답을 확인하지 못했어요. 다시 시도해 주세요.".to_string())?;
+        .map_err(|_| "이미지 응답을 확인하지 못했어요. 다시 시도해 주세요.".to_string())?;
     let prompt_id = queue_json
         .get("prompt_id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "삽화 생성을 시작하지 못했어요. 다시 시도해 주세요.".to_string())?
+        .ok_or_else(|| "이미지 생성을 시작하지 못했어요. 다시 시도해 주세요.".to_string())?
         .to_string();
 
     let _ = app.emit(
@@ -898,7 +1382,7 @@ pub async fn generate_image_via_comfyui_with_options(
             book_id: book.id.clone(),
             message_id: message_id.map(|s| s.to_string()),
             status: "generating".to_string(),
-            detail: "장면 삽화를 정성스럽게 완성하고 있어요...".to_string(),
+            detail: "장면 일러스트를 정성스럽게 완성하고 있어요...".to_string(),
         },
     );
 
@@ -943,7 +1427,34 @@ pub async fn generate_image_via_comfyui_with_options(
 
         if let Some(status_str) = entry.pointer("/status/status_str").and_then(|v| v.as_str()) {
             if status_str == "error" {
-                return Err("삽화를 그리는 중 문제가 생겼어요. 설정에서 화풍이나 크기를 확인해 주세요.".to_string());
+                let err_detail = entry
+                    .pointer("/status/messages")
+                    .and_then(|v| v.as_array())
+                    .and_then(|msgs| {
+                        msgs.iter().find_map(|m| {
+                            let arr = m.as_array()?;
+                            if arr.first()?.as_str()? == "execution_error" {
+                                arr.get(1)?
+                                    .get("exception_message")?
+                                    .as_str()
+                                    .map(|s| s.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_default();
+                let lower = err_detail.to_lowercase();
+                if lower.contains("clip input is invalid") || lower.contains("does not contain a valid clip") {
+                    return Err("선택한 파일은 텍스트 인코더가 분리된 모델이거나 LoRA 파일이라 단독 실행할 수 없어요. SDXL 올인원 모델(RealVisXL, Juggernaut XL, Hassaku XL 등)을 선택해 주세요.".to_string());
+                }
+                if lower.contains("lora") || lower.contains("size mismatch") || lower.contains("shape") {
+                    return Err("선택한 LoRA가 현재 화풍 모델과 기반이 맞지 않아요 (SDXL/Illustrious 모델은 같은 기반 LoRA만 호환돼요). LoRA를 끄거나 호환되는 LoRA를 선택해 주세요.".to_string());
+                }
+                if lower.contains("out of memory") || lower.contains("cuda") {
+                    return Err("그래픽 메모리가 부족해 그림을 완성하지 못했어요. 비율·크기를 조금 줄이거나(768×1024) 잠시 후 다시 시도해 주세요.".to_string());
+                }
+                return Err("이미지를 그리는 중 문제가 생겼어요. 설정에서 선택한 화풍 모델이나 크기를 확인해 주세요.".to_string());
             }
         }
 
@@ -981,7 +1492,7 @@ pub async fn generate_image_via_comfyui_with_options(
     }
 
     let Some((filename, subfolder, img_type)) = image_meta else {
-        return Err("삽화 생성이 오래 걸려 잠시 중단되었어요. 다시 시도해 주세요.".to_string());
+        return Err("이미지 생성이 오래 걸려 잠시 중단되었어요. 다시 시도해 주세요.".to_string());
     };
 
     let view_resp = client
@@ -993,16 +1504,16 @@ pub async fn generate_image_via_comfyui_with_options(
         ])
         .send()
         .await
-        .map_err(|_| "완성된 삽화를 불러오지 못했어요. 다시 시도해 주세요.".to_string())?;
+        .map_err(|_| "완성된 이미지를 불러오지 못했어요. 다시 시도해 주세요.".to_string())?;
 
     if !view_resp.status().is_success() {
-        return Err("완성된 삽화를 불러오는 중 문제가 생겼어요.".to_string());
+        return Err("완성된 이미지를 불러오는 중 문제가 생겼어요.".to_string());
     }
 
     let bytes = view_resp
         .bytes()
         .await
-        .map_err(|_| "삽화 파일을 읽는 중 문제가 생겼어요.".to_string())?;
+        .map_err(|_| "이미지 파일을 읽는 중 문제가 생겼어요.".to_string())?;
 
     let ext = Path::new(&filename)
         .extension()
@@ -1013,7 +1524,7 @@ pub async fn generate_image_via_comfyui_with_options(
     let dest_path = dest_images_dir.join(format!("{image_id}.{ext}"));
 
     fs::write(&dest_path, &bytes)
-        .map_err(|_| "보관함에 삽화를 저장하지 못했어요.".to_string())?;
+        .map_err(|_| "보관함에 이미지를 저장하지 못했어요.".to_string())?;
 
     let _ = app.emit(
         "image-progress",
@@ -1021,7 +1532,7 @@ pub async fn generate_image_via_comfyui_with_options(
             book_id: book.id.clone(),
             message_id: message_id.map(|s| s.to_string()),
             status: "done".to_string(),
-            detail: "삽화가 보관함에 저장되었어요.".to_string(),
+            detail: "이미지가 보관함에 저장되었어요.".to_string(),
         },
     );
 

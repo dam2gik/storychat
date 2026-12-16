@@ -157,8 +157,8 @@ fn build_story_system_prompt(book: &Book) -> String {
 2. 서술(배경 묘사, 행동, 분위기)은 일반 문단으로 작성하고, 캐릭터가 소리 내어 말하는 대사는 반드시 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 작성하세요.
 3. 응답의 맨 마지막 줄에는 반드시 아래 형식의 숨김 메타데이터 블록 1개를 줄바꿈 없이 한 줄 JSON으로 덧붙이세요:
 <!--STORYCHAT_META {{"scene_title":"현재 장면의 짧은 한국어 제목","mood":"장면 분위기 1~2단어","should_generate_image":true,"image_prompt":"Detailed English visual illustration prompt depicting this exact scene, characters, lighting, composition, matching the book art style, no text or watermarks","choices":["다음 행동 1","다음 행동 2","다음 행동 3"]}} -->
-- should_generate_image는 매 장면마다 삽화가 누락되지 않도록 항상 true로 설정하세요.
-- image_prompt는 현재 장면의 인물 표정·구도·배경·조명을 묘사하는 풍부한 영어 프롬프트로 작성하세요.
+- should_generate_image는 매 장면마다 이미지가 누락되지 않도록 항상 true로 설정하세요.
+- image_prompt는 현재 장면의 인물 표정·구도·배경·조명·색감을 묘사하는 풍부한 영어 프롬프트로 작성하세요. 장면마다 색감이 단조롭게 붉거나 어둡게 고정되지 않도록 실제 시간대와 배경 분위기에 맞춰 다채롭게 표현하세요.
 - choices는 서로 다른 분위기의 흥미로운 다음 행동 3개를 간결하게 제안하세요."#,
         title = book.title,
         subtitle = if book.subtitle.is_empty() { "없음" } else { &book.subtitle },
@@ -529,7 +529,7 @@ pub async fn transform_book_via_llm(
 
     let mut image_catalog = String::new();
     if images.is_empty() {
-        image_catalog.push_str("(저장된 삽화 없음)\n");
+        image_catalog.push_str("(저장된 이미지 없음)\n");
     } else {
         for img in images.iter().rev() {
             image_catalog.push_str(&format!(
@@ -548,12 +548,12 @@ pub async fn transform_book_via_llm(
 - 세계관: {concept}
 - 추가 지침: {custom}
 
-[삽화 목록]
+[이미지 목록]
 {image_catalog}
 
 규칙:
 1. 순수 Markdown 작품 본문만 출력하세요.
-2. 위 삽화 목록에 이미지가 있다면 어울리는 위치에 `![캡션](storychat-img://<ID>)` 문법으로 삽입하세요.
+2. 위 이미지 목록에 일러스트가 있다면 어울리는 위치에 `![캡션](storychat-img://<ID>)` 문법으로 삽입하세요.
 3. 한국어로 완성도 높게 각색하세요.
 
 [원본 채팅 기록]

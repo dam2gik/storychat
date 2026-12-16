@@ -167,7 +167,7 @@ fn use_compat_llm(book: Option<&Book>, settings: &AppSettings) -> bool {
 }
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub struct AppState {
     pub db: Mutex<Database>,
@@ -218,6 +218,7 @@ async fn get_local_art_engine_status(
 
 #[tauri::command]
 async fn start_local_art_engine(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LocalArtEngineStatus, String> {
     let url = {
@@ -227,7 +228,9 @@ async fn start_local_art_engine(
             .map_err(|_| "잠시 저장소에 접근할 수 없어요.".to_string())?;
         db.get_settings()?.comfyui_url
     };
-    comfyui::start_local_art_engine(&url).await
+    let st = comfyui::start_local_art_engine(&url).await?;
+    let _ = app.emit("local-art-engine-status", &st);
+    Ok(st)
 }
 
 #[tauri::command]
@@ -919,6 +922,15 @@ async fn generate_studio_image(
     settings.comfyui_steps = steps;
     settings.comfyui_cfg = cfg;
     settings.comfyui_negative_prompt = neg.clone();
+    // Image Studio explicitly controls its own LoRA (do not fall back to global setting if cleared)
+    settings.comfyui_lora = String::new();
+
+    let lora_name = input
+        .lora_name
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let lora_strength = input.lora_strength.unwrap_or(0.75).clamp(0.0, 1.5);
 
     let provider = if input.provider.trim() == "comfyui" {
         "comfyui".to_string()
@@ -934,7 +946,7 @@ async fn generate_studio_image(
             if provider == "comfyui" {
                 settings.comfyui_checkpoint.clone()
             } else {
-                "기본 삽화".to_string()
+                "기본 일러스트".to_string()
             }
         });
 
@@ -955,6 +967,8 @@ async fn generate_studio_image(
         } else {
             None
         },
+        lora_name: if provider == "comfyui" { lora_name } else { None },
+        lora_strength,
         chat_provider: None,
         chat_model: None,
         agy_conversation_id: None,
@@ -1122,8 +1136,23 @@ pub fn run() {
             let data_dir = resolve_data_dir(app.handle());
             let database = Database::init(data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let comfyui_url = database
+                .get_settings()
+                .map(|s| s.comfyui_url)
+                .unwrap_or_else(|_| "http://127.0.0.1:8188".to_string());
             app.manage(AppState {
                 db: Mutex::new(database),
+            });
+
+            // Auto-start local art engine (ComfyUI) silently in the background when installed
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = comfyui::get_local_art_engine_status(&comfyui_url).await;
+                if st.installed && !st.running {
+                    if let Ok(started) = comfyui::start_local_art_engine(&comfyui_url).await {
+                        let _ = app_handle.emit("local-art-engine-status", started);
+                    }
+                }
             });
             Ok(())
         })
@@ -1213,6 +1242,8 @@ mod tests {
                 is_adult: Some(true),
                 image_provider: None,
                 image_model: None,
+                lora_name: None,
+                lora_strength: None,
                 chat_provider: None,
                 chat_model: None,
                 agy_model: None,
@@ -1243,7 +1274,7 @@ mod tests {
                 &book.id,
                 Some(&msg.id),
                 &img_path.to_string_lossy(),
-                "안개 항구 삽화",
+                "안개 항구 일러스트",
                 "첫 장면",
                 "Harbor bells",
                 "Watercolor",
@@ -1257,7 +1288,7 @@ mod tests {
                 "안개 항구 소설판",
                 "novel",
                 "",
-                "## 제1장\n\n종소리가 울렸다.\n\n![안개 항구 삽화](storychat-img://img1)\n",
+                "## 제1장\n\n종소리가 울렸다.\n\n![안개 항구 일러스트](storychat-img://img1)\n",
             )
             .expect("insert work");
 
@@ -1272,7 +1303,7 @@ mod tests {
                 .expect("html export");
         let html_content = fs::read_to_string(&html_res.file_path).expect("read html");
         assert!(html_content.contains("data:image/png;base64,"));
-        assert!(html_content.contains("안개 항구 삽화"));
+        assert!(html_content.contains("안개 항구 일러스트"));
 
         let md_res = export::export_work_as_markdown(&db, &refreshed_book, &work, &[img])
             .expect("md export");
@@ -1302,6 +1333,8 @@ mod tests {
                 is_adult: Some(false),
                 image_provider: None,
                 image_model: None,
+                lora_name: None,
+                lora_strength: None,
                 chat_provider: None,
                 chat_model: None,
                 agy_model: None,

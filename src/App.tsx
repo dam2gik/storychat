@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, BookOpen, Plus, X } from "lucide-react";
+import { AlertCircle, Plus, X } from "lucide-react";
 import { api } from "./api";
 import { BookModal } from "./components/BookModal";
 import { ChatStage } from "./components/ChatStage";
@@ -448,7 +448,7 @@ export const App: React.FC = () => {
   const handleDeleteBook = async (book: Book) => {
     const ok = await askConfirm({
       title: "책 삭제",
-      description: `「${book.title}」 책과 저장된 모든 이야기·삽화·작품을 삭제할까요?`,
+      description: `「${book.title}」 책과 저장된 모든 이야기·이미지·작품을 삭제할까요?`,
       confirmLabel: "삭제",
       destructive: true,
     });
@@ -470,7 +470,7 @@ export const App: React.FC = () => {
 
       setGeneratingImageMsgIds((prev) => ({
         ...prev,
-        [message.id]: "장면 삽화를 준비하고 있어요...",
+        [message.id]: "장면 일러스트를 준비하고 있어요...",
       }));
 
       try {
@@ -479,7 +479,7 @@ export const App: React.FC = () => {
           messageId: message.id,
           prompt: promptToUse,
           sceneTitle: message.sceneTitle || `${message.turnIndex}번째 장면`,
-          caption: message.sceneTitle || `장면 ${message.turnIndex} 삽화`,
+          caption: message.sceneTitle || `장면 ${message.turnIndex} 일러스트`,
           turnIndex: message.turnIndex,
         });
         if (selectedBookIdRef.current === bookId) {
@@ -571,7 +571,7 @@ export const App: React.FC = () => {
     const ok = await askConfirm({
       title: "이야기 다시 시작",
       description:
-        "지금까지의 대화를 비우고 처음부터 다시 시작할까요? 보관함의 삽화는 그대로 유지돼요.",
+        "지금까지의 대화를 비우고 처음부터 다시 시작할까요? 보관함의 이미지는 그대로 유지돼요.",
       confirmLabel: "다시 시작",
       destructive: true,
     });
@@ -681,8 +681,8 @@ export const App: React.FC = () => {
   const handleDeleteImage = async (imageId: string) => {
     if (!selectedBook) return;
     const ok = await askConfirm({
-      title: "삽화 삭제",
-      description: "이 삽화를 보관함에서 삭제할까요?",
+      title: "이미지 삭제",
+      description: "이 이미지를 보관함에서 삭제할까요?",
       confirmLabel: "삭제",
       destructive: true,
     });
@@ -1007,9 +1007,12 @@ export const App: React.FC = () => {
           ) : (
             <div className="flex-1 flex items-center justify-center p-8 bg-[#0F0F11]">
               <div className="max-w-md text-center space-y-4">
-                <div className="w-12 h-12 rounded-2xl bg-amber-400/12 border border-amber-400/25 flex items-center justify-center mx-auto">
-                  <BookOpen className="w-6 h-6 text-amber-300" />
-                </div>
+                <img
+                  src="/app-icon.png"
+                  alt="StoryChat"
+                  draggable={false}
+                  className="w-16 h-16 rounded-2xl mx-auto shadow-xl"
+                />
                 <div>
                   <h1 className="text-[22px] font-semibold text-zinc-100 tracking-tight">
                     당신의 대화가 한 권의 책이 됩니다
@@ -1017,7 +1020,7 @@ export const App: React.FC = () => {
                   <p className="text-[13.5px] text-zinc-400 mt-2.5 leading-relaxed">
                     원하는 세계관으로 AI와 이야기를 나누어 보세요.
                     <br />
-                    장면마다 어울리는 삽화가 자동으로 그려져 보관되고,
+                    장면마다 어울리는 일러스트가 자동으로 그려져 보관되고,
                     <br />
                     플레이가 끝나면 소설이나 시나리오 등 원하는 작품으로 완성할 수 있어요.
                   </p>

@@ -2,7 +2,6 @@ import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDownCircle,
-  BookOpen,
   Image as ImageIcon,
   Maximize2,
   MessageSquareText,
@@ -92,9 +91,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           data-tauri-drag-region
           className="flex items-center gap-2 shrink-0 pr-2"
         >
-          <div className="w-6 h-6 rounded-md bg-amber-400/15 border border-amber-400/30 flex items-center justify-center">
-            <BookOpen className="w-3.5 h-3.5 text-amber-300" />
-          </div>
+          <img
+            src="/app-icon.png"
+            alt="StoryChat"
+            draggable={false}
+            data-tauri-drag-region
+            className="w-6 h-6 rounded-md object-cover shadow-sm"
+          />
           <span
             data-tauri-drag-region
             className="text-[13px] font-semibold tracking-tight text-zinc-100"
@@ -158,7 +161,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             </TabsTrigger>
             <TabsTrigger value="library">
               <ImageIcon className="w-3.5 h-3.5" />
-              <span>삽화 보관함</span>
+              <span>이미지 보관함</span>
               {imageCount > 0 && (
                 <span className="text-[10px] text-zinc-400 font-normal">
                   {imageCount}
