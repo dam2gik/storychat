@@ -954,17 +954,62 @@ export const BookModal: React.FC<BookModalProps> = ({
               )}
             </div>
 
-            {/* Narrator Tone */}
-            <div>
-              <label className="block text-[12px] font-medium text-zinc-300 mb-1">
-                이야기 분위기 · 문체
-              </label>
-              <Input
-                type="text"
+            {/* Narrator Tone & Directing Guidelines */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-[12px] font-medium text-zinc-300">
+                  이야기 분위기 · 문체 & 연출 지침
+                </label>
+                <span className="text-[10.5px] text-zinc-500">
+                  시점·호흡·진행 규칙을 자유롭게 적으면 기본 규칙보다 우선 적용돼요
+                </span>
+              </div>
+              <Textarea
+                rows={3}
                 value={narratorTone}
                 onChange={(e) => setNarratorTone(e.target.value)}
-                placeholder="예: 서정적이고 따뜻한 문체, 긴장감 있는 전개"
+                placeholder="예: 1인칭 시점, 급전개 없이 현재 장면의 호흡을 천천히 가져가며 대화 중심으로 진행. 필요할 땐 --- 로 장면 전환 허용."
+                className="text-[12.5px] leading-relaxed"
               />
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  "급전개 없이 자연스러운 호흡",
+                  "1인칭 몰입 시점",
+                  "인물 간 티키타카 대화 중심",
+                  "필요 시 --- 교차 장면 허용",
+                  "감각적이고 여운 있는 문체",
+                ].map((chip) => {
+                  const included = narratorTone.includes(chip);
+                  return (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => {
+                        if (included) {
+                          setNarratorTone((prev) =>
+                            prev
+                              .replace(chip, "")
+                              .replace(/,\s*,/g, ",")
+                              .replace(/^[\s,]+|[\s,]+$/g, "")
+                          );
+                        } else {
+                          setNarratorTone((prev) =>
+                            prev.trim() ? `${prev.trim()}, ${chip}` : chip
+                          );
+                        }
+                      }}
+                      className={cn(
+                        "px-2 py-0.5 rounded-md text-[10.5px] border transition cursor-pointer",
+                        included
+                          ? "bg-amber-400/15 border-amber-300/45 text-amber-100"
+                          : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.16]"
+                      )}
+                    >
+                      {included ? `✓ ${chip}` : `+ ${chip}`}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Player Protagonist Gender (Always editable for both new & existing books) */}

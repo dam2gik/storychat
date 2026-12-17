@@ -859,6 +859,13 @@ export const App: React.FC = () => {
         });
         if (selectedBookIdRef.current === bookId) {
           setImages((prev) => (prev.some((i) => i.id === img.id) ? prev : [img, ...prev]));
+          if (img.prompt && img.prompt.trim()) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === message.id ? { ...m, imagePrompt: img.prompt } : m
+              )
+            );
+          }
         }
         await refreshBooks();
       } catch (e) {
@@ -1341,6 +1348,8 @@ export const App: React.FC = () => {
           setupCompleted: settings.setupCompleted,
           blurMedia: next,
           useImageBackground,
+          performancePreset:
+            (settings.performancePreset as "auto" | "low" | "balanced" | "high") || "auto",
         })
         .then(setSettings)
         .catch(() => {});
@@ -1390,6 +1399,8 @@ export const App: React.FC = () => {
           setupCompleted: settings.setupCompleted,
           blurMedia,
           useImageBackground: next,
+          performancePreset:
+            (settings.performancePreset as "auto" | "low" | "balanced" | "high") || "auto",
         })
         .then(setSettings)
         .catch(() => {});

@@ -116,6 +116,55 @@ export type WorkFormat =
   | "chronicle"
   | "custom";
 
+export type PerformancePreset = "auto" | "low" | "balanced" | "high";
+
+export interface HardwareProfile {
+  gpuName: string;
+  vramMb: number;
+  ramGb: number;
+  cpuCores: number;
+  hasDiscreteGpu: boolean;
+  recommendedTier: "low" | "balanced" | "high" | string;
+  summary: string;
+}
+
+export const PERFORMANCE_PRESETS: Array<{
+  id: PerformancePreset;
+  label: string;
+  shortLabel: string;
+  desc: string;
+  detail: string;
+}> = [
+  {
+    id: "auto",
+    label: "자동 (내 PC 맞춤)",
+    shortLabel: "자동 맞춤",
+    desc: "내 GPU·RAM 사양을 읽어 최적 속도로 자동 설정",
+    detail: "사양에 따라 컨텍스트·GPU 레이어를 알아서 맞춰요.",
+  },
+  {
+    id: "low",
+    label: "저사양 · 쾌적",
+    shortLabel: "저사양",
+    desc: "가장 빠른 응답 · 발열/메모리 절약 (4K · 최근 6턴)",
+    detail: "내장그래픽·4~6GB 노트북에서도 가볍고 빠르게 답해요.",
+  },
+  {
+    id: "balanced",
+    label: "균형 · 추천",
+    shortLabel: "균형",
+    desc: "속도와 서사 품질의 최적 균형 (6K · 최근 8턴)",
+    detail: "RTX 4050/4060(6~8GB)에 가장 잘 맞는 추천 프리셋이에요.",
+  },
+  {
+    id: "high",
+    label: "최고사양 · 장편",
+    shortLabel: "최고사양",
+    desc: "긴 문맥 기억과 고품질 묘사 (8K · 최근 14턴)",
+    detail: "12GB+ VRAM 또는 32GB+ RAM에서 장편 몰입에 좋아요.",
+  },
+];
+
 export interface AppSettings {
   agyPath: string;
   defaultModel: string;
@@ -148,6 +197,7 @@ export interface AppSettings {
   setupCompleted: boolean;
   blurMedia: boolean;
   useImageBackground: boolean;
+  performancePreset: PerformancePreset | string;
 }
 
 export interface SaveSettingsInput {
@@ -181,6 +231,7 @@ export interface SaveSettingsInput {
   setupCompleted?: boolean;
   blurMedia?: boolean;
   useImageBackground?: boolean;
+  performancePreset?: PerformancePreset;
 }
 
 export interface ComfyUiStatus {
@@ -267,34 +318,138 @@ export interface CuratedLocalChatModel {
   fileName: string;
   badge: string;
   sizeLabel: string;
+  sizeGb: number;
   summary: string;
   downloadUrl: string;
   recommended?: boolean;
   helperOnly?: boolean;
 }
 
+export interface LocalModelHardwareFit {
+  level: "fast" | "ok" | "slow";
+  badge: string;
+  reason: string;
+}
+
+export function evaluateLocalModelFit(
+  model: CuratedLocalChatModel,
+  hw: HardwareProfile | null
+): LocalModelHardwareFit {
+  if (!hw) {
+    return {
+      level: "ok",
+      badge: model.sizeLabel,
+      reason: "PC 사양을 확인하고 있어요.",
+    };
+  }
+  const vramGb = hw.vramMb / 1024;
+  if (hw.hasDiscreteGpu && model.sizeGb <= vramGb - 0.55) {
+    return {
+      level: "fast",
+      badge: "⚡ 내 PC 초고속 (GPU 100%)",
+      reason: `${hw.gpuName} (${vramGb.toFixed(1)}GB) 안에 통째로 올라가 3~5초 만에 답해요.`,
+    };
+  }
+  if (hw.hasDiscreteGpu && model.sizeGb <= vramGb + 2.8 && hw.ramGb >= 16) {
+    return {
+      level: "ok",
+      badge: "✅ 실행 가능 (보통)",
+      reason: `GPU(${vramGb.toFixed(1)}GB) + RAM(${hw.ramGb}GB)을 함께 써서 보통 속도로 돌아가요.`,
+    };
+  }
+  if (model.sizeGb <= 5.5 && hw.ramGb >= 16) {
+    return {
+      level: "ok",
+      badge: "✅ 경량 실행 가능",
+      reason: `CPU/메모리(${hw.ramGb}GB RAM)로 무난하게 돌릴 수 있는 크기예요.`,
+    };
+  }
+  return {
+    level: "slow",
+    badge: "🐢 이 PC에선 느림",
+    reason: `내 GPU(${vramGb.toFixed(1)}GB)보다 훨씬 커서 CPU 연산 비중이 높고 응답이 느릴 수 있어요.`,
+  };
+}
+
+export function pickBestLocalModelForPreset(
+  hw: HardwareProfile | null,
+  preset: PerformancePreset
+): string {
+  const effective =
+    preset === "auto"
+      ? (hw?.recommendedTier as "low" | "balanced" | "high") || "balanced"
+      : preset;
+  const vramGb = hw ? hw.vramMb / 1024 : 6;
+  if (effective === "low") {
+    return vramGb >= 5.6 ? "fallen-gemma3-12b-fast" : "exaone-35-78b";
+  }
+  if (effective === "high") {
+    if (vramGb >= 10) return "qwen3-14b-abliterated";
+    if (vramGb >= 7.5) return "fallen-gemma3-12b";
+    return "fallen-gemma3-12b-fast";
+  }
+  // balanced
+  if (vramGb >= 7.5) return "fallen-gemma3-12b";
+  if (vramGb >= 5.5) return "fallen-gemma3-12b-fast";
+  return "exaone-35-78b";
+}
+
 export const CURATED_LOCAL_CHAT_MODELS: CuratedLocalChatModel[] = [
+  {
+    id: "fallen-gemma3-12b-fast",
+    name: "Fallen Gemma 3 12B RP (초고속 · 추천)",
+    fileName: "TheDrummer_Fallen-Gemma3-12B-v1-Q3_K_S.gguf",
+    badge: "6GB GPU 100% 가속 · 무검열 RP",
+    sizeLabel: "5.1 GB",
+    sizeGb: 5.08,
+    summary: "RTX 4050(6GB) GPU 안에 통째로 올라가 초고속으로 답하는 12B 무검열 RP 모델! 순화·회피 없이 한국어 묘사 최상.",
+    downloadUrl:
+      "https://huggingface.co/bartowski/TheDrummer_Fallen-Gemma3-12B-v1-GGUF/resolve/main/TheDrummer_Fallen-Gemma3-12B-v1-Q3_K_S.gguf",
+    recommended: true,
+  },
+  {
+    id: "fallen-gemma3-12b",
+    name: "Fallen Gemma 3 12B RP (고정밀 Q4)",
+    fileName: "TheDrummer_Fallen-Gemma3-12B-v1-Q4_K_M.gguf",
+    badge: "8GB+ GPU 추천 · 12B RP",
+    sizeLabel: "6.8 GB",
+    sizeGb: 6.8,
+    summary: "Gemma 3의 자연스러운 한국어 문장력은 유지하고 구글 특유의 순화·회피를 파인튜닝으로 벗겨낸 Q4 고정밀 RP 모델.",
+    downloadUrl:
+      "https://huggingface.co/bartowski/TheDrummer_Fallen-Gemma3-12B-v1-GGUF/resolve/main/TheDrummer_Fallen-Gemma3-12B-v1-Q4_K_M.gguf",
+  },
+  {
+    id: "qwen3-30b-a3b-erotic",
+    name: "Qwen3 30B-A3B 무검열 성인소설 (MoE)",
+    fileName: "Qwen3-30B-A3B-abliterated-erotic.Q3_K_M.gguf",
+    badge: "최강 지능 · 32GB RAM 전용",
+    sizeLabel: "13.7 GB",
+    sizeGb: 13.7,
+    summary: "30B 대형 지능 + 성인 픽션 특화 파인튜닝! 속도는 12B보다 느리지만 32GB RAM에서 가장 깊이 있는 무검열 전개를 보여줘요.",
+    downloadUrl:
+      "https://huggingface.co/mradermacher/Qwen3-30B-A3B-abliterated-erotic-GGUF/resolve/main/Qwen3-30B-A3B-abliterated-erotic.Q3_K_M.gguf",
+  },
   {
     id: "qwen3-30b-a3b-abliterated",
     name: "Qwen3 30B-A3B 무검열 (MoE)",
     fileName: "Qwen3-30B-A3B-abliterated.Q3_K_M.gguf",
-    badge: "최강 지능 · 30B급 고속",
+    badge: "30B급 고속 · 범용",
     sizeLabel: "13.7 GB",
-    summary: "30B 대형 지능인데 MoE 구조로 토큰당 3B만 연산! 32GB RAM에서 빠르고 무검열 퀄리티 최상.",
+    sizeGb: 13.7,
+    summary: "30B 대형 지능인데 MoE 구조로 토큰당 3B만 연산! 32GB RAM에서 범용 스토리·무검열 전개 모두 강력해요.",
     downloadUrl:
       "https://huggingface.co/mradermacher/Qwen3-30B-A3B-abliterated-GGUF/resolve/main/Qwen3-30B-A3B-abliterated.Q3_K_M.gguf",
-    recommended: true,
   },
   {
     id: "gemma3-12b-abliterated",
     name: "Gemma 3 12B 무검열",
     fileName: "gemma-3-12b-it-abliterated.q4_k_m.gguf",
-    badge: "추천 · 문장력 최상",
+    badge: "한국어 감성 · 12B",
     sizeLabel: "6.8 GB",
-    summary: "최신 Gemma 3 12B 완전 무검열 버전. 한국어 로맨스·감정 묘사가 매우 자연스럽고 용량도 적당해요.",
+    sizeGb: 6.8,
+    summary: "Gemma 3 12B abliterated 버전. 한국어 로맨스·감정 묘사가 부드럽고 용량이 적당해요.",
     downloadUrl:
       "https://huggingface.co/mlabonne/gemma-3-12b-it-abliterated-GGUF/resolve/main/gemma-3-12b-it-abliterated.q4_k_m.gguf",
-    recommended: true,
   },
   {
     id: "qwen3-14b-abliterated",
@@ -302,6 +457,7 @@ export const CURATED_LOCAL_CHAT_MODELS: CuratedLocalChatModel[] = [
     fileName: "mlabonne_Qwen3-14B-abliterated-Q4_K_M.gguf",
     badge: "14B 고지능 · 무검열",
     sizeLabel: "8.4 GB",
+    sizeGb: 8.4,
     summary: "14B 밀집 모델 + 정밀 양자화. 복잡한 세계관 설정 유지와 입체적인 대화 전개에 강해요.",
     downloadUrl:
       "https://huggingface.co/bartowski/mlabonne_Qwen3-14B-abliterated-GGUF/resolve/main/mlabonne_Qwen3-14B-abliterated-Q4_K_M.gguf",
@@ -312,6 +468,7 @@ export const CURATED_LOCAL_CHAT_MODELS: CuratedLocalChatModel[] = [
     fileName: "gemma-2-9b-it-abliterated-Q4_K_M.gguf",
     badge: "가벼운 9B · 무검열",
     sizeLabel: "5.4 GB",
+    sizeGb: 5.4,
     summary: "용량을 아끼면서 빠르게 돌리고 싶을 때 좋은 9B 무검열 모델이에요.",
     downloadUrl:
       "https://huggingface.co/bartowski/gemma-2-9b-it-abliterated-GGUF/resolve/main/gemma-2-9b-it-abliterated-Q4_K_M.gguf",
@@ -322,6 +479,7 @@ export const CURATED_LOCAL_CHAT_MODELS: CuratedLocalChatModel[] = [
     fileName: "EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf",
     badge: "한국어 특화 · 경량",
     sizeLabel: "4.4 GB",
+    sizeGb: 4.4,
     summary: "LG AI연구원 한국어 특화 모델. 가벼운 용량으로 자연스러운 일상·로맨스 말투를 내줘요.",
     downloadUrl:
       "https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct-GGUF/resolve/main/EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf",

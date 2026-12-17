@@ -164,6 +164,9 @@ fn default_negative_prompt() -> String {
     "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality"
         .to_string()
 }
+fn default_auto() -> String {
+    "auto".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -230,6 +233,8 @@ pub struct AppSettings {
     pub blur_media: bool,
     #[serde(default)]
     pub use_image_background: bool,
+    #[serde(default = "default_auto")]
+    pub performance_preset: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -265,6 +270,19 @@ pub struct SaveSettingsInput {
     pub setup_completed: Option<bool>,
     pub blur_media: Option<bool>,
     pub use_image_background: Option<bool>,
+    pub performance_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub gpu_name: String,
+    pub vram_mb: u64,
+    pub ram_gb: u64,
+    pub cpu_cores: usize,
+    pub has_discrete_gpu: bool,
+    pub recommended_tier: String,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,5 +1,6 @@
 use crate::models::{
-    EmbeddedPromptEngineStatus, EngineInstallProgressPayload, ModelDownloadProgressPayload,
+    EmbeddedPromptEngineStatus, EngineInstallProgressPayload, HardwareProfile,
+    ModelDownloadProgressPayload,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -24,12 +25,283 @@ const DEFAULT_CHAT_GGUF_URL: &str =
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 static START_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static INFERENCE_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static BEST_VULKAN_DEVICE: OnceLock<Option<String>> = OnceLock::new();
+static HARDWARE_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
 static CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 static ACTIVE_MODEL: OnceLock<Mutex<String>> = OnceLock::new();
 static ACTIVE_GPU_LAYERS: OnceLock<Mutex<i32>> = OnceLock::new();
+static ACTIVE_PRESET: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn start_lock() -> &'static AsyncMutex<()> {
     START_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn inference_lock() -> &'static AsyncMutex<()> {
+    INFERENCE_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn active_preset_slot() -> &'static Mutex<String> {
+    ACTIVE_PRESET.get_or_init(|| Mutex::new(String::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_total_ram_gb() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut mem = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+    if ok != 0 && mem.ull_total_phys > 0 {
+        ((mem.ull_total_phys as f64) / (1024.0 * 1024.0 * 1024.0)).round() as u64
+    } else {
+        16
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_total_ram_gb() -> u64 {
+    16
+}
+
+fn detect_gpu_and_vram(data_dir: &Path) -> (String, u64, bool) {
+    // 1) Fast & exact NVIDIA probe via nvidia-smi
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()) {
+                    let parts: Vec<&str> = first_line.split(',').collect();
+                    if parts.len() >= 2 {
+                        let name = parts[0].trim().to_string();
+                        let vram = parts[1].trim().parse::<u64>().unwrap_or(0);
+                        if !name.is_empty() && vram > 0 {
+                            return (name, vram, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: probe llama-server --list-devices (works for AMD Radeon RX / Intel Arc too)
+    let bin = server_binary_path(data_dir);
+    if bin.exists() {
+        let mut cmd = std::process::Command::new(&bin);
+        if let Some(parent) = bin.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.arg("--list-devices");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(out) = cmd.output() {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut fallback_dev: Option<(String, u64, bool)> = None;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some((dev, desc)) = trimmed.split_once(':') {
+                    if !dev.trim().starts_with("Vulkan") {
+                        continue;
+                    }
+                    let d_lower = desc.to_lowercase();
+                    let discrete = d_lower.contains("nvidia")
+                        || d_lower.contains("geforce")
+                        || d_lower.contains("rtx")
+                        || d_lower.contains("gtx")
+                        || d_lower.contains("radeon rx");
+                    let name = desc.split('(').next().unwrap_or(desc).trim().to_string();
+                    let vram_mb = desc
+                        .split('(')
+                        .nth(1)
+                        .and_then(|s| s.split("MiB").next())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if discrete {
+                        return (name, vram_mb, true);
+                    }
+                    if fallback_dev.is_none() {
+                        fallback_dev = Some((name, vram_mb, false));
+                    }
+                }
+            }
+            if let Some(fb) = fallback_dev {
+                return fb;
+            }
+        }
+    }
+
+    ("내장 그래픽 / CPU 모드".to_string(), 0, false)
+}
+
+pub fn detect_hardware_profile(data_dir: &Path) -> HardwareProfile {
+    HARDWARE_PROFILE
+        .get_or_init(|| {
+            let ram_gb = detect_total_ram_gb();
+            let cpu_cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            let (gpu_name, vram_mb, has_discrete_gpu) = detect_gpu_and_vram(data_dir);
+
+            let recommended_tier = if has_discrete_gpu && vram_mb >= 10_000 {
+                "high".to_string()
+            } else if has_discrete_gpu && vram_mb >= 5_400 {
+                "balanced".to_string()
+            } else {
+                "low".to_string()
+            };
+
+            let vram_gb = (vram_mb as f64) / 1024.0;
+            let summary = if has_discrete_gpu && vram_mb >= 10_000 {
+                format!(
+                    "고성능 외장 GPU({vram_gb:.1}GB VRAM · {ram_gb}GB RAM) 감지! 12B~14B 고정밀 무검열 모델도 최고 품질로 쾌적하게 돌릴 수 있어요."
+                )
+            } else if has_discrete_gpu && vram_mb >= 5_400 {
+                format!(
+                    "외장 GPU({vram_gb:.1}GB VRAM · {ram_gb}GB RAM) 감지! 5.4GB 이하 모델은 GPU에 100% 올라가 초고속(3~5초)으로 답해요."
+                )
+            } else {
+                format!(
+                    "경량 환경({ram_gb}GB RAM) 감지! 가벼운 4~5GB 모델이나 설치가 필요 없는 기본 Gemini 작가를 추천해요."
+                )
+            };
+
+            HardwareProfile {
+                gpu_name,
+                vram_mb,
+                ram_gb,
+                cpu_cores,
+                has_discrete_gpu,
+                recommended_tier,
+                summary,
+            }
+        })
+        .clone()
+}
+
+pub fn resolve_effective_preset(preset: &str, data_dir: &Path) -> String {
+    match preset.trim().to_lowercase().as_str() {
+        "low" => "low".to_string(),
+        "balanced" => "balanced".to_string(),
+        "high" => "high".to_string(),
+        _ => detect_hardware_profile(data_dir).recommended_tier,
+    }
+}
+
+/// Detect the best discrete Vulkan GPU (e.g. NVIDIA RTX / AMD Radeon RX) over slow integrated Intel graphics.
+/// Prevents dual-GPU laptops from defaulting to `Vulkan0` (Intel iGPU) instead of `Vulkan1` (RTX GPU).
+fn detect_best_vulkan_device(bin: &Path) -> Option<String> {
+    BEST_VULKAN_DEVICE
+        .get_or_init(|| {
+            let mut cmd = std::process::Command::new(bin);
+            if let Some(parent) = bin.parent() {
+                cmd.current_dir(parent);
+            }
+            cmd.arg("--list-devices");
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output = cmd.output().ok()?;
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some((dev, desc)) = trimmed.split_once(':') {
+                    let dev_clean = dev.trim();
+                    if dev_clean.starts_with("Vulkan") {
+                        candidates.push((dev_clean.to_string(), desc.to_lowercase()));
+                    }
+                }
+            }
+            // Strongly prefer discrete NVIDIA / AMD Radeon RX GPUs over integrated Intel graphics
+            if let Some((dev, _)) = candidates.iter().find(|(_, d)| {
+                d.contains("nvidia")
+                    || d.contains("geforce")
+                    || d.contains("rtx")
+                    || d.contains("gtx")
+                    || d.contains("radeon rx")
+            }) {
+                return Some(dev.clone());
+            }
+            candidates.into_iter().next().map(|(dev, _)| dev)
+        })
+        .clone()
+}
+
+/// Ask local ComfyUI (if running) to unload cached diffusion models from VRAM so the local LLM
+/// gets the full discrete GPU memory without WDDM shared-RAM slowdowns.
+pub async fn free_comfyui_vram() {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return;
+    };
+    let _ = client
+        .post("http://127.0.0.1:8188/free")
+        .json(&serde_json::json!({
+            "unload_models": true,
+            "free_memory": true
+        }))
+        .send()
+        .await;
+}
+
+/// Acquire exclusive inference guard while streaming from the embedded llama-server so
+/// background ComfyUI image/avatar jobs never kill llama-server mid-stream.
+pub async fn lock_inference() -> tokio::sync::MutexGuard<'static, ()> {
+    inference_lock().lock().await
+}
+
+pub fn is_moe_model(file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    lower.contains("a3b")
+        || lower.contains("moe")
+        || lower.contains("mixtral")
+        || lower.contains("8x7b")
 }
 
 fn child_pid_slot() -> &'static Mutex<Option<u32>> {
@@ -147,8 +419,12 @@ pub fn resolve_model_file(
 
 pub fn friendly_model_label(file_name: &str) -> String {
     let lower = file_name.to_lowercase();
-    if lower.contains("qwen3-30b") {
+    if lower.contains("qwen3-30b") && lower.contains("erotic") {
+        "Qwen3 30B-A3B 무검열 성인소설 (MoE)".to_string()
+    } else if lower.contains("qwen3-30b") {
         "Qwen3 30B-A3B 무검열 (MoE)".to_string()
+    } else if lower.contains("fallen-gemma3-12b") {
+        "Fallen Gemma 3 12B RP (무검열)".to_string()
     } else if lower.contains("gemma-3-12b") {
         "Gemma 3 12B 무검열".to_string()
     } else if lower.contains("qwen3-14b") {
@@ -247,7 +523,9 @@ pub async fn get_status(data_dir: &Path, custom_dir: Option<&str>) -> EmbeddedPr
 }
 
 /// Release GPU VRAM before ComfyUI starts drawing an image/video so 6GB VRAM laptops never OOM.
-pub fn yield_gpu_for_comfyui() {
+/// Waits for any in-flight chat stream to finish first so it NEVER disconnects an active story reply!
+pub async fn yield_gpu_for_comfyui() {
+    let _guard = inference_lock().lock().await;
     let ngl = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(0);
     if ngl > 0 {
         shutdown_embedded_llm();
@@ -260,7 +538,7 @@ pub async fn ensure_running(data_dir: &Path, custom_dir: Option<&str>) -> Result
             .to_string()
     })?;
     // For prompt-helper tasks alongside ComfyUI, run CPU mode (0 VRAM) so image generation never conflicts!
-    ensure_running_model(data_dir, custom_dir, &model, false).await
+    ensure_running_model(data_dir, custom_dir, &model, false, "low").await
 }
 
 pub async fn ensure_running_chat(
@@ -268,12 +546,14 @@ pub async fn ensure_running_chat(
     custom_dir: Option<&str>,
     preferred_model: Option<&str>,
     use_gpu: bool,
+    performance_preset: &str,
 ) -> Result<(String, String), String> {
     let model = resolve_model_file(data_dir, custom_dir, preferred_model).ok_or_else(|| {
         "설치된 내장 로컬 모델이 없어요. 환경 설정에서 로컬 대화 모델을 먼저 설치해 주세요."
             .to_string()
     })?;
-    let url = ensure_running_model(data_dir, custom_dir, &model, use_gpu).await?;
+    let url =
+        ensure_running_model(data_dir, custom_dir, &model, use_gpu, performance_preset).await?;
     Ok((url, model))
 }
 
@@ -302,27 +582,47 @@ pub async fn ensure_running_model(
     custom_dir: Option<&str>,
     model_file: &str,
     use_gpu: bool,
+    performance_preset: &str,
 ) -> Result<String, String> {
+    let hw = detect_hardware_profile(data_dir);
+    let eff_preset = resolve_effective_preset(performance_preset, data_dir);
     let model_path_probe = model_file_path_for(data_dir, custom_dir, model_file);
     let model_size_bytes = fs::metadata(&model_path_probe).map(|m| m.len()).unwrap_or(0);
-    // Smart VRAM-safe layer budget for 6GB–8GB laptop GPUs (auto-falls back lower if needed):
-    // - >11GB (e.g. Qwen3-30B-A3B MoE 13.7GB): offload 12 layers to GPU + MoE experts in 32GB RAM
-    // - 6.2~11GB (e.g. Gemma 3 12B / Qwen3 14B): offload 18 layers to GPU + rest in RAM
-    // - <=6.2GB (e.g. 7B~9B): offload 28 layers to GPU
+    let is_moe = is_moe_model(model_file);
+    let vram_bytes = hw.vram_mb.saturating_mul(1024 * 1024);
+
+    // Hardware + preset aware VRAM layer offloading:
+    // - MoE (e.g. Qwen3-30B-A3B): `--cpu-moe` keeps all 128 giant MoE experts in System RAM while
+    //   offloading ALL lightweight attention + KV cache layers (`-ngl 99`) onto discrete GPU!
+    // - Dense models fitting inside (VRAM - 650MB): `-ngl 99` (100% GPU -> 35–55 tok/s!)
+    // - Dense models slightly larger than VRAM: proportional split tuned by preset
     let desired_ngl: i32 = if !use_gpu || !has_vulkan_runtime(data_dir) {
         0
-    } else if model_size_bytes > 11_000_000_000 {
-        12
-    } else if model_size_bytes > 6_200_000_000 {
-        18
+    } else if is_moe {
+        99
+    } else if vram_bytes > 0 && model_size_bytes + 650_000_000 <= vram_bytes {
+        99
+    } else if model_size_bytes <= 5_400_000_000 {
+        if eff_preset == "low" { 24 } else { 99 }
+    } else if model_size_bytes <= 9_000_000_000 {
+        match eff_preset.as_str() {
+            "high" => 30,
+            "low" => 16,
+            _ => 26,
+        }
     } else {
-        28
+        match eff_preset.as_str() {
+            "high" => 20,
+            "low" => 10,
+            _ => 16,
+        }
     };
 
     let already_matching = {
         let cur_m = active_model_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
         let cur_g = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(-1);
-        cur_m.eq_ignore_ascii_case(model_file) && cur_g == desired_ngl
+        let cur_p = active_preset_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
+        cur_m.eq_ignore_ascii_case(model_file) && cur_g == desired_ngl && cur_p == eff_preset
     };
 
     if already_matching && probe_embedded_alive().await {
@@ -334,7 +634,8 @@ pub async fn ensure_running_model(
     let already_matching_2 = {
         let cur_m = active_model_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
         let cur_g = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(-1);
-        cur_m.eq_ignore_ascii_case(model_file) && cur_g == desired_ngl
+        let cur_p = active_preset_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
+        cur_m.eq_ignore_ascii_case(model_file) && cur_g == desired_ngl && cur_p == eff_preset
     };
     if already_matching_2 && probe_embedded_alive().await {
         return Ok(embedded_llm_base_url());
@@ -360,44 +661,75 @@ pub async fn ensure_running_model(
         );
     }
 
+    // Free ComfyUI cached diffusion models from VRAM before loading llama-server onto discrete GPU
+    if desired_ngl > 0 {
+        free_comfyui_vram().await;
+    }
+
+    let best_gpu_dev = if desired_ngl > 0 {
+        detect_best_vulkan_device(&bin)
+    } else {
+        None
+    };
+
     let threads = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(4, 10))
         .unwrap_or(6);
 
-    // All modern 7B~30B-MoE local chat models support 32K–128K context.
-    // Using 8192 context with Flash Attention + q8_0 KV cache keeps VRAM low while fitting long Korean stories!
-    let ctx_size = "8192";
+    // Context size tuned by performance preset:
+    // - low: 4096 (fastest response & lowest VRAM/heat)
+    // - balanced: 6144 (optimal speed + 8 recent turns + Gemini story_memory)
+    // - high: 8192 (maximum long-form local context)
+    let ctx_size = match eff_preset.as_str() {
+        "low" => "4096",
+        "high" => "8192",
+        _ => "6144",
+    };
 
     let spawn_with_ngl = |ngl: i32| -> Result<tokio::process::Child, String> {
         let mut cmd = Command::new(&bin);
         if let Some(parent) = bin.parent() {
             cmd.current_dir(parent);
         }
-        cmd.args([
-            "-m",
-            &model_path.to_string_lossy(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &EMBEDDED_LLM_PORT.to_string(),
-            "-c",
-            ctx_size,
-            "-fa",
-            "on",
-            "-ctk",
-            "q8_0",
-            "-ctv",
-            "q8_0",
-            "-ngl",
-            &ngl.to_string(),
-            "-t",
-            &threads.to_string(),
-            "--no-webui",
-            "--no-jinja",
-            "--skip-chat-parsing",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        let mut args: Vec<String> = vec![
+            "-m".to_string(),
+            model_path.to_string_lossy().to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            EMBEDDED_LLM_PORT.to_string(),
+            "-c".to_string(),
+            ctx_size.to_string(),
+            "-np".to_string(),
+            "1".to_string(),
+            "-fa".to_string(),
+            "on".to_string(),
+            "-ctk".to_string(),
+            "q8_0".to_string(),
+            "-ctv".to_string(),
+            "q8_0".to_string(),
+            "-ngl".to_string(),
+            ngl.to_string(),
+            "-t".to_string(),
+            threads.to_string(),
+            "--no-webui".to_string(),
+            "--no-jinja".to_string(),
+            "--skip-chat-parsing".to_string(),
+        ];
+        if ngl > 0 {
+            if let Some(ref dev) = best_gpu_dev {
+                args.push("-dev".to_string());
+                args.push(dev.clone());
+            }
+        }
+        if is_moe {
+            args.push("--cpu-moe".to_string());
+            args.push("--load-mode".to_string());
+            args.push("none".to_string());
+        }
+        cmd.args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
         #[cfg(target_os = "windows")]
         {
@@ -417,9 +749,9 @@ pub async fn ensure_running_model(
         }
     }
 
-    // Wait up to 45 seconds for 8B~9B model load
+    // Wait up to 90 seconds for 12B~30B-MoE model load into RAM + GPU
     let mut started = false;
-    for _ in 0..90 {
+    for _ in 0..180 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if probe_embedded_alive().await {
             started = true;
@@ -432,7 +764,7 @@ pub async fn ensure_running_model(
 
     // If GPU offload exited early (e.g. VRAM busy), automatically fall back to lighter offload or pure CPU!
     if !started && actual_ngl > 0 {
-        for fallback_ngl in [8, 0] {
+        for fallback_ngl in [18, 10, 0] {
             if fallback_ngl >= actual_ngl {
                 continue;
             }
@@ -445,7 +777,7 @@ pub async fn ensure_running_model(
                         *slot = Some(pid);
                     }
                 }
-                for _ in 0..90 {
+                for _ in 0..180 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     if probe_embedded_alive().await {
                         started = true;
@@ -469,6 +801,9 @@ pub async fn ensure_running_model(
         if let Ok(mut g) = active_gpu_slot().lock() {
             *g = actual_ngl;
         }
+        if let Ok(mut p) = active_preset_slot().lock() {
+            *p = eff_preset;
+        }
         return Ok(embedded_llm_base_url());
     }
 
@@ -482,6 +817,9 @@ pub fn shutdown_embedded_llm() {
     }
     if let Ok(mut g) = active_gpu_slot().lock() {
         *g = 0;
+    }
+    if let Ok(mut p) = active_preset_slot().lock() {
+        p.clear();
     }
     if let Some(pid) = pid_opt {
         #[cfg(target_os = "windows")]

@@ -3,6 +3,7 @@ import {
   ArrowDownCircle,
   Check,
   CheckCircle2,
+  Cpu,
   Download,
   FileDown,
   FileUp,
@@ -28,11 +29,16 @@ import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
 import {
   CURATED_LOCAL_CHAT_MODELS,
+  PERFORMANCE_PRESETS,
+  evaluateLocalModelFit,
+  pickBestLocalModelForPreset,
   type AgyStatus,
   type AppSettings,
   type CharacterGender,
   type EmbeddedPromptEngineStatus,
+  type HardwareProfile,
   type LlmStatus,
+  type PerformancePreset,
   type SaveSettingsInput,
   type UpdateInfo,
 } from "../types";
@@ -137,6 +143,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [checkingImgPromptLlm, setCheckingImgPromptLlm] = useState(false);
 
   const [embeddedStatus, setEmbeddedStatus] = useState<EmbeddedPromptEngineStatus | null>(null);
+  const [hwProfile, setHwProfile] = useState<HardwareProfile | null>(null);
+  const [performancePreset, setPerformancePreset] = useState<PerformancePreset>("auto");
   const [embeddedChatModel, setEmbeddedChatModel] = useState("");
   const [embeddedLlmGpu, setEmbeddedLlmGpu] = useState(true);
   const [geminiSupportEnabled, setGeminiSupportEnabled] = useState(true);
@@ -193,7 +201,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setEmbeddedLlmGpu(settings.embeddedLlmGpu ?? true);
       setGeminiSupportEnabled(settings.geminiSupportEnabled ?? true);
       setLlmModelsDir(settings.llmModelsDir || "");
+      setPerformancePreset(
+        (["auto", "low", "balanced", "high"].includes(settings.performancePreset)
+          ? settings.performancePreset
+          : "auto") as PerformancePreset
+      );
       setSettingsIoNote(null);
+      void api
+        .getHardwareProfile()
+        .then(setHwProfile)
+        .catch(() => {});
       setLlmStatus(null);
       setImagePromptProvider(
         settings.imagePromptProvider === "embedded"
@@ -387,6 +404,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setupCompleted: settings?.setupCompleted ?? true,
         blurMedia: settings?.blurMedia ?? false,
         useImageBackground: settings?.useImageBackground ?? false,
+        performancePreset,
       });
       await onRecheckAgy();
       onClose();
@@ -523,7 +541,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
                       <span>StoryChat 버전</span>
                       <Badge variant="default">
-                        v{updateInfo?.currentVersion || "0.3.1"}
+                        v{updateInfo?.currentVersion || "0.3.2"}
                       </Badge>
                     </div>
                     <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
@@ -970,7 +988,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         )}
                       </div>
                       <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
-                        외부 프로그램 없이 앱 안에서 바로 돌려요. 설치한 <strong>8B~9B 모델 하나</strong>로 무검열 대화부터 이미지 영어 프롬프트·캐릭터 외형까지 모두 처리합니다. (창을 닫아도 다운로드가 계속돼요)
+                        외부 프로그램 없이 앱 안에서 바로 돌려요. 설치한 <strong>로컬 모델 하나</strong>로 무검열 대화부터 장면 연출·캐릭터 외형까지 모두 처리합니다. (창을 닫아도 다운로드가 계속돼요)
                       </p>
                     </div>
 
@@ -1009,6 +1027,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
                       </Button>
+                    </div>
+                  </div>
+
+                  {/* Auto-Detected PC Hardware Profile & Performance Tier Selector */}
+                  <div className="p-3 rounded-lg bg-amber-400/[0.05] border border-amber-300/25 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Cpu className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <span className="text-[11.5px] font-semibold text-zinc-100 truncate">
+                          {hwProfile
+                            ? `내 PC 자동 감지: ${hwProfile.gpuName}`
+                            : "내 PC 사양을 확인하고 있어요..."}
+                        </span>
+                      </div>
+                      {hwProfile && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {hwProfile.vramMb > 0 && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] border-emerald-400/35 text-emerald-200 bg-emerald-500/10"
+                            >
+                              VRAM {(hwProfile.vramMb / 1024).toFixed(1)} GB
+                            </Badge>
+                          )}
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] border-white/15 text-zinc-200"
+                          >
+                            RAM {hwProfile.ramGb} GB
+                          </Badge>
+                        </div>
+                      )}
+                    </div>
+                    {hwProfile?.summary && (
+                      <p className="text-[10.5px] text-amber-100/80 leading-relaxed">
+                        {hwProfile.summary}
+                      </p>
+                    )}
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {PERFORMANCE_PRESETS.map((p) => {
+                        const active = performancePreset === p.id;
+                        const isHwMatch = hwProfile?.recommendedTier === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setPerformancePreset(p.id)}
+                            className={cn(
+                              "px-2.5 py-1.5 rounded-lg border text-left transition cursor-pointer",
+                              active
+                                ? "bg-amber-400/18 border-amber-300/55 text-amber-100"
+                                : "bg-[#121216] border-white/[0.08] text-zinc-300 hover:border-white/[0.18]"
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-semibold truncate">
+                                {p.shortLabel}
+                              </span>
+                              {isHwMatch && (
+                                <span className="text-[9px] px-1 rounded bg-emerald-500/20 text-emerald-300 shrink-0">
+                                  추천
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[9.5px] text-zinc-400 mt-0.5 truncate">
+                              {p.id === "auto"
+                                ? "내 사양 자동"
+                                : p.id === "low"
+                                ? "4K · 초쾌적"
+                                : p.id === "balanced"
+                                ? "6K · 균형"
+                                : "8K · 장편"}
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -1134,6 +1229,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           (!embeddedChatModel &&
                             embeddedStatus?.activeModelFile.toLowerCase() ===
                               m.fileName.toLowerCase()));
+                      const fit = evaluateLocalModelFit(m, hwProfile);
+                      const isTopPick =
+                        m.id === pickBestLocalModelForPreset(hwProfile, performancePreset);
 
                       return (
                         <div
@@ -1148,6 +1246,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             "p-2.5 rounded-lg border transition space-y-1.5",
                             isSelected
                               ? "bg-amber-400/12 border-amber-400/50 cursor-pointer"
+                              : isTopPick
+                              ? "bg-emerald-500/[0.06] border-emerald-400/35 cursor-pointer"
                               : isInstalled && !m.helperOnly
                               ? "bg-[#16161B] border-white/[0.08] hover:border-white/[0.2] cursor-pointer"
                               : "bg-[#141418] border-white/[0.06]"
@@ -1159,11 +1259,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <span className="text-[12px] font-semibold text-zinc-100">
                                   {m.name}
                                 </span>
+                                {isTopPick && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[9.5px] px-1.5 py-0 border-emerald-400/45 text-emerald-200 bg-emerald-500/15"
+                                  >
+                                    ★ 내 PC 1순위
+                                  </Badge>
+                                )}
                                 <Badge
-                                  variant={m.recommended ? "amber" : "secondary"}
-                                  className="text-[9.5px] px-1.5 py-0"
+                                  variant="outline"
+                                  className={cn(
+                                    "text-[9.5px] px-1.5 py-0",
+                                    fit.level === "fast"
+                                      ? "border-emerald-400/35 text-emerald-300 bg-emerald-500/10"
+                                      : fit.level === "slow"
+                                      ? "border-rose-400/35 text-rose-300 bg-rose-500/10"
+                                      : "border-amber-300/30 text-amber-200 bg-amber-400/10"
+                                  )}
                                 >
-                                  {m.badge}
+                                  {fit.badge}
                                 </Badge>
                                 <span className="text-[10px] text-zinc-500">
                                   {m.sizeLabel}
@@ -1357,7 +1472,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       장면 이미지 프롬프트 작성 방식
                     </div>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
-                      채팅은 Gemini를 쓰면서, 이미지용 영어 설명만 내장 경량 도우미가 작성하게 분리할 수 있어요.
+                      채팅은 Gemini를 쓰면서, 이미지 장면 설명만 내장 도우미가 작성하게 분리할 수 있어요.
                     </p>
                   </div>
 
@@ -1389,7 +1504,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       <div className="text-[12px] font-semibold">내장 경량 도우미 (하이브리드)</div>
                       <div className="text-[10.5px] text-zinc-400 mt-0.5">
-                        장면 텍스트 → 영어 이미지 설명 전용
+                        장면 텍스트 → 이미지 설명 자동 작성 전용
                       </div>
                     </button>
                   </div>

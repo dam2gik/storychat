@@ -295,6 +295,7 @@ impl Database {
             setup_completed,
             blur_media: get_val("blur_media", "0") == "1",
             use_image_background: get_val("use_image_background", "0") == "1",
+            performance_preset: get_val("performance_preset", "auto"),
         }
     }
 
@@ -440,6 +441,17 @@ impl Database {
             use_image_background: input
                 .use_image_background
                 .unwrap_or(current.use_image_background),
+            performance_preset: {
+                let raw = input
+                    .performance_preset
+                    .unwrap_or(current.performance_preset)
+                    .trim()
+                    .to_lowercase();
+                match raw.as_str() {
+                    "low" | "balanced" | "high" | "auto" => raw,
+                    _ => "auto".to_string(),
+                }
+            },
         };
 
         self.write_settings_json(&next)?;
@@ -954,6 +966,20 @@ impl Database {
             .map_err(|e| format!("Failed to clear messages: {e}"))?;
         self.set_book_conversation_id(book_id, None)?;
         let _ = self.update_book_story_memory(book_id, "");
+        Ok(())
+    }
+
+    pub fn update_message_image_prompt(
+        &self,
+        message_id: &str,
+        image_prompt: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE messages SET image_prompt = ?1 WHERE id = ?2",
+                params![image_prompt.trim(), message_id],
+            )
+            .map_err(|e| format!("Failed to update message image prompt: {e}"))?;
         Ok(())
     }
 
@@ -1930,6 +1956,7 @@ mod tests {
                 setup_completed: Some(true),
                 blur_media: Some(true),
                 use_image_background: Some(true),
+                performance_preset: Some("balanced".to_string()),
             })
             .expect("save settings");
 

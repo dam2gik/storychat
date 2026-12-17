@@ -21,10 +21,15 @@ import { downloadStore, useBackgroundDownloads } from "@/lib/downloadStore";
 import {
   CURATED_IMAGE_MODELS,
   CURATED_LOCAL_CHAT_MODELS,
+  PERFORMANCE_PRESETS,
+  evaluateLocalModelFit,
+  pickBestLocalModelForPreset,
   type AppSettings,
   type CharacterGender,
   type EmbeddedPromptEngineStatus,
+  type HardwareProfile,
   type LocalArtEngineStatus,
+  type PerformancePreset,
   type SaveSettingsInput,
 } from "../types";
 import { cn } from "@/lib/utils";
@@ -50,15 +55,18 @@ const STEPS = [
 ] as const;
 
 const FEATURED_LLM_IDS = [
-  "gemma3-12b-abliterated",
-  "qwen3-30b-a3b-abliterated",
+  "fallen-gemma3-12b-fast",
+  "qwen3-30b-a3b-erotic",
   "exaone-35-78b",
 ];
 
 const LLM_FIT_HINTS: Record<string, string> = {
-  "gemma3-12b-abliterated": "가장 균형 잡힌 추천 · 16GB~32GB RAM · 자연스러운 한국어 감정 묘사",
-  "qwen3-30b-a3b-abliterated": "32GB RAM 최강 추천 · 30B 지능인데 MoE 고속 연산 · 무검열 최상",
-  "exaone-35-78b": "가볍고 빠른 한국어 특화 · 용량 절약 · 일상·로맨스에 최적화",
+  "fallen-gemma3-12b-fast": "가장 추천! 6GB GPU에 100% 올라가 초고속 응답 + 회피 없는 12B 무검열 RP",
+  "fallen-gemma3-12b": "8GB+ GPU 추천 · 12B 고정밀 Q4 무검열 RP 파인튜닝",
+  "qwen3-30b-a3b-erotic": "32GB RAM 전용 · 30B 최강 지능 + 성인 픽션 특화 (응답은 다소 느림)",
+  "qwen3-30b-a3b-abliterated": "32GB RAM 범용 30B MoE · 탄탄한 장편 전개와 추론력",
+  "gemma3-12b-abliterated": "부드러운 한국어 감성 묘사 · 12B abliterated 버전",
+  "exaone-35-78b": "가볍고 빠른 한국어 특화 · 6GB GPU 100% 고속 · 일상·로맨스에 최적화",
   "qwen3-14b-abliterated": "14B 고지능 밀집 모델 · 복잡한 세계관 설정 유지에 강함",
   "gemma2-9b-abliterated": "9B 경량 무검열 · 빠른 응답과 무난한 표현력",
 };
@@ -130,6 +138,10 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
   const [embeddedStatus, setEmbeddedStatus] = useState<EmbeddedPromptEngineStatus | null>(
     null
   );
+  const [hwProfile, setHwProfile] = useState<HardwareProfile | null>(null);
+  const [performancePreset, setPerformancePreset] = useState<PerformancePreset>(
+    (settings.performancePreset as PerformancePreset) || "auto"
+  );
   const [llmError, setLlmError] = useState<string | null>(null);
 
   // Step 3 state (Image Engine)
@@ -151,13 +163,17 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     (t) => t.id === "art-engine" && t.status === "running"
   );
 
-  // Refresh local engine statuses when wizard opens or downloads complete
+  // Refresh local engine statuses & hardware profile when wizard opens or downloads complete
   const refreshStatuses = async () => {
     try {
-      const [emb, art] = await Promise.all([
+      const [emb, art, hw] = await Promise.all([
         api.getEmbeddedPromptEngineStatus().catch(() => null),
         api.getLocalArtEngineStatus().catch(() => null),
+        api.getHardwareProfile().catch(() => null),
       ]);
+      if (hw) {
+        setHwProfile(hw);
+      }
       if (emb) {
         setEmbeddedStatus(emb);
         if (!embeddedChatModel && emb.installedModels.length > 0) {
@@ -191,6 +207,11 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     setEmbeddedChatModel(settings.embeddedChatModel || "");
     setEmbeddedLlmGpu(settings.embeddedLlmGpu ?? true);
     setGeminiSupportEnabled(settings.geminiSupportEnabled ?? true);
+    setPerformancePreset(
+      (["auto", "low", "balanced", "high"].includes(settings.performancePreset)
+        ? settings.performancePreset
+        : "auto") as PerformancePreset
+    );
     setImageProvider(settings.imageProvider === "agy" ? "agy" : "comfyui");
     setComfyuiCheckpoint(settings.comfyuiCheckpoint || "");
     setLlmError(null);
@@ -245,6 +266,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     setupCompleted: markCompleted,
     blurMedia: localBlur,
     useImageBackground: settings.useImageBackground ?? false,
+    performancePreset,
   });
 
   const persistLlmDirIfChanged = async () => {
@@ -416,9 +438,12 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     }
   };
 
+  const bestModelIdForPc = pickBestLocalModelForPreset(hwProfile, performancePreset);
   const displayedLlms = showAllLlms
     ? CURATED_LOCAL_CHAT_MODELS
-    : CURATED_LOCAL_CHAT_MODELS.filter((m) => FEATURED_LLM_IDS.includes(m.id));
+    : CURATED_LOCAL_CHAT_MODELS.filter(
+        (m) => FEATURED_LLM_IDS.includes(m.id) || m.id === bestModelIdForPc
+      );
 
   const featuredImageModels = CURATED_IMAGE_MODELS.filter((m) =>
     FEATURED_IMAGE_MODEL_IDS.includes(m.id)
@@ -693,6 +718,89 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
               {chatProvider === "embedded" && (
                 <div className="space-y-3">
+                  {/* Auto-Detected PC Hardware Profile & Performance Tier Selector */}
+                  <div className="rounded-xl border border-amber-300/25 bg-amber-400/[0.05] p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Cpu className="w-4 h-4 text-amber-300 shrink-0" />
+                        <span className="text-[12.5px] font-semibold text-zinc-100 truncate">
+                          {hwProfile
+                            ? `내 PC 자동 감지: ${hwProfile.gpuName}`
+                            : "내 PC 사양을 자동으로 확인하고 있어요..."}
+                        </span>
+                      </div>
+                      {hwProfile && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {hwProfile.vramMb > 0 && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px] border-emerald-400/35 text-emerald-200 bg-emerald-500/10"
+                            >
+                              VRAM {(hwProfile.vramMb / 1024).toFixed(1)} GB
+                            </Badge>
+                          )}
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] border-white/15 text-zinc-200"
+                          >
+                            RAM {hwProfile.ramGb} GB
+                          </Badge>
+                        </div>
+                      )}
+                    </div>
+                    {hwProfile?.summary && (
+                      <p className="text-[11.5px] text-amber-100/85 leading-relaxed">
+                        {hwProfile.summary}
+                      </p>
+                    )}
+
+                    {/* Performance Preset Picker (Auto / Low / Balanced / High) */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-medium text-zinc-300">
+                        실행 성능 모드 (저사양 · 균형 · 최고사양 직접 선택 가능)
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                        {PERFORMANCE_PRESETS.map((p) => {
+                          const active = performancePreset === p.id;
+                          const isHwMatch = hwProfile?.recommendedTier === p.id;
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => setPerformancePreset(p.id)}
+                              className={cn(
+                                "px-2.5 py-2 rounded-lg border text-left transition cursor-pointer",
+                                active
+                                  ? "bg-amber-400/18 border-amber-300/55 text-amber-100"
+                                  : "bg-black/30 border-white/[0.08] text-zinc-300 hover:border-white/[0.18]"
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[11.5px] font-semibold truncate">
+                                  {p.shortLabel}
+                                </span>
+                                {isHwMatch && (
+                                  <span className="text-[9.5px] px-1 rounded bg-emerald-500/20 text-emerald-300 shrink-0">
+                                    추천
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-zinc-400 mt-0.5 line-clamp-1">
+                                {p.id === "auto"
+                                  ? "내 사양 자동"
+                                  : p.id === "low"
+                                  ? "4K · 초쾌적"
+                                  : p.id === "balanced"
+                                  ? "6K · 균형"
+                                  : "8K · 장편"}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
                   {/* GPU + Gemini Support toggles */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 flex items-center justify-between gap-3">
@@ -739,7 +847,9 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                         onClick={() => setShowAllLlms((v) => !v)}
                         className="text-[11.5px] text-amber-300/90 hover:text-amber-200 cursor-pointer"
                       >
-                        {showAllLlms ? "추천 3종만 보기" : "전체 5종 모두 보기"}
+                        {showAllLlms
+                          ? "추천 3종만 보기"
+                          : `전체 ${CURATED_LOCAL_CHAT_MODELS.length}종 모두 보기`}
                       </button>
                     </div>
 
@@ -762,6 +872,8 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                         const dlTask = backgroundTasks.find(
                           (t) => t.id === `model:${model.id}` && t.status === "running"
                         );
+                        const fit = evaluateLocalModelFit(model, hwProfile);
+                        const isTopPick = model.id === bestModelIdForPc;
 
                         return (
                           <div
@@ -770,20 +882,37 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                               "rounded-xl border p-3.5 transition",
                               isSelected
                                 ? "bg-amber-400/[0.09] border-amber-300/45"
+                                : isTopPick
+                                ? "bg-emerald-500/[0.05] border-emerald-400/35"
                                 : "bg-black/25 border-white/[0.08] hover:border-white/[0.15]"
                             )}
                           >
                             <div className="flex items-start justify-between gap-3">
                               <div className="min-w-0 space-y-1">
-                                <div className="flex items-center gap-2 flex-wrap">
+                                <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="text-[13px] font-semibold text-zinc-100">
                                     {model.name}
                                   </span>
+                                  {isTopPick && (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[10px] border-emerald-400/45 text-emerald-200 bg-emerald-500/15"
+                                    >
+                                      ★ 내 PC 1순위 추천
+                                    </Badge>
+                                  )}
                                   <Badge
                                     variant="outline"
-                                    className="text-[10px] border-amber-300/30 text-amber-200 bg-amber-400/10"
+                                    className={cn(
+                                      "text-[10px]",
+                                      fit.level === "fast"
+                                        ? "border-emerald-400/35 text-emerald-300 bg-emerald-500/10"
+                                        : fit.level === "slow"
+                                        ? "border-rose-400/35 text-rose-300 bg-rose-500/10"
+                                        : "border-amber-300/30 text-amber-200 bg-amber-400/10"
+                                    )}
                                   >
-                                    {model.badge}
+                                    {fit.badge}
                                   </Badge>
                                   <span className="text-[11px] text-zinc-400">
                                     {model.sizeLabel}
@@ -791,7 +920,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                                   {isInstalled && (
                                     <Badge
                                       variant="outline"
-                                      className="text-[10px] border-emerald-400/35 text-emerald-300 bg-emerald-500/10"
+                                      className="text-[10px] border-sky-400/35 text-sky-300 bg-sky-500/10"
                                     >
                                       설치됨
                                     </Badge>
@@ -800,6 +929,11 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                                 <p className="text-[11.5px] text-zinc-300/90">
                                   {LLM_FIT_HINTS[model.id] || model.summary}
                                 </p>
+                                {hwProfile && (
+                                  <p className="text-[10.5px] text-zinc-400">
+                                    {fit.reason}
+                                  </p>
+                                )}
                               </div>
 
                               <div className="shrink-0">
@@ -1188,6 +1322,13 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                   <span className="text-zinc-400">이야기 작가</span>
                   <span className="font-medium text-amber-200 text-right">
                     {selectedLlmLabel}
+                  </span>
+                </div>
+                <div className="px-4 py-3 flex items-center justify-between gap-4">
+                  <span className="text-zinc-400">실행 성능 모드</span>
+                  <span className="font-medium text-zinc-100">
+                    {PERFORMANCE_PRESETS.find((p) => p.id === performancePreset)
+                      ?.label || "자동 (내 PC 맞춤)"}
                   </span>
                 </div>
                 <div className="px-4 py-3 flex items-center justify-between gap-4">

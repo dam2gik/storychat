@@ -338,10 +338,12 @@ export const ChatStage: React.FC<ChatStageProps> = ({
     }
   };
 
-  const openCustomPromptEditor = (msg: Message) => {
+  const openCustomPromptEditor = (msg: Message, attachedImages: LibraryImage[] = []) => {
+    const existingPrompt =
+      msg.imagePrompt?.trim() || attachedImages[0]?.prompt?.trim() || "";
     setPromptEditMsgId(msg.id);
     setCustomPromptDraft(
-      msg.imagePrompt ||
+      existingPrompt ||
         `${msg.sceneTitle || book.title} — ${msg.content.slice(0, 180)}`
     );
   };
@@ -630,7 +632,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                         size="xs"
                         variant="ghost"
                         disabled={Boolean(imgStatus)}
-                        onClick={() => openCustomPromptEditor(msg)}
+                        onClick={() => openCustomPromptEditor(msg, attachedImages)}
                       >
                         설명 수정
                       </Button>

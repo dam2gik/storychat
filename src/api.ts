@@ -15,6 +15,7 @@ import type {
   EngineInstallProgressPayload,
   ExportResult,
   GenerateStudioImageInput,
+  HardwareProfile,
   ImageProgressPayload,
   LibraryImage,
   LlmStatus,
@@ -51,6 +52,7 @@ export const api = {
   getLocalArtEngineStatus: () => invoke<LocalArtEngineStatus>("get_local_art_engine_status"),
   startLocalArtEngine: () => invoke<LocalArtEngineStatus>("start_local_art_engine"),
   installLocalArtEngine: () => invoke<LocalArtEngineStatus>("install_local_art_engine"),
+  getHardwareProfile: () => invoke<HardwareProfile>("get_hardware_profile"),
   getEmbeddedPromptEngineStatus: () =>
     invoke<EmbeddedPromptEngineStatus>("get_embedded_prompt_engine_status"),
   installEmbeddedPromptEngine: () =>

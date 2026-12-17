@@ -448,7 +448,8 @@ pub async fn ensure_local_art_engine_running(
     message_id: Option<&str>,
 ) -> Result<String, String> {
     // Release GPU VRAM from embedded llama-server (if GPU-accelerated) so ComfyUI never OOMs on 6GB cards
-    crate::local_llm::yield_gpu_for_comfyui();
+    // Awaits any active chat stream first so ComfyUI never interrupts an ongoing story turn!
+    crate::local_llm::yield_gpu_for_comfyui().await;
 
     if let Some(active) = probe_comfyui_alive(url).await {
         return Ok(active);

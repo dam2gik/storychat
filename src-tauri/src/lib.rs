@@ -524,6 +524,22 @@ async fn install_local_art_engine(app: AppHandle) -> Result<LocalArtEngineStatus
 }
 
 #[tauri::command]
+async fn get_hardware_profile(
+    state: State<'_, AppState>,
+) -> Result<models::HardwareProfile, String> {
+    let data_dir = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "잠시 저장소에 접근할 수 없어요.".to_string())?;
+        db.data_dir.clone()
+    };
+    tokio::task::spawn_blocking(move || local_llm::detect_hardware_profile(&data_dir))
+        .await
+        .map_err(|_| "하드웨어 사양을 확인하지 못했어요.".to_string())
+}
+
+#[tauri::command]
 async fn get_embedded_prompt_engine_status(
     state: State<'_, AppState>,
 ) -> Result<EmbeddedPromptEngineStatus, String> {
@@ -734,6 +750,7 @@ async fn generate_story_ideas(
                 Some(&settings.llm_models_dir),
                 Some(&settings.embedded_chat_model),
                 settings.embedded_llm_gpu,
+                &settings.performance_preset,
             )
             .await
             {
@@ -829,6 +846,7 @@ async fn start_book_opening(
             Some(&settings.llm_models_dir),
             Some(&settings.embedded_chat_model),
             settings.embedded_llm_gpu,
+            &settings.performance_preset,
         )
         .await?;
         let emb = settings_for_embedded_llm(&settings, &url, &model_name);
@@ -921,21 +939,38 @@ async fn send_chat_message(
     };
 
     let provider = resolve_chat_provider(Some(&book), &settings);
-    let output = if provider == "openai_compat" {
-        llm::run_story_chat_turn(&app, &settings, &book, &history_before, trimmed).await?
+    let output_res = if provider == "openai_compat" {
+        llm::run_story_chat_turn(&app, &settings, &book, &history_before, trimmed).await
     } else if provider == "embedded" {
-        let (url, model_name) = local_llm::ensure_running_chat(
+        match local_llm::ensure_running_chat(
             &data_dir,
             Some(&settings.llm_models_dir),
             Some(&settings.embedded_chat_model),
             settings.embedded_llm_gpu,
+            &settings.performance_preset,
         )
-        .await?;
-        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
-        llm::run_story_chat_turn(&app, &emb, &book, &history_before, trimmed).await?
+        .await
+        {
+            Ok((url, model_name)) => {
+                let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+                llm::run_story_chat_turn(&app, &emb, &book, &history_before, trimmed).await
+            }
+            Err(e) => Err(e),
+        }
     } else {
         let prompt = agy::build_chat_prompt(&book, trimmed, is_first_turn, false);
-        agy::run_story_chat_turn(&app, &settings, &book, &prompt).await?
+        agy::run_story_chat_turn(&app, &settings, &book, &prompt).await
+    };
+
+    let output = match output_res {
+        Ok(o) => o,
+        Err(e) => {
+            // Roll back the orphan user message so failed retries never pile up duplicate turns!
+            if let Ok(db) = state.db.lock() {
+                let _ = db.delete_message(&user_message.id);
+            }
+            return Err(e);
+        }
     };
 
     let assistant_message = {
@@ -1011,6 +1046,7 @@ async fn refresh_choices(
                     Some(&settings.llm_models_dir),
                     Some(&settings.embedded_chat_model),
                     settings.embedded_llm_gpu,
+                    &settings.performance_preset,
                 )
                 .await?;
                 let emb = settings_for_embedded_llm(&settings, &url, &model_name);
@@ -1026,6 +1062,7 @@ async fn refresh_choices(
             Some(&settings.llm_models_dir),
             Some(&settings.embedded_chat_model),
             settings.embedded_llm_gpu,
+            &settings.performance_preset,
         )
         .await?;
         let emb = settings_for_embedded_llm(&settings, &url, &model_name);
@@ -1085,6 +1122,7 @@ async fn regenerate_last_turn(
             Some(&settings.llm_models_dir),
             Some(&settings.embedded_chat_model),
             settings.embedded_llm_gpu,
+            &settings.performance_preset,
         )
         .await?;
         let emb = settings_for_embedded_llm(&settings, &url, &model_name);
@@ -1242,39 +1280,24 @@ async fn generate_scene_image(
         }
     }
 
-    // Hybrid Mode: when user enabled the built-in lightweight prompt helper ("embedded")
-    // or a custom OpenAI-compatible endpoint ("openai_compat") and did NOT supply a manual override,
-    // craft the detailed English visual prompt directly from the Korean story scene.
+    // Hybrid Mode & Missing-Meta Guard:
+    // 1) When user enabled built-in ("embedded") or custom ("openai_compat") prompt helper, OR
+    // 2) When the chat model omitted <!--STORYCHAT_META--> so the prompt fell back to raw/truncated Korean prose:
+    // automatically craft a clean English visual illustration prompt from the Korean scene!
     let mut effective_prompt = prompt.clone();
-    if !use_custom_prompt.unwrap_or(false) && !target_msg_content.trim().is_empty() {
-        if settings.image_prompt_provider == "embedded" {
-            let _ = app.emit(
-                "image-progress",
-                models::ImageProgressPayload {
-                    book_id: book.id.clone(),
-                    message_id: message_id.clone(),
-                    status: "generating".to_string(),
-                    detail: "내장 프롬프트 도우미가 장면 설명을 작성하고 있어요...".to_string(),
-                },
-            );
-            if let Ok(embedded_url) =
-                local_llm::ensure_running(&data_dir, Some(&settings.llm_models_dir)).await
-            {
-                if let Ok(crafted) = llm::generate_scene_image_prompt(
-                    &settings,
-                    &book,
-                    &characters,
-                    scene_title.as_deref().unwrap_or(""),
-                    &target_msg_content,
-                    Some(&embedded_url),
-                    None,
-                )
-                .await
-                {
-                    effective_prompt = crafted;
-                }
-            }
-        } else if settings.image_prompt_provider == "openai_compat" {
+    let has_hangul = effective_prompt
+        .chars()
+        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    let needs_auto_prompt = !use_custom_prompt.unwrap_or(false)
+        && !target_msg_content.trim().is_empty()
+        && (settings.image_prompt_provider == "embedded"
+            || settings.image_prompt_provider == "openai_compat"
+            || effective_prompt.trim().is_empty()
+            || has_hangul);
+
+    if needs_auto_prompt {
+        let mut crafted_opt: Option<String> = None;
+        if settings.image_prompt_provider == "openai_compat" {
             let _ = app.emit(
                 "image-progress",
                 models::ImageProgressPayload {
@@ -1295,7 +1318,52 @@ async fn generate_scene_image(
             )
             .await
             {
+                crafted_opt = Some(crafted);
+            }
+        } else {
+            let _ = app.emit(
+                "image-progress",
+                models::ImageProgressPayload {
+                    book_id: book.id.clone(),
+                    message_id: message_id.clone(),
+                    status: "generating".to_string(),
+                    detail: "장면에 어울리는 그림 설명을 다듬고 있어요...".to_string(),
+                },
+            );
+            // Reuse active GPU-accelerated local model if installed so crafting takes ~2-3s
+            if let Ok((embedded_url, model_name)) = local_llm::ensure_running_chat(
+                &data_dir,
+                Some(&settings.llm_models_dir),
+                Some(&settings.embedded_chat_model),
+                settings.embedded_llm_gpu,
+                &settings.performance_preset,
+            )
+            .await
+            {
+                if let Ok(crafted) = llm::generate_scene_image_prompt(
+                    &settings,
+                    &book,
+                    &characters,
+                    scene_title.as_deref().unwrap_or(""),
+                    &target_msg_content,
+                    Some(&embedded_url),
+                    Some(&model_name),
+                )
+                .await
+                {
+                    crafted_opt = Some(crafted);
+                }
+            }
+        }
+
+        if let Some(crafted) = crafted_opt {
+            if !crafted.trim().is_empty() {
                 effective_prompt = crafted;
+                if let Some(mid) = message_id.as_deref() {
+                    if let Ok(db) = state.db.lock() {
+                        let _ = db.update_message_image_prompt(mid, &effective_prompt);
+                    }
+                }
             }
         }
     }
@@ -1859,6 +1927,7 @@ async fn transform_book_to_work(
             Some(&settings.llm_models_dir),
             Some(&settings.embedded_chat_model),
             settings.embedded_llm_gpu,
+            &settings.performance_preset,
         )
         .await?;
         let emb = settings_for_embedded_llm(&settings, &url, &model_name);
@@ -1966,6 +2035,7 @@ pub fn run() {
             get_local_art_engine_status,
             start_local_art_engine,
             install_local_art_engine,
+            get_hardware_profile,
             get_embedded_prompt_engine_status,
             install_embedded_prompt_engine,
             download_embedded_llm_model,
