@@ -182,6 +182,8 @@ export const api = {
   deleteWork: (workId: string) => invoke<void>("delete_work", { workId }),
   exportWork: (bookId: string, workId: string, exportFormat: "html" | "markdown") =>
     invoke<ExportResult>("export_work", { bookId, workId, exportFormat }),
+  getImageThumbnails: (paths: string[]) =>
+    invoke<Record<string, string>>("get_image_thumbnails", { paths }),
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
 
   onChatStream: (cb: (payload: ChatStreamPayload) => void): Promise<UnlistenFn> =>

@@ -1688,7 +1688,10 @@ async fn generate_studio_image(
         narrator_tone: String::new(),
         auto_image: false,
         is_adult: true,
+        adult_intensity: "explicit".to_string(),
         player_gender: String::new(),
+        player_name: String::new(),
+        player_persona: String::new(),
         image_provider: Some(provider.clone()),
         image_model: if provider == "comfyui" && !model_name.is_empty() {
             Some(model_name.clone())
@@ -1997,6 +2000,89 @@ fn export_work(
 }
 
 #[tauri::command]
+async fn get_image_thumbnails(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let thumbs_dir = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "잠시 저장소에 접근할 수 없어요.".to_string())?;
+        db.data_dir.join("thumbs")
+    };
+
+    tokio::task::spawn_blocking(move || {
+        use std::collections::HashMap;
+        use std::path::Path;
+
+        let _ = std::fs::create_dir_all(&thumbs_dir);
+        let mut out: HashMap<String, String> = HashMap::new();
+
+        for raw_path in paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let src = Path::new(trimmed);
+            if !src.is_file() {
+                continue;
+            }
+            let ext = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            // Keep animated WebP/GIF untouched so motion previews stay animated
+            if ext != "png" && ext != "jpg" && ext != "jpeg" {
+                continue;
+            }
+
+            // Deterministic FNV-1a 64-bit cache key from path + modified timestamp
+            let mtime_secs = std::fs::metadata(src)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in trimmed.as_bytes().iter().chain(mtime_secs.to_le_bytes().iter()) {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let thumb_path = thumbs_dir.join(format!("{h:016x}.jpg"));
+
+            if !thumb_path.exists() {
+                if let Ok(img) = image::open(src) {
+                    let thumb = img.thumbnail(420, 420);
+                    let rgb = thumb.to_rgb8();
+                    let tmp_path = thumbs_dir.join(format!("{h:016x}.tmp.jpg"));
+                    if let Ok(mut f) = std::fs::File::create(&tmp_path) {
+                        let mut enc =
+                            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 82);
+                        if enc.encode_image(&rgb).is_ok() {
+                            let _ = std::fs::rename(&tmp_path, &thumb_path);
+                        } else {
+                            let _ = std::fs::remove_file(&tmp_path);
+                        }
+                    }
+                }
+            }
+
+            if thumb_path.exists() {
+                out.insert(
+                    raw_path,
+                    thumb_path.to_string_lossy().to_string(),
+                );
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|_| "썸네일 생성에 실패했어요.".to_string())
+}
+
+#[tauri::command]
 fn open_in_explorer(path: String) -> Result<(), String> {
     export::open_path_in_explorer(&path)
 }
@@ -2080,6 +2166,7 @@ pub fn run() {
             update_work,
             delete_work,
             export_work,
+            get_image_thumbnails,
             open_in_explorer,
         ])
         .build(tauri::generate_context!())
@@ -2126,7 +2213,10 @@ mod tests {
                 narrator_tone: None,
                 auto_image: Some(true),
                 is_adult: Some(true),
+                adult_intensity: None,
                 player_gender: Some("male".to_string()),
+                player_name: None,
+                player_persona: None,
                 image_provider: None,
                 image_model: None,
                 lora_name: None,
@@ -2218,7 +2308,10 @@ mod tests {
                 narrator_tone: None,
                 auto_image: Some(true),
                 is_adult: Some(false),
+                adult_intensity: None,
                 player_gender: Some("male".to_string()),
+                player_name: None,
+                player_persona: None,
                 image_provider: None,
                 image_model: None,
                 lora_name: None,
@@ -2306,7 +2399,10 @@ mod tests {
             narrator_tone: None,
             auto_image: None,
             is_adult: None,
+            adult_intensity: None,
             player_gender: None,
+            player_name: None,
+            player_persona: None,
             image_provider: None,
             image_model: None,
             lora_name: None,
@@ -2322,6 +2418,46 @@ mod tests {
         assert!(after_chars[0].is_protagonist);
         assert_eq!(after_chars[1].name, "루카스");
 
+        // Player persona sync -> protagonist profile + chat prompt
+        let persona_book = db
+            .update_book(UpdateBookInput {
+                id: book.id.clone(),
+                title: None,
+                subtitle: None,
+                genre: None,
+                concept: None,
+                characters: None,
+                art_style: None,
+                narrator_tone: None,
+                auto_image: None,
+                is_adult: None,
+                adult_intensity: Some("unrestricted".to_string()),
+                player_gender: None,
+                player_name: Some("지훈".to_string()),
+                player_persona: Some("25살 복학생 선배, 무뚝뚝하지만 다정함".to_string()),
+                image_provider: None,
+                image_model: None,
+                lora_name: None,
+                lora_strength: None,
+                chat_provider: None,
+                chat_model: None,
+                agy_model: None,
+                cover_image_id: None,
+            })
+            .expect("update persona");
+        assert_eq!(persona_book.adult_intensity, "unrestricted");
+        let protag = db
+            .list_characters(&book.id)
+            .expect("chars after persona")
+            .into_iter()
+            .find(|c| c.is_protagonist)
+            .expect("protagonist");
+        assert_eq!(protag.name, "지훈");
+        assert!(protag.role_summary.contains("복학생"));
+        let persona_prompt = agy::build_chat_prompt(&persona_book, "인사한다", false, false);
+        assert!(persona_prompt.contains("지훈"));
+        assert!(persona_prompt.contains("복학생"));
+
         let _ = fs::remove_dir_all(tmp);
     }
 
@@ -2332,6 +2468,45 @@ mod tests {
         assert!(updater::is_newer_version("0.9.9", "1.0.0"));
         assert!(!updater::is_newer_version("0.2.0", "0.2.0"));
         assert!(!updater::is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn strips_fake_image_lines_and_rescues_leaked_choices() {
+        let leaked = r#"내 심장은 멋대로 두근거렸다.
+
+📸 이미지를 생성합니다: [생성된 이미지: 강채원과 주인공이 카페에서 대화하는 장면]
+
+강채원: "그래요, 오늘 오후 시간 있으세요?"
+
+→ [선택지]
+
+"시간 없는데... 뭐 하시려고요?" – 경계심이 섞인 목소리로 반응하기
+"그런가? 나야 관심 있어." – 대화를 흘러가게 만들기
+"우리는 너무 다르잖아…" – 진중하게 회피하기
+원하시는 선택지를 말씀해주세요 — 이야기는 지금 시작됩니다 ✨"#;
+
+        let (narrative, meta) = agy::extract_story_meta(leaked);
+        assert!(narrative.contains("내 심장은 멋대로 두근거렸다."));
+        assert!(narrative.contains("그래요, 오늘 오후 시간 있으세요?"));
+        assert!(!narrative.contains("📸"));
+        assert!(!narrative.contains("생성된 이미지"));
+        assert!(!narrative.contains("[선택지]"));
+        assert!(!narrative.contains("원하시는 선택지를"));
+        assert_eq!(meta.choices.len(), 3);
+        assert!(meta.choices[0].contains("시간 없는데"));
+
+        let leaked_conclusion = r#"강채연은 미소 지으며 창밖을 바라보았다.
+
+**[결론]**
+- 강채원: *아~? 이건 진짜 놀랐네.*
+
+> **[상황 분기]**
+> 대화가 계속될수록 두 사람의 관계는 점점 더 복잡하게 흘러간다.
+
+당신은 어떻게 할 계획인가요?"#;
+        let (clean2, meta2) = agy::extract_story_meta(leaked_conclusion);
+        assert_eq!(clean2, "강채연은 미소 지으며 창밖을 바라보았다.");
+        assert!(meta2.choices.is_empty());
     }
 }
 

@@ -732,7 +732,8 @@ export const SanctumWebGLCanvas: React.FC<SanctumWebGLCanvasProps> = ({
 
     const resize = () => {
       const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      // Cap raymarched WebGL canvas to 1.0 DPR (~56% fewer shaded pixels on HiDPI laptops, zero visual loss on soft glow)
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.0);
       const w = Math.max(1, Math.floor(rect.width * dpr));
       const h = Math.max(1, Math.floor(rect.height * dpr));
       if (canvas.width !== w || canvas.height !== h) {
@@ -747,19 +748,28 @@ export const SanctumWebGLCanvas: React.FC<SanctumWebGLCanvasProps> = ({
     ro.observe(container);
 
     let rafId = 0;
+    let lastFrameMs = 0;
 
     const render = (nowMs: number) => {
       rafId = window.requestAnimationFrame(render);
       if (document.hidden) return;
 
       const t = (nowMs - startMs) * 0.001;
+      const burstAge = t - burstTimeSec;
+      const isBurstActive = burstAge >= 0 && burstAge < 3.0;
+      const isIgniting = Math.abs(ignitionTargetRef.current - ignitionSmooth) > 0.01;
+      const isInteractive = hoverTarget > 0.01 || isBurstActive || isIgniting;
+      // 60 FPS during active hover / kindling / spark burst; relax to 30 FPS when serene & idle
+      const minInterval = isInteractive ? 15 : 32;
+      if (nowMs - lastFrameMs < minInterval) return;
+      lastFrameMs = nowMs;
+
       mouseSmooth.x += (mouseTarget.x - mouseSmooth.x) * 0.06;
       mouseSmooth.y += (mouseTarget.y - mouseSmooth.y) * 0.06;
       hoverSmooth += (hoverTarget - hoverSmooth) * 0.05;
       ignitionSmooth += (ignitionTargetRef.current - ignitionSmooth) * 0.068;
 
-      const burstAge = t - burstTimeSec;
-      const burstLevel = burstAge >= 0 && burstAge < 3.0 ? Math.exp(-burstAge * 1.85) : 0.0;
+      const burstLevel = isBurstActive ? Math.exp(-burstAge * 1.85) : 0.0;
 
       // Pass 1: Classical Marble Colonnade Sanctum + Centered Golden Flame Light
       gl.disable(gl.BLEND);

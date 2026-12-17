@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -36,6 +36,7 @@ import {
   type UpsertCharacterInput,
 } from "../types";
 import { toAssetUrl } from "../api";
+import { ThumbImg } from "./ThumbImg";
 import { parseStorySegments, speakerPalette } from "../utils/storyParser";
 import { CharacterSheetDialog } from "./CharacterSheetDialog";
 import { cn } from "@/lib/utils";
@@ -120,13 +121,76 @@ function findMatchingCharacter(
   return null;
 }
 
-const StorySceneContent: React.FC<{
+function inferSpeakerFromContext(
+  segments: ReturnType<typeof parseStorySegments>,
+  idx: number,
+  characters: CharacterProfile[]
+): CharacterProfile | null {
+  if (characters.length === 0) return null;
+  const prev = idx > 0 ? segments[idx - 1] : null;
+  const next = idx + 1 < segments.length ? segments[idx + 1] : null;
+  const prevText = prev?.type === "narration" ? prev.text : "";
+  const nextText = next?.type === "narration" ? next.text : "";
+
+  // Check if the immediately preceding line explicitly attributes speech to the player ("당신은 ... 말했다", "나는 ... 말했다")
+  const prevLastLine = prevText.trim().split(/\r?\n/).pop()?.trim() ?? "";
+  if (
+    /^(?:당신은|당신이|나는|내가)\b/.test(prevLastLine) &&
+    /(?:말했다|속삭였다|물었다|대답했다|중얼거렸다|입을 열었다|[:：]$)/.test(prevLastLine)
+  ) {
+    return characters.find((c) => c.isProtagonist) ?? null;
+  }
+
+  // Look for an explicit character name mentioned in the preceding or following narration
+  const npcs = characters.filter((c) => !c.isProtagonist);
+  const findMentionedNpc = (text: string): CharacterProfile | null => {
+    if (!text) return null;
+    const lower = text.toLowerCase();
+    let best: { char: CharacterProfile; pos: number } | null = null;
+    for (const c of npcs) {
+      const name = c.name.trim().toLowerCase();
+      if (!name) continue;
+      const pos = lower.lastIndexOf(name);
+      if (pos !== -1 && (!best || pos > best.pos)) {
+        best = { char: c, pos };
+      }
+    }
+    return best?.char ?? null;
+  };
+
+  const fromPrev = findMentionedNpc(prevText);
+  if (fromPrev) return fromPrev;
+
+  const fromNext = findMentionedNpc(nextText);
+  if (fromNext) return fromNext;
+
+  // Check gender pronoun hints ("그녀는"/"그는") when only one matching NPC exists
+  const combined = `${prevLastLine} ${nextText.slice(0, 120)}`;
+  if (combined.includes("그녀")) {
+    const females = npcs.filter((c) => c.gender === "female");
+    if (females.length === 1) return females[0];
+  }
+  if (combined.includes("그는") || combined.includes("그가")) {
+    const males = npcs.filter((c) => c.gender === "male");
+    if (males.length === 1) return males[0];
+  }
+
+  // If there is only a single NPC in the entire book and no player speech attribution, infer them
+  if (npcs.length === 1) {
+    return npcs[0];
+  }
+  return null;
+}
+
+const REMARK_PLUGINS = [remarkGfm];
+
+const StorySceneContent = React.memo<{
   content: string;
   overBackground: boolean;
   characters: CharacterProfile[];
   generatingCharIds: Record<string, boolean>;
   onClickSpeakerAvatar: (matched: CharacterProfile | null, speakerName?: string) => void;
-}> = ({
+}>(({
   content,
   overBackground,
   characters,
@@ -147,27 +211,50 @@ const StorySceneContent: React.FC<{
                 overBackground ? "text-zinc-200" : "text-zinc-400"
               )}
             >
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>{seg.text}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{seg.text}</ReactMarkdown>
             </div>
           );
         }
 
-        const palette = speakerPalette(seg.speaker);
-        const matchedChar = findMatchingCharacter(seg.speaker, characters);
+        const explicitMatched = findMatchingCharacter(seg.speaker, characters);
+        const inferredChar =
+          !seg.speaker && !explicitMatched
+            ? inferSpeakerFromContext(segments, idx, characters)
+            : null;
+        const matchedChar = explicitMatched ?? inferredChar;
+        const displaySpeaker = seg.speaker || matchedChar?.name || "";
+        const palette = speakerPalette(displaySpeaker);
         const avatarUrl = toAssetUrl(matchedChar?.avatarImagePath);
         const isGeneratingThis = matchedChar ? Boolean(generatingCharIds[matchedChar.id]) : false;
+
+        // If speaker is genuinely unknown (no explicit name and couldn't be inferred),
+        // render a clean quoted dialogue box WITHOUT a confusing anonymous circle avatar!
+        if (!displaySpeaker && !matchedChar) {
+          return (
+            <div key={idx} className="max-w-[88%] pl-3 border-l-2 border-amber-400/35">
+              <div
+                className={cn(
+                  "px-4 py-2.5 rounded-xl border text-[14px] leading-[1.68] shadow-sm",
+                  overBackground
+                    ? "bg-black/75 border-white/[0.14] text-white"
+                    : "bg-[#1C1D22] border-white/[0.09] text-zinc-100"
+                )}
+              >
+                <span className="whitespace-pre-wrap break-keep">“{seg.text}”</span>
+              </div>
+            </div>
+          );
+        }
 
         return (
           <div key={idx} className="flex items-start gap-2.5 max-w-[88%]">
             <button
               type="button"
-              onClick={() => onClickSpeakerAvatar(matchedChar, seg.speaker)}
+              onClick={() => onClickSpeakerAvatar(matchedChar, displaySpeaker)}
               title={
                 matchedChar
                   ? `${matchedChar.name} 프로필 · 고정 디자인 보기`
-                  : seg.speaker
-                  ? `${seg.speaker} 프로필 이미지 만들기`
-                  : "등장인물 프로필 설정"
+                  : `${displaySpeaker} 프로필 이미지 만들기`
               }
               className={cn(
                 "group/av relative w-9 h-9 rounded-full overflow-hidden border flex items-center justify-center shrink-0 mt-0.5 transition cursor-pointer shadow-sm",
@@ -181,7 +268,9 @@ const StorySceneContent: React.FC<{
               ) : avatarUrl ? (
                 <img
                   src={avatarUrl}
-                  alt={matchedChar?.name || seg.speaker || ""}
+                  alt={matchedChar?.name || displaySpeaker}
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-full object-cover"
                 />
               ) : (
@@ -193,10 +282,10 @@ const StorySceneContent: React.FC<{
             </button>
 
             <div className="min-w-0">
-              {seg.speaker && (
+              {displaySpeaker && (
                 <div className="flex items-center gap-1.5 mb-1 ml-1">
                   <span className={cn("text-[11px] font-semibold", palette.name)}>
-                    {seg.speaker}
+                    {displaySpeaker}
                   </span>
                   {matchedChar?.lockDesign && matchedChar.visualDesign.trim() && (
                     <Lock className="w-2.5 h-2.5 text-amber-300/70" />
@@ -219,7 +308,66 @@ const StorySceneContent: React.FC<{
       })}
     </div>
   );
-};
+});
+
+const ChatComposer = React.memo<{
+  isStreamingChat: boolean;
+  hasActiveBg: boolean;
+  onSendMessage: (content: string) => Promise<void>;
+}>(({ isStreamingChat, hasActiveBg, onSendMessage }) => {
+  const [input, setInput] = useState("");
+
+  const handleSubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const text = input.trim();
+    if (!text || isStreamingChat) return;
+    setInput("");
+    await onSendMessage(text);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void handleSubmit();
+    }
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className={cn(
+        "relative z-10 px-5 py-3 border-t border-white/[0.08]",
+        hasActiveBg ? "bg-black/72 backdrop-blur-md" : "bg-[#121214]"
+      )}
+    >
+      <div className="max-w-[700px] mx-auto flex items-end gap-2 bg-[#1A1A1E] border border-white/[0.09] focus-within:border-white/[0.24] rounded-xl px-3 py-2 transition">
+        <textarea
+          rows={1}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={handleKeyDown}
+          disabled={isStreamingChat}
+          placeholder="다음 대사나 행동을 입력하세요... (Enter 전송, Shift+Enter 줄바꿈)"
+          className="flex-1 bg-transparent py-1 text-[13.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none resize-none max-h-32 leading-relaxed"
+        />
+        <Button
+          type="submit"
+          size="icon"
+          disabled={isStreamingChat || !input.trim()}
+          title="보내기"
+          className="shrink-0"
+        >
+          {isStreamingChat ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <ArrowUp className="w-4 h-4 stroke-[2.2]" />
+          )}
+        </Button>
+      </div>
+    </form>
+  );
+});
 
 export const ChatStage: React.FC<ChatStageProps> = ({
   book,
@@ -263,7 +411,6 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   onGenerateCharacterAvatar,
   onGenerateAllMissingAvatars,
 }) => {
-  const [input, setInput] = useState("");
   const [showInfoPanel, setShowInfoPanel] = useState(true);
   const [promptEditMsgId, setPromptEditMsgId] = useState<string | null>(null);
   const [customPromptDraft, setCustomPromptDraft] = useState("");
@@ -283,11 +430,11 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   );
   const anyCharGenerating = Object.values(generatingCharIds).some(Boolean);
 
-  const openCharacterSheet = (char: CharacterProfile | null, initialName = "") => {
+  const openCharacterSheet = useCallback((char: CharacterProfile | null, initialName = "") => {
     setActiveCharId(char?.id ?? null);
     setNewCharInitialName(initialName);
     setSheetOpen(true);
-  };
+  }, []);
 
   const imagesByMessage = useMemo(() => {
     const map: Record<string, LibraryImage[]> = {};
@@ -321,22 +468,13 @@ export const ChatStage: React.FC<ChatStageProps> = ({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, streamingText, Object.keys(generatingImageMsgIds).length]);
+  }, [messages.length, Object.keys(generatingImageMsgIds).length]);
 
-  const handleSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const text = input.trim();
-    if (!text || isStreamingChat) return;
-    setInput("");
-    await onSendMessage(text);
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void handleSubmit();
+  useEffect(() => {
+    if (streamingText) {
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
     }
-  };
+  }, [streamingText]);
 
   const openCustomPromptEditor = (msg: Message, attachedImages: LibraryImage[] = []) => {
     const existingPrompt =
@@ -493,7 +631,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                       className={cn(
                         "text-[11px] px-2.5 py-0.5 rounded-full shrink-0",
                         hasActiveBg
-                          ? "bg-black/60 text-zinc-200 backdrop-blur-sm"
+                          ? "bg-black/75 text-zinc-200"
                           : "text-zinc-500"
                       )}
                     >
@@ -511,7 +649,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 const protagAvatarUrl = toAssetUrl(protag?.avatarImagePath);
                 const protagGenerating = protag ? Boolean(generatingCharIds[protag.id]) : false;
                 return (
-                  <div key={msg.id} className="flex items-start justify-end gap-2.5">
+                  <div key={msg.id} className="chat-scene-item flex items-start justify-end gap-2.5">
                     <div className="flex flex-col items-end min-w-0 max-w-[78%]">
                       <span
                         className={cn(
@@ -525,7 +663,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                         className={cn(
                           "px-4 py-2.5 rounded-2xl rounded-tr-[4px] border text-[13.5px] leading-relaxed whitespace-pre-wrap shadow-md",
                           hasActiveBg
-                            ? "bg-black/72 backdrop-blur-md border-amber-400/35 text-amber-50"
+                            ? "bg-black/80 border-amber-400/35 text-amber-50"
                             : "bg-[#2B2620] border-amber-400/20 text-[#F7F1E8]"
                         )}
                       >
@@ -550,6 +688,8 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                           <img
                             src={protagAvatarUrl}
                             alt={protag.name}
+                            loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -566,12 +706,12 @@ export const ChatStage: React.FC<ChatStageProps> = ({
               const isLatest = msg.id === latestAssistantId;
 
               return (
-                <section key={msg.id} className="space-y-3.5">
+                <section key={msg.id} className="chat-scene-item space-y-3.5">
                   {/* Text & Dialogue Region */}
                   <div
                     className={
                       hasActiveBg
-                        ? "rounded-2xl bg-black/68 backdrop-blur-md border border-white/[0.12] px-5 py-4 space-y-3.5 shadow-xl"
+                        ? "rounded-2xl bg-black/78 border border-white/[0.12] px-5 py-4 space-y-3.5 shadow-xl"
                         : "space-y-3.5"
                     }
                   >
@@ -606,9 +746,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                       overBackground={hasActiveBg}
                       characters={characters}
                       generatingCharIds={generatingCharIds}
-                      onClickSpeakerAvatar={(matched, speaker) =>
-                        openCharacterSheet(matched, speaker || "")
-                      }
+                      onClickSpeakerAvatar={openCharacterSheet}
                     />
 
                     {/* Action Toolbar below the story text */}
@@ -668,6 +806,8 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                             <img
                               src={url}
                               alt={img.caption}
+                              loading="lazy"
+                              decoding="async"
                               className={cn(
                                 "w-full max-h-[380px] object-cover transition duration-300",
                                 blurMedia && "blur-xl group-hover:blur-none"
@@ -774,7 +914,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                     <div
                       className={
                         hasActiveBg
-                          ? "rounded-xl bg-black/65 backdrop-blur-md border border-white/[0.1] p-3"
+                          ? "rounded-xl bg-black/78 border border-white/[0.1] p-3"
                           : "pt-2"
                       }
                     >
@@ -831,7 +971,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
               <section
                 className={
                   hasActiveBg
-                    ? "rounded-2xl bg-black/68 backdrop-blur-md border border-white/[0.12] px-5 py-4 space-y-3 shadow-xl"
+                    ? "rounded-2xl bg-black/78 border border-white/[0.12] px-5 py-4 space-y-3 shadow-xl"
                     : "space-y-3 pt-2 border-t border-white/[0.08]"
                 }
               >
@@ -847,9 +987,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                     overBackground={hasActiveBg}
                     characters={characters}
                     generatingCharIds={generatingCharIds}
-                    onClickSpeakerAvatar={(matched, speaker) =>
-                      openCharacterSheet(matched, speaker || "")
-                    }
+                    onClickSpeakerAvatar={openCharacterSheet}
                   />
                 ) : (
                   <p className="text-[13px] text-zinc-400 px-1">
@@ -952,39 +1090,12 @@ export const ChatStage: React.FC<ChatStageProps> = ({
           </div>
         )}
 
-        {/* Sleek Composer */}
-        <form
-          onSubmit={handleSubmit}
-          className={cn(
-            "relative z-10 px-5 py-3 border-t border-white/[0.08]",
-            hasActiveBg ? "bg-black/72 backdrop-blur-md" : "bg-[#121214]"
-          )}
-        >
-          <div className="max-w-[700px] mx-auto flex items-end gap-2 bg-[#1A1A1E] border border-white/[0.09] focus-within:border-white/[0.24] rounded-xl px-3 py-2 transition">
-            <textarea
-              rows={1}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              disabled={isStreamingChat}
-              placeholder="다음 대사나 행동을 입력하세요... (Enter 전송, Shift+Enter 줄바꿈)"
-              className="flex-1 bg-transparent py-1 text-[13.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none resize-none max-h-32 leading-relaxed"
-            />
-            <Button
-              type="submit"
-              size="icon"
-              disabled={isStreamingChat || !input.trim()}
-              title="보내기"
-              className="shrink-0"
-            >
-              {isStreamingChat ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <ArrowUp className="w-4 h-4 stroke-[2.2]" />
-              )}
-            </Button>
-          </div>
-        </form>
+        {/* Isolated Sleek Composer (typing never re-renders chat messages!) */}
+        <ChatComposer
+          isStreamingChat={isStreamingChat}
+          hasActiveBg={hasActiveBg}
+          onSendMessage={onSendMessage}
+        />
       </div>
 
       {/* Right Story Settings Panel: Scrollable Top + Pinned Recent Illustrations Bottom */}
@@ -1419,8 +1530,8 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                             onClick={() => onSelectImagePreview(img)}
                             className="group relative aspect-[4/3] rounded-lg overflow-hidden border border-white/[0.08] hover:border-amber-400/45 transition cursor-pointer bg-[#0B0B0D]"
                           >
-                            <img
-                              src={url}
+                            <ThumbImg
+                              filePath={img.filePath}
                               alt={img.caption}
                               className={cn(
                                 "w-full h-full object-cover group-hover:scale-[1.04] transition duration-300",

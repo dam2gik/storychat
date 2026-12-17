@@ -140,7 +140,13 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <span>{character ? `${character.name} · 캐릭터 디자인` : "새 등장인물 추가"}</span>
+            <span>
+              {character?.isProtagonist
+                ? "주인공(나) 페르소나 · 프로필"
+                : character
+                ? `${character.name} · 캐릭터 디자인`
+                : "새 등장인물 추가"}
+            </span>
             {lockDesign && visualDesign.trim() && (
               <Badge variant="amber">
                 <Lock className="w-2.5 h-2.5" />
@@ -149,7 +155,9 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
             )}
           </DialogTitle>
           <DialogDescription>
-            프로필 이미지와 고정 외형을 설정해 두면 이야기 속 일러스트에서도 같은 얼굴과 의상으로 일관되게 그려져요.
+            {character?.isProtagonist
+              ? "내 이름과 성별·페르소나를 적어두면 등장인물이 내 이름으로 부르며 설정에 맞게 반응해요."
+              : "프로필 이미지와 고정 외형을 설정해 두면 이야기 속 일러스트에서도 같은 얼굴과 의상으로 일관되게 그려져요."}
           </DialogDescription>
         </DialogHeader>
 
@@ -216,13 +224,13 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
               <div className="flex-1 min-w-0 w-full space-y-3">
                 <div>
                   <label className="block text-[12px] font-medium text-zinc-300 mb-1">
-                    캐릭터 이름 *
+                    {character?.isProtagonist ? "내 이름 (주인공 호칭) *" : "캐릭터 이름 *"}
                   </label>
                   <Input
                     required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="예: 엘레나"
+                    placeholder={character?.isProtagonist ? "예: 지훈, 서연 (기본: 나)" : "예: 엘레나"}
                   />
                 </div>
 
@@ -277,13 +285,17 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
 
                 <div>
                   <label className="block text-[12px] font-medium text-zinc-300 mb-1">
-                    역할 · 성격 소개
+                    {character?.isProtagonist ? "내 페르소나 · 성격 · 배경" : "역할 · 성격 소개"}
                   </label>
                   <Textarea
                     rows={3}
                     value={roleSummary}
                     onChange={(e) => setRoleSummary(e.target.value)}
-                    placeholder="예: 비밀을 감춘 냉철한 의뢰인. 은발에 날카로운 눈매를 지녔다."
+                    placeholder={
+                      character?.isProtagonist
+                        ? "예: 25살 복학생 선배. 평소엔 무심하지만 챙겨주는 성격, 큰 키에 낮은 목소리."
+                        : "예: 비밀을 감춘 냉철한 의뢰인. 은발에 날카로운 눈매를 지녔다."
+                    }
                   />
                 </div>
               </div>

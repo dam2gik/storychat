@@ -92,6 +92,11 @@
 }
 
 /* Crisp Chat Story Typography */
+.chat-scene-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+
 .chat-prose p {
   margin-bottom: 0.8rem;
   line-height: 1.78;

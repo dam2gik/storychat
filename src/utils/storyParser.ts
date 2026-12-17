@@ -50,10 +50,26 @@ export function parseStorySegments(content: string): StorySegment[] {
 
     const standaloneMatch = line.match(standaloneDialogueRe);
     if (standaloneMatch) {
+      // If the immediately preceding narration line is JUST a short speaker name (e.g. "이지아"),
+      // merge it as this dialogue's speaker instead of rendering duplicate "이지아\n이지아"!
+      let inferredSpeaker = "";
+      while (narrationBuf.length > 0 && narrationBuf[narrationBuf.length - 1] === "") {
+        narrationBuf.pop();
+      }
+      if (narrationBuf.length > 0) {
+        const lastLine = narrationBuf[narrationBuf.length - 1].trim();
+        const bareNameMatch = lastLine.match(
+          /^(?:\*\*)?\[?([가-힣a-zA-Z0-9_·]{1,12})\]?(?:\*\*)?[:：]?$/
+        );
+        if (bareNameMatch && !/[.!?。…]/.test(lastLine)) {
+          inferredSpeaker = bareNameMatch[1].trim();
+          narrationBuf.pop();
+        }
+      }
       flushNarration();
       segments.push({
         type: "dialogue",
-        speaker: "",
+        speaker: inferredSpeaker,
         text: standaloneMatch[1].trim(),
       });
       continue;

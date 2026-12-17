@@ -6,6 +6,32 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+
+fn bold_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\*\*(.+?)\*\*").unwrap())
+}
+
+fn italic_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\*(.+?)\*").unwrap())
+}
+
+fn code_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"`([^`]+)`").unwrap())
+}
+
+fn line_img_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^!\[(.*?)\]\(storychat-img://([a-zA-Z0-9_-]+)\)$").unwrap())
+}
+
+fn inline_img_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"!\[(.*?)\]\(storychat-img://([a-zA-Z0-9_-]+)\)").unwrap())
+}
 
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
@@ -51,19 +77,16 @@ fn escape_html(s: &str) -> String {
 fn inline_markdown_to_html(line: &str) -> String {
     let mut out = escape_html(line);
     // Bold **text**
-    let bold_re = Regex::new(r"\*\*(.+?)\*\*").unwrap();
-    out = bold_re.replace_all(&out, "<strong>$1</strong>").to_string();
+    out = bold_re().replace_all(&out, "<strong>$1</strong>").to_string();
     // Italic *text*
-    let italic_re = Regex::new(r"\*(.+?)\*").unwrap();
-    out = italic_re.replace_all(&out, "<em>$1</em>").to_string();
+    out = italic_re().replace_all(&out, "<em>$1</em>").to_string();
     // Inline code `text`
-    let code_re = Regex::new(r"`([^`]+)`").unwrap();
-    out = code_re.replace_all(&out, "<code>$1</code>").to_string();
+    out = code_re().replace_all(&out, "<code>$1</code>").to_string();
     out
 }
 
 fn markdown_to_book_html(markdown: &str, image_map: &HashMap<String, LibraryImage>) -> String {
-    let img_re = Regex::new(r"^!\[(.*?)\]\(storychat-img://([a-zA-Z0-9_-]+)\)$").unwrap();
+    let img_re = line_img_re();
     let mut html = String::new();
     let mut in_blockquote = false;
 
@@ -354,7 +377,7 @@ pub fn export_work_as_markdown(
         .map(|img| (img.id.clone(), img.clone()))
         .collect();
 
-    let img_re = Regex::new(r"!\[(.*?)\]\(storychat-img://([a-zA-Z0-9_-]+)\)").unwrap();
+    let img_re = inline_img_re();
     let mut counter = 0usize;
 
     let rewritten = img_re.replace_all(&work.content_markdown, |caps: &regex::Captures| {

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { isAnimatedImagePath, type Book, type LibraryImage } from "../types";
 import { toAssetUrl } from "../api";
+import { ThumbImg } from "./ThumbImg";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -143,8 +144,8 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                   >
                     <div className="relative aspect-[4/3] bg-[#0D0D0F] overflow-hidden">
                       {url ? (
-                        <img
-                          src={url}
+                        <ThumbImg
+                          filePath={img.filePath}
                           alt={img.caption}
                           className={cn(
                             "w-full h-full object-cover group-hover:scale-[1.03] transition duration-300",

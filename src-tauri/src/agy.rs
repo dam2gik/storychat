@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::SystemTime;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -121,39 +122,145 @@ fn parse_story_meta_resilient(json_str: &str) -> StoryMeta {
     meta
 }
 
+fn meta_html_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<!--\s*STORYCHAT_META\s*(\{.*?\})\s*-->").unwrap())
+}
+
+fn meta_fence_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)```storychat-meta\s*(\{.*?\})\s*```").unwrap())
+}
+
+fn json_array_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)\[.*\]").unwrap())
+}
+
+fn win_img_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"[A-Za-z]:\\[^\r\n"'<>|*?\]]+\.(?:png|jpg|jpeg|webp)"#).unwrap()
+    })
+}
+
+fn slash_img_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:[A-Za-z]:)?/[^\r\n"'<>|*?\]]+\.(?:png|jpg|jpeg|webp)"#).unwrap()
+    })
+}
+
+fn fake_image_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*(?:📸[^\n]*|\[(?:생성된\s*이미지|이미지\s*생성|이미지\s*설명|삽화)[^\]]*\][^\n]*)\n?").unwrap()
+    })
+}
+
+fn leaked_meta_section_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?s)\n+[ \t]*(?:[>→▶\-*•#]*\s*)*(?:\*\*)?(?:\[(?:선택|결론|상황|분기|요약|분석|질문|현재|감정|관계|다음|안내|메모|노트)[^\]]{0,16}\]|(?:선택지|결론|상황\s*분기|상황\s*분석|질문|다음\s*선택지)\s*[:：]|선택지\*\*).*$").unwrap()
+    })
+}
+
+fn trailing_gm_prompt_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)\n+[ \t]*(?:[—\-–]+\s*선택하세요[^\n]*|원하시는\s*선택지를[^\n]*|당신은\s*어떻게\s*(?:답하시겠어요|행동하시겠어요|하시겠어요|할\s*계획인가요|할\s*건가요)\??[^\n]*|어떻게\s*(?:반응하시겠어요|하시겠어요|할\s*계획인가요)\??[^\n]*|무엇을\s*하시겠어요\??[^\n]*)[ \t]*$").unwrap()
+    })
+}
+
+fn clean_narrative_and_rescue_choices(text: &str, existing_choices: &mut Vec<String>) -> String {
+    let mut cleaned = fake_image_line_re().replace_all(text, "").to_string();
+
+    if let Some(m) = leaked_meta_section_re().find(&cleaned) {
+        let block = m.as_str().trim_start();
+        let is_choice_block = block.lines().next().map(|l| l.contains("선택지")).unwrap_or(false);
+        if is_choice_block && existing_choices.is_empty() {
+            for line in block.lines().skip(1) {
+                let l = line
+                    .trim()
+                    .trim_start_matches(|c: char| {
+                        matches!(c, '-' | '*' | '•' | '→' | '▶' | '>' | '1'..='9' | '.' | ')' | ' ')
+                    })
+                    .trim();
+                if l.is_empty()
+                    || l.contains("[선택지]")
+                    || l.contains("선택지를 말씀")
+                    || l.contains("이야기는 지금 시작")
+                    || l.starts_with("<!--")
+                {
+                    continue;
+                }
+                if l.chars().count() >= 4 {
+                    existing_choices.push(l.to_string());
+                    if existing_choices.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        cleaned = cleaned[..m.start()].to_string();
+    }
+
+    cleaned = trailing_gm_prompt_re().replace_all(&cleaned, "").to_string();
+    cleaned.trim().to_string()
+}
+
 pub fn extract_story_meta(raw: &str) -> (String, StoryMeta) {
     // Look for <!--STORYCHAT_META ... --> block
-    let re = Regex::new(r"(?s)<!--\s*STORYCHAT_META\s*(\{.*?\})\s*-->").unwrap();
+    let re = meta_html_re();
     if let Some(caps) = re.captures(raw) {
         let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
-        let meta = parse_story_meta_resilient(json_str);
-        let cleaned = re.replace_all(raw, "").trim().to_string();
+        let mut meta = parse_story_meta_resilient(json_str);
+        let stripped = re.replace_all(raw, "").trim().to_string();
+        let cleaned = clean_narrative_and_rescue_choices(&stripped, &mut meta.choices);
         return (cleaned, meta);
     }
 
     // Fallback: look for fenced ```storychat-meta ... ``` block
-    let fence_re = Regex::new(r"(?s)```storychat-meta\s*(\{.*?\})\s*```").unwrap();
+    let fence_re = meta_fence_re();
     if let Some(caps) = fence_re.captures(raw) {
         let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
-        let meta = parse_story_meta_resilient(json_str);
-        let cleaned = fence_re.replace_all(raw, "").trim().to_string();
+        let mut meta = parse_story_meta_resilient(json_str);
+        let stripped = fence_re.replace_all(raw, "").trim().to_string();
+        let cleaned = clean_narrative_and_rescue_choices(&stripped, &mut meta.choices);
         return (cleaned, meta);
     }
 
-    (raw.trim().to_string(), StoryMeta::default())
+    let mut meta = StoryMeta::default();
+    let cleaned = clean_narrative_and_rescue_choices(raw, &mut meta.choices);
+    (cleaned, meta)
 }
 
 pub fn strip_partial_meta_for_display(text: &str) -> String {
-    if let Some(idx) = text.find("<!--STORYCHAT_META") {
-        return text[..idx].trim_end().to_string();
+    let mut s = text;
+    for marker in [
+        "<!--STORYCHAT_META",
+        "<!-- STORYCHAT_META",
+        "```storychat-meta",
+        "\n→ [선택지]",
+        "\n[선택지]",
+        "\n**선택지**",
+        "\n**[결론]**",
+        "\n[결론]",
+        "\n> **[상황 분기]**",
+        "\n**[상황 분기]**",
+        "\n[상황 분기]",
+    ] {
+        if let Some(idx) = s.find(marker) {
+            s = &s[..idx];
+        }
     }
-    if let Some(idx) = text.find("<!-- STORYCHAT_META") {
-        return text[..idx].trim_end().to_string();
+    if let Some(m) = leaked_meta_section_re().find(s) {
+        s = &s[..m.start()];
     }
-    if let Some(idx) = text.find("```storychat-meta") {
-        return text[..idx].trim_end().to_string();
-    }
-    text.to_string()
+    fake_image_line_re()
+        .replace_all(s, "")
+        .trim_end()
+        .to_string()
 }
 
 fn player_gender_story_rule(gender: &str) -> &'static str {
@@ -165,7 +272,29 @@ fn player_gender_story_rule(gender: &str) -> &'static str {
     }
 }
 
+fn player_identity_block(book: &Book) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if !book.player_name.trim().is_empty() {
+        lines.push(format!(
+            "- 주인공(플레이어) 이름: {} (등장인물들은 대화할 때 자연스럽게 이 이름 또는 관계에 맞는 호칭으로 부르세요. 단, 주인공의 대사는 대신 지어내지 마세요.)",
+            book.player_name.trim()
+        ));
+    }
+    lines.push(format!(
+        "- 주인공(플레이어) 성별: {}",
+        player_gender_story_rule(&book.player_gender)
+    ));
+    if !book.player_persona.trim().is_empty() {
+        lines.push(format!(
+            "- 주인공(플레이어) 페르소나 · 설정:\n{}",
+            book.player_persona.trim()
+        ));
+    }
+    lines.join("\n")
+}
+
 pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_opening: bool) -> String {
+    let player_identity = player_identity_block(book);
     let adult_image_rule = if book.is_adult {
         "- 이 책은 19+ 성인 작품입니다. 이야기 전개와 image_prompt 모두 동화처럼 순화하지 말고, 장르와 장면에 어울리는 성숙하고 생생한 연출을 자연스럽게 묘사하세요. 단, 장면에 없는 어두운 조명·붉은 색감·피/상처 등을 억지로 넣지 말고 현재 장면의 시간대·장소·색감(밝은 낮, 실내 자연광, 푸른 밤 등)을 충실히 반영하세요."
     } else {
@@ -185,7 +314,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
   1) 사용자가 요청하지 않은 갑작스러운 시간 점프나 장소 순간이동, 억지 우연을 피하고 현재 장면의 호흡과 연속성을 자연스럽게 이어가세요.
   2) 각 등장인물은 자신이 실제로 알고 있는 정보·기억·감정선의 범위 안에서 개연성 있게 행동하세요. 기존 주요 인물의 성격과 관계는 일관되게 유지하되, 전개상 필요한 단역이나 새로운 만남은 자연스럽게 등장시켜도 좋습니다.
   3) 장면 분위기에 맞춰 호흡을 유연하게 조절하세요(티키타카 대화는 경쾌하게, 감정선은 여운 있게). 같은 표현이나 대사의 기계적 반복은 피하세요.
-- **읽기 편한 서술과 대사 구분**: 서술은 일반 문단으로, 캐릭터의 말 대사는 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 줄바꿈해 구분해 주세요.
+- **읽기 편한 서술과 대사 구분**: 서술은 일반 문단으로, 캐릭터의 말 대사는 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 줄바꿈해 구분해 주세요. 본문 안에 가짜 이미지 안내(`📸`, `[생성된 이미지: ...]`), 텍스트 선택지 목록(`→ [선택지]`), 메타 요약 블록(`**[결론]**`, `**[상황 분기]**`, `[요약]`), 게임 진행자 질문(`당신은 어떻게 할 계획인가요?`, `원하시는 선택지를 말씀해주세요`)은 절대 쓰지 말고 오직 소설 본문만 작성하세요.
 - should_generate_image는 기본 true로 두고, image_prompt는 현재 장면의 인물 표정·행동·구도·배경·자연스러운 조명을 영어 한 줄로 묘사하세요(화풍은 책 설정 화풍이 자동 적용됨, 큰따옴표 안에 따옴표 금지).
 {adult_image_rule}
 - choices는 플레이어가 이어갈 수 있는 서로 다른 결의 다음 행동·대사 3개를 간결하게 제안하세요.
@@ -213,7 +342,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
 {characters}
 - 일러스트 화풍: {art_style}
 - 서술 톤 & 문체: {narrator_tone}
-- 주인공(플레이어) 성별: {player_gender_rule}
+{player_identity}
 - 연령 등급: {rating_label}
 
 {meta_contract}
@@ -230,7 +359,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
             },
             art_style = book.art_style,
             narrator_tone = book.narrator_tone,
-            player_gender_rule = player_gender_story_rule(&book.player_gender),
+            player_identity = player_identity,
             rating_label = if book.is_adult {
                 "19+ 성인 등급 (성숙한 주제, 강렬한 갈등·느와르·로맨스 감정선 허용)"
             } else {
@@ -261,7 +390,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
 {characters}
 - 문체: {narrator_tone}
 - 화풍: {art_style}
-- 주인공(플레이어) 성별: {player_gender_rule}
+{player_identity}
 - 연령 등급: {rating_note}
 
 [진행 가이드]
@@ -277,7 +406,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
             characters = characters_block,
             narrator_tone = book.narrator_tone,
             art_style = book.art_style,
-            player_gender_rule = player_gender_story_rule(&book.player_gender),
+            player_identity = player_identity,
             rating_note = rating_note,
             meta_contract = meta_contract
         )
@@ -582,7 +711,7 @@ pub async fn generate_fresh_choices(
         }
     }
 
-    let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
+    let arr_re = json_array_re();
     let json_candidate = arr_re
         .find(&final_text)
         .map(|m| m.as_str())
@@ -747,7 +876,7 @@ pub async fn generate_random_themes(
     );
 
     let raw = run_agy_json_prompt(settings, &prompt).await?;
-    let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
+    let arr_re = json_array_re();
     let json_candidate = arr_re
         .find(&raw)
         .map(|m| m.as_str())
@@ -834,7 +963,7 @@ pub async fn generate_story_ideas_for_theme(
     );
 
     let raw = run_agy_json_prompt(settings, &prompt).await?;
-    let arr_re = Regex::new(r"(?s)\[.*\]").unwrap();
+    let arr_re = json_array_re();
     let json_candidate = arr_re
         .find(&raw)
         .map(|m| m.as_str())
@@ -852,7 +981,7 @@ pub async fn generate_story_ideas_for_theme(
 fn find_image_paths_in_text(text: &str) -> Vec<PathBuf> {
     let mut results = Vec::new();
     // Windows absolute paths ending in image extension
-    let win_re = Regex::new(r#"[A-Za-z]:\\[^\r\n"'<>|*?\]]+\.(?:png|jpg|jpeg|webp)"#).unwrap();
+    let win_re = win_img_path_re();
     for m in win_re.find_iter(text) {
         let p = PathBuf::from(m.as_str().trim());
         if p.exists() && p.is_file() {
@@ -860,7 +989,7 @@ fn find_image_paths_in_text(text: &str) -> Vec<PathBuf> {
         }
     }
     // Forward-slash Windows or Unix paths
-    let slash_re = Regex::new(r#"(?:[A-Za-z]:)?/[^\r\n"'<>|*?\]]+\.(?:png|jpg|jpeg|webp)"#).unwrap();
+    let slash_re = slash_img_path_re();
     for m in slash_re.find_iter(text) {
         let raw = m.as_str().trim().trim_start_matches("file:///");
         let p = PathBuf::from(raw);

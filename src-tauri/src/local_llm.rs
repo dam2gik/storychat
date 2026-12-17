@@ -271,15 +271,21 @@ fn detect_best_vulkan_device(bin: &Path) -> Option<String> {
         .clone()
 }
 
+fn fast_local_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .expect("local HTTP probe client")
+    })
+}
+
 /// Ask local ComfyUI (if running) to unload cached diffusion models from VRAM so the local LLM
 /// gets the full discrete GPU memory without WDDM shared-RAM slowdowns.
 pub async fn free_comfyui_vram() {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
-        return;
-    };
+    let client = fast_local_http_client();
     let _ = client
         .post("http://127.0.0.1:8188/free")
         .json(&serde_json::json!({
@@ -399,6 +405,27 @@ pub fn list_installed_gguf_models(data_dir: &Path, custom_dir: Option<&str>) -> 
     found.into_iter().map(|(_, name)| name).collect()
 }
 
+fn rp_model_priority(file_name: &str) -> u8 {
+    let lower = file_name.to_lowercase();
+    if lower.contains("erotic")
+        || lower.contains("fallen")
+        || lower.contains("lumimaid")
+        || lower.contains("rocinante")
+        || lower.contains("wayfarer")
+        || lower.contains("nemomix")
+        || lower.contains("cydonia")
+        || lower.contains("stheno")
+        || lower.contains("-rp")
+        || lower.contains("_rp")
+    {
+        2
+    } else if lower.contains("abliterated") || lower.contains("uncensored") {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn resolve_model_file(
     data_dir: &Path,
     custom_dir: Option<&str>,
@@ -413,8 +440,13 @@ pub fn resolve_model_file(
             return Some(exact.clone());
         }
     }
-    // Always pick the largest installed model
-    installed.into_iter().next()
+    // Prefer dedicated RP / uncensored fine-tuned models over plain abliterated base instruct models,
+    // preserving largest-first ordering within the same priority tier.
+    installed
+        .into_iter()
+        .enumerate()
+        .min_by_key(|(idx, name)| (std::cmp::Reverse(rp_model_priority(name)), *idx))
+        .map(|(_, name)| name)
 }
 
 pub fn friendly_model_label(file_name: &str) -> String {
@@ -455,12 +487,7 @@ pub fn model_file_path_for(data_dir: &Path, custom_dir: Option<&str>, file_name:
 }
 
 pub async fn probe_embedded_alive() -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
-        return false;
-    };
+    let client = fast_local_http_client();
     let url = format!("http://127.0.0.1:{EMBEDDED_LLM_PORT}/health");
     match client.get(&url).send().await {
         Ok(resp) => resp.status().is_success(),

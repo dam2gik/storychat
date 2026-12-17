@@ -1,23 +1,45 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, X } from "lucide-react";
 import { api } from "./api";
-import { AnimateDialog, type AnimateTarget } from "./components/AnimateDialog";
-import { BookModal } from "./components/BookModal";
+import type { AnimateTarget } from "./components/AnimateDialog";
 import { ChatStage } from "./components/ChatStage";
 import { ConfirmDialog, type ConfirmDialogState } from "./components/ConfirmDialog";
 import { DownloadDock } from "./components/DownloadDock";
-import { ImageLibrary } from "./components/ImageLibrary";
 import { downloadStore } from "./lib/downloadStore";
 import { CURATED_IMAGE_MODELS, CURATED_LOCAL_CHAT_MODELS } from "./types";
-import { ImageStudio } from "./components/ImageStudio";
 import { MysticWelcomeStage } from "./components/MysticWelcomeStage";
 import { OpeningSplash, type StartupStepState } from "./components/OpeningSplash";
-import { SettingsModal } from "./components/SettingsModal";
-import { SetupWizard } from "./components/SetupWizard";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
-import { UpdateModal } from "./components/UpdateModal";
-import { WorkStudio } from "./components/WorkStudio";
+
+// Code-split heavy secondary studios & modals so initial launch loads ~60% less JS
+const AnimateDialog = lazy(() =>
+  import("./components/AnimateDialog").then((m) => ({ default: m.AnimateDialog }))
+);
+const BookModal = lazy(() =>
+  import("./components/BookModal").then((m) => ({ default: m.BookModal }))
+);
+const ImageLibrary = lazy(() =>
+  import("./components/ImageLibrary").then((m) => ({ default: m.ImageLibrary }))
+);
+const ImageStudio = lazy(() =>
+  import("./components/ImageStudio").then((m) => ({ default: m.ImageStudio }))
+);
+const LibraryHome = lazy(() =>
+  import("./components/LibraryHome").then((m) => ({ default: m.LibraryHome }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const SetupWizard = lazy(() =>
+  import("./components/SetupWizard").then((m) => ({ default: m.SetupWizard }))
+);
+const UpdateModal = lazy(() =>
+  import("./components/UpdateModal").then((m) => ({ default: m.UpdateModal }))
+);
+const WorkStudio = lazy(() =>
+  import("./components/WorkStudio").then((m) => ({ default: m.WorkStudio }))
+);
 import type {
   AgyStatus,
   AnimateImageInput,
@@ -166,13 +188,19 @@ export const App: React.FC = () => {
       const list = await api.listBooks();
       setBooks(list);
       setSelectedBookId((prev) => {
-        if (prev && list.some((b) => b.id === prev)) return prev;
-        return list[0]?.id ?? null;
+        if (!prev) return null;
+        return list.some((b) => b.id === prev) ? prev : null;
       });
     } catch (e) {
       reportError(e);
     }
   }, [reportError]);
+
+  const handleGoHome = useCallback(() => {
+    setIsImageStudioMode(false);
+    setSelectedBookId(null);
+    setErrorBanner(null);
+  }, []);
 
   const refreshBookData = useCallback(
     async (bookId: string) => {
@@ -362,8 +390,8 @@ export const App: React.FC = () => {
                 .catch(() => {});
             }, 1100);
 
-            // Never block startup forever — proceed after 9.5s while ComfyUI finishes silently
-            const timeoutId = window.setTimeout(finish, 9500);
+            // Keep startup snappy (max 3.2s wait) while ComfyUI finishes booting silently in background
+            const timeoutId = window.setTimeout(finish, 3200);
           });
           if (!cancelled) {
             setStartupSteps((prev) => ({ ...prev, artEngine: "done" }));
@@ -384,9 +412,9 @@ export const App: React.FC = () => {
       setOpeningProgress(94);
       setOpeningStatusText("불꽃이 깨어났습니다");
 
-      // Let the fire kindle smoothly from pitch dark to full golden glow before the opening spark burst
+      // Let the fire kindle smoothly from pitch dark to full golden glow before parting
       const elapsed = performance.now() - bootStart;
-      const minCadenceMs = 1950;
+      const minCadenceMs = 1150;
       if (elapsed < minCadenceMs) {
         await new Promise((r) => window.setTimeout(r, minCadenceMs - elapsed));
       }
@@ -460,15 +488,31 @@ export const App: React.FC = () => {
     let unlistenImg: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
 
+    let chatRafId = 0;
+    let pendingChatText: string | null = null;
+    let workRafId = 0;
+    let pendingWorkText: string | null = null;
+
     void api
       .onChatStream((payload) => {
-        if (payload.bookId !== selectedBookId) return;
-        if (payload.status === "started") {
+        if (payload.bookId !== selectedBookIdRef.current) return;
+        if (payload.status === "started" || payload.status === "done") {
+          if (chatRafId) {
+            window.cancelAnimationFrame(chatRafId);
+            chatRafId = 0;
+          }
+          pendingChatText = null;
           setStreamingChatText("");
         } else if (payload.status === "streaming") {
-          setStreamingChatText(payload.fullText);
-        } else if (payload.status === "done") {
-          setStreamingChatText("");
+          pendingChatText = payload.fullText;
+          if (!chatRafId) {
+            chatRafId = window.requestAnimationFrame(() => {
+              chatRafId = 0;
+              if (pendingChatText !== null) {
+                setStreamingChatText(pendingChatText);
+              }
+            });
+          }
         }
       })
       .then((fn) => {
@@ -477,13 +521,24 @@ export const App: React.FC = () => {
 
     void api
       .onWorkStream((payload) => {
-        if (payload.bookId !== selectedBookId) return;
-        if (payload.status === "started") {
+        if (payload.bookId !== selectedBookIdRef.current) return;
+        if (payload.status === "started" || payload.status === "done") {
+          if (workRafId) {
+            window.cancelAnimationFrame(workRafId);
+            workRafId = 0;
+          }
+          pendingWorkText = null;
           setStreamingWorkText("");
         } else if (payload.status === "streaming") {
-          setStreamingWorkText(payload.fullText);
-        } else if (payload.status === "done") {
-          setStreamingWorkText("");
+          pendingWorkText = payload.fullText;
+          if (!workRafId) {
+            workRafId = window.requestAnimationFrame(() => {
+              workRafId = 0;
+              if (pendingWorkText !== null) {
+                setStreamingWorkText(pendingWorkText);
+              }
+            });
+          }
         }
       })
       .then((fn) => {
@@ -533,12 +588,14 @@ export const App: React.FC = () => {
       });
 
     return () => {
+      if (chatRafId) window.cancelAnimationFrame(chatRafId);
+      if (workRafId) window.cancelAnimationFrame(workRafId);
       unlistenChat?.();
       unlistenWork?.();
       unlistenImg?.();
       unlistenUpdate?.();
     };
-  }, [selectedBookId]);
+  }, []);
 
   // Global persistent listeners for model & engine downloads (survives closing Settings/Book modals!)
   useEffect(() => {
@@ -605,7 +662,7 @@ export const App: React.FC = () => {
         downloadStore.upsert({
           id: "embedded-llm",
           kind: "embedded-llm",
-          title: "내장 경량 도우미 (Qwen2.5 3B)",
+          title: "내장 로컬 엔진",
           detail: `${p.step} · ${p.detail}`,
           percent: pctMatch ? Number(pctMatch[1]) : p.status === "done" ? 100 : null,
           status:
@@ -920,8 +977,7 @@ export const App: React.FC = () => {
       setStreamingChatText("");
       try {
         const result = await api.startBookOpening(selectedBook.id);
-        await refreshBookData(selectedBook.id);
-        await refreshBooks();
+        await Promise.all([refreshBookData(selectedBook.id), refreshBooks()]);
 
         if (result.shouldGenerateImage && result.assistantMessage) {
           void triggerImageGeneration(
@@ -974,8 +1030,7 @@ export const App: React.FC = () => {
 
       try {
         const result = await api.sendChatMessage(selectedBook.id, content);
-        await refreshBookData(selectedBook.id);
-        await refreshBooks();
+        await Promise.all([refreshBookData(selectedBook.id), refreshBooks()]);
 
         if (result.shouldGenerateImage && result.assistantMessage) {
           void triggerImageGeneration(
@@ -1453,10 +1508,7 @@ export const App: React.FC = () => {
         workCount={works.length}
         updateInfo={updateInfo}
         onSelectTab={setActiveTab}
-        onOpenStoryChat={() => {
-          setIsImageStudioMode(false);
-          setErrorBanner(null);
-        }}
+        onOpenStoryChat={handleGoHome}
         onOpenUpdateModal={() => setUpdateModalOpen(true)}
       />
 
@@ -1486,10 +1538,7 @@ export const App: React.FC = () => {
             setSelectedBookId(id);
             setErrorBanner(null);
           }}
-          onOpenStoryChat={() => {
-            setIsImageStudioMode(false);
-            setErrorBanner(null);
-          }}
+          onOpenStoryChat={handleGoHome}
           onOpenImageStudio={() => {
             setIsImageStudioMode(true);
             setErrorBanner(null);
@@ -1519,8 +1568,9 @@ export const App: React.FC = () => {
           )}
 
           {isImageStudioMode ? (
-            <ImageStudio
-              settings={settings}
+            <Suspense fallback={<div className="flex-1 bg-[#0F0F11]" />}>
+              <ImageStudio
+                settings={settings}
               images={studioImages}
               isGenerating={isGeneratingStudioImg}
               progressText={studioImgProgress}
@@ -1529,8 +1579,9 @@ export const App: React.FC = () => {
               onGenerate={handleGenerateStudioImage}
               onAnimateImage={handleOpenAnimateStudio}
               onDelete={handleDeleteStudioImage}
-              onOpenInExplorer={handleOpenInExplorer}
-            />
+                onOpenInExplorer={handleOpenInExplorer}
+              />
+            </Suspense>
           ) : selectedBook ? (
             <>
               {activeTab === "chat" && (
@@ -1598,45 +1649,76 @@ export const App: React.FC = () => {
               )}
 
               {activeTab === "library" && (
-                <ImageLibrary
-                  book={selectedBook}
-                  images={images}
-                  previewImage={previewImage}
-                  isGeneratingStandalone={isGeneratingStandaloneImg}
-                  blurMedia={blurMedia}
-                  pinnedBackgroundImageId={pinnedBgByBook[selectedBook.id] ?? null}
-                  onSetPreview={setPreviewImage}
-                  onGenerateStandalone={handleGenerateStandaloneImage}
-                  onRegenerateImage={handleRegenerateLibraryImage}
-                  onSetBookCover={handleSetBookCover}
-                  onUseAsBackground={(imgId) => {
-                    handlePinBackgroundImage(selectedBook.id, imgId);
-                    handleToggleImageBackground(true);
-                    setPreviewImage(null);
-                    setActiveTab("chat");
-                  }}
-                  onAnimateImage={handleOpenAnimateLibrary}
-                  onDeleteImage={handleDeleteImage}
-                  onOpenInExplorer={handleOpenInExplorer}
-                />
+                <Suspense fallback={<div className="flex-1 bg-[#0F0F11]" />}>
+                  <ImageLibrary
+                    book={selectedBook}
+                    images={images}
+                    previewImage={previewImage}
+                    isGeneratingStandalone={isGeneratingStandaloneImg}
+                    blurMedia={blurMedia}
+                    pinnedBackgroundImageId={pinnedBgByBook[selectedBook.id] ?? null}
+                    onSetPreview={setPreviewImage}
+                    onGenerateStandalone={handleGenerateStandaloneImage}
+                    onRegenerateImage={handleRegenerateLibraryImage}
+                    onSetBookCover={handleSetBookCover}
+                    onUseAsBackground={(imgId) => {
+                      handlePinBackgroundImage(selectedBook.id, imgId);
+                      handleToggleImageBackground(true);
+                      setPreviewImage(null);
+                      setActiveTab("chat");
+                    }}
+                    onAnimateImage={handleOpenAnimateLibrary}
+                    onDeleteImage={handleDeleteImage}
+                    onOpenInExplorer={handleOpenInExplorer}
+                  />
+                </Suspense>
               )}
 
               {activeTab === "studio" && (
-                <WorkStudio
-                  book={selectedBook}
-                  messageCount={messages.length}
-                  images={images}
-                  works={works}
-                  isTransforming={isTransformingWork}
-                  streamingWorkText={streamingWorkText}
-                  onTransform={handleTransformWork}
-                  onSaveWork={handleSaveWork}
-                  onDeleteWork={handleDeleteWork}
-                  onExportWork={handleExportWork}
-                  onOpenInExplorer={handleOpenInExplorer}
-                />
+                <Suspense fallback={<div className="flex-1 bg-[#0F0F11]" />}>
+                  <WorkStudio
+                    book={selectedBook}
+                    messageCount={messages.length}
+                    images={images}
+                    works={works}
+                    isTransforming={isTransformingWork}
+                    streamingWorkText={streamingWorkText}
+                    onTransform={handleTransformWork}
+                    onSaveWork={handleSaveWork}
+                    onDeleteWork={handleDeleteWork}
+                    onExportWork={handleExportWork}
+                    onOpenInExplorer={handleOpenInExplorer}
+                  />
+                </Suspense>
               )}
             </>
+          ) : books.length > 0 ? (
+            <Suspense fallback={<div className="flex-1 bg-[#0E0E11]" />}>
+              <LibraryHome
+                books={books}
+                studioImageCount={studioImages.length}
+                blurMedia={blurMedia}
+                onSelectBook={(id) => {
+                  setIsImageStudioMode(false);
+                  setSelectedBookId(id);
+                  setActiveTab("chat");
+                  setErrorBanner(null);
+                }}
+                onCreateBook={() => {
+                  setEditingBook(null);
+                  setBookModalOpen(true);
+                }}
+                onEditBook={(b) => {
+                  setEditingBook(b);
+                  setBookModalOpen(true);
+                }}
+                onDeleteBook={(b) => void handleDeleteBook(b)}
+                onOpenImageStudio={() => {
+                  setIsImageStudioMode(true);
+                  setErrorBanner(null);
+                }}
+              />
+            </Suspense>
           ) : openingDone || openingRevealing ? (
             <MysticWelcomeStage
               onCreateBook={() => {
@@ -1650,65 +1732,78 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      {/* Modals */}
-      <BookModal
-        open={bookModalOpen}
-        editingBook={editingBook}
-        defaultPlayerGender={settings?.playerGender || ""}
-        onClose={() => setBookModalOpen(false)}
-        onCreate={handleCreateBook}
-        onUpdate={handleUpdateBook}
-      />
+      {/* Lazy-Mounted Modals (0 DOM & 0 JS overhead until opened!) */}
+      <Suspense fallback={null}>
+        {bookModalOpen && (
+          <BookModal
+            open={bookModalOpen}
+            editingBook={editingBook}
+            defaultPlayerGender={settings?.playerGender || ""}
+            defaultPlayerName={settings?.playerName || ""}
+            defaultPlayerPersona={settings?.playerPersona || ""}
+            savedPersonas={settings?.savedPersonas || []}
+            onClose={() => setBookModalOpen(false)}
+            onCreate={handleCreateBook}
+            onUpdate={handleUpdateBook}
+          />
+        )}
 
-      <SettingsModal
-        open={settingsOpen}
-        settings={settings}
-        agyStatus={agyStatus}
-        updateInfo={updateInfo}
-        checkingUpdate={checkingUpdate}
-        onClose={() => setSettingsOpen(false)}
-        onSave={handleSaveSettings}
-        onReloadSettings={(next) => {
-          setSettings(next);
-          setBlurMedia(next.blurMedia);
-          setUseImageBackground(next.useImageBackground);
-        }}
-        onOpenSetupWizard={() => setSetupWizardOpen(true)}
-        onRecheckAgy={recheckAgy}
-        onCheckUpdate={() => checkForUpdates(true)}
-        onOpenUpdateModal={() => setUpdateModalOpen(true)}
-        onOpenDataDir={handleOpenInExplorer}
-      />
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            settings={settings}
+            agyStatus={agyStatus}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            onClose={() => setSettingsOpen(false)}
+            onSave={handleSaveSettings}
+            onReloadSettings={(next) => {
+              setSettings(next);
+              setBlurMedia(next.blurMedia);
+              setUseImageBackground(next.useImageBackground);
+            }}
+            onOpenSetupWizard={() => setSetupWizardOpen(true)}
+            onRecheckAgy={recheckAgy}
+            onCheckUpdate={() => checkForUpdates(true)}
+            onOpenUpdateModal={() => setUpdateModalOpen(true)}
+            onOpenDataDir={handleOpenInExplorer}
+          />
+        )}
 
-      {settings && (
-        <SetupWizard
-          open={setupWizardOpen}
-          settings={settings}
-          blurMedia={blurMedia}
-          onSaveSettings={handleSaveSettings}
-          onChangeBlurMedia={handleToggleBlurMedia}
-          onClose={() => setSetupWizardOpen(false)}
-        />
-      )}
+        {settings && setupWizardOpen && (
+          <SetupWizard
+            open={setupWizardOpen}
+            settings={settings}
+            blurMedia={blurMedia}
+            onSaveSettings={handleSaveSettings}
+            onChangeBlurMedia={handleToggleBlurMedia}
+            onClose={() => setSetupWizardOpen(false)}
+          />
+        )}
 
-      <UpdateModal
-        open={updateModalOpen}
-        updateInfo={updateInfo}
-        progress={updateProgress}
-        isInstalling={isInstallingUpdate}
-        error={updateError}
-        onClose={() => setUpdateModalOpen(false)}
-        onInstall={handleInstallUpdate}
-        onOpenReleasePage={handleOpenExternalUrl}
-      />
+        {updateModalOpen && (
+          <UpdateModal
+            open={updateModalOpen}
+            updateInfo={updateInfo}
+            progress={updateProgress}
+            isInstalling={isInstallingUpdate}
+            error={updateError}
+            onClose={() => setUpdateModalOpen(false)}
+            onInstall={handleInstallUpdate}
+            onOpenReleasePage={handleOpenExternalUrl}
+          />
+        )}
 
-      <AnimateDialog
-        target={animateTarget}
-        isAnimating={isAnimatingImage}
-        progressText={animateProgress}
-        onClose={() => setAnimateTarget(null)}
-        onStartAnimate={handleStartAnimate}
-      />
+        {animateTarget && (
+          <AnimateDialog
+            target={animateTarget}
+            isAnimating={isAnimatingImage}
+            progressText={animateProgress}
+            onClose={() => setAnimateTarget(null)}
+            onStartAnimate={handleStartAnimate}
+          />
+        )}
+      </Suspense>
 
       <ConfirmDialog
         state={confirmState}

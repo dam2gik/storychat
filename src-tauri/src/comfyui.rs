@@ -20,12 +20,32 @@ fn engine_start_lock() -> &'static AsyncMutex<()> {
     ENGINE_START_LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
+fn comfy_probe_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .expect("comfy probe client")
+    })
+}
+
+fn comfy_api_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .expect("comfy api client")
+    })
+}
+
 async fn probe_comfyui_alive(url: &str) -> Option<String> {
     let base = normalize_base_url(url);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .ok()?;
+    let client = comfy_probe_client();
     if let Ok(resp) = client.get(format!("{base}/system_stats")).send().await {
         if resp.status().is_success() {
             return Some(base);
@@ -996,20 +1016,7 @@ async fn fetch_checkpoints(client: &reqwest::Client, base_url: &str) -> Vec<Stri
 
 pub async fn check_comfyui_status(url: &str) -> ComfyUiStatus {
     let base = normalize_base_url(url);
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            return ComfyUiStatus {
-                available: false,
-                url: base,
-                message: "연결을 준비하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
-                checkpoints: Vec::new(),
-            };
-        }
-    };
+    let client = comfy_probe_client();
 
     let stats_url = format!("{base}/system_stats");
     match client.get(&stats_url).send().await {
@@ -1077,10 +1084,7 @@ pub async fn generate_image_via_comfyui_with_options(
 ) -> Result<(String, PathBuf), String> {
     let base =
         ensure_local_art_engine_running(app, &settings.comfyui_url, &book.id, message_id).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "이미지 준비 중 문제가 생겼어요. 다시 시도해 주세요.".to_string())?;
+    let client = comfy_api_client();
 
     let _ = app.emit(
         "image-progress",
@@ -1873,10 +1877,7 @@ pub async fn animate_image_via_comfyui(
 
     let base =
         ensure_local_art_engine_running(app, &settings.comfyui_url, book_id, message_id).await?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|_| "모션 생성을 준비하지 못했어요.".to_string())?;
+    let client = comfy_api_client();
 
     let use_wan = engine.trim().eq_ignore_ascii_case("wan22_quality");
     let (width, height) = choose_video_dimensions(

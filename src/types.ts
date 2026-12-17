@@ -1,3 +1,38 @@
+export type AdultIntensity = "sensual" | "explicit" | "unrestricted";
+
+export const ADULT_INTENSITY_OPTIONS: Array<{
+  id: AdultIntensity;
+  label: string;
+  shortLabel: string;
+  desc: string;
+}> = [
+  {
+    id: "sensual",
+    label: "감성 · 관능",
+    shortLabel: "감성",
+    desc: "분위기와 스킨십 중심의 밀도 높은 성인 로맨스",
+  },
+  {
+    id: "explicit",
+    label: "과감 · 직설",
+    shortLabel: "과감",
+    desc: "순화·암전 없이 구체적이고 솔직하게 묘사 (추천)",
+  },
+  {
+    id: "unrestricted",
+    label: "무제한 직설",
+    shortLabel: "무제한",
+    desc: "완곡·회피 없이 요청 수위 그대로 노골적으로 묘사",
+  },
+];
+
+export interface PlayerPersonaPreset {
+  id: string;
+  name: string;
+  gender: CharacterGender;
+  persona: string;
+}
+
 export interface Book {
   id: string;
   title: string;
@@ -9,7 +44,10 @@ export interface Book {
   narratorTone: string;
   autoImage: boolean;
   isAdult: boolean;
+  adultIntensity: AdultIntensity | string;
   playerGender: CharacterGender;
+  playerName: string;
+  playerPersona: string;
   imageProvider: string | null;
   imageModel: string | null;
   loraName: string | null;
@@ -38,7 +76,10 @@ export interface CreateBookInput {
   narratorTone?: string;
   autoImage?: boolean;
   isAdult?: boolean;
+  adultIntensity?: AdultIntensity;
   playerGender?: CharacterGender;
+  playerName?: string;
+  playerPersona?: string;
   imageProvider?: string;
   imageModel?: string;
   loraName?: string;
@@ -59,7 +100,10 @@ export interface UpdateBookInput {
   narratorTone?: string;
   autoImage?: boolean;
   isAdult?: boolean;
+  adultIntensity?: AdultIntensity;
   playerGender?: CharacterGender;
+  playerName?: string;
+  playerPersona?: string;
   imageProvider?: string;
   imageModel?: string;
   loraName?: string;
@@ -170,6 +214,9 @@ export interface AppSettings {
   defaultModel: string;
   defaultEffort: string;
   playerGender: CharacterGender;
+  playerName: string;
+  playerPersona: string;
+  savedPersonas: PlayerPersonaPreset[];
   dataDir: string;
   chatProvider: "agy" | "embedded" | "openai_compat" | string;
   llmBaseUrl: string;
@@ -205,6 +252,9 @@ export interface SaveSettingsInput {
   defaultModel: string;
   defaultEffort: string;
   playerGender: CharacterGender;
+  playerName?: string;
+  playerPersona?: string;
+  savedPersonas?: PlayerPersonaPreset[];
   chatProvider: "agy" | "embedded" | "openai_compat";
   llmBaseUrl: string;
   llmApiKey: string;

@@ -12,6 +12,7 @@ import {
   Link2,
   Loader2,
   MessageSquareText,
+  Plus,
   RefreshCw,
   RotateCcw,
   Server,
@@ -19,7 +20,9 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  UserRound,
   Wand2,
+  X,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -39,6 +42,7 @@ import {
   type HardwareProfile,
   type LlmStatus,
   type PerformancePreset,
+  type PlayerPersonaPreset,
   type SaveSettingsInput,
   type UpdateInfo,
 } from "../types";
@@ -122,6 +126,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultEffort, setDefaultEffort] = useState("medium");
   const [playerGender, setPlayerGender] = useState<CharacterGender>("");
+  const [playerName, setPlayerName] = useState("");
+  const [playerPersona, setPlayerPersona] = useState("");
+  const [savedPersonas, setSavedPersonas] = useState<PlayerPersonaPreset[]>([]);
 
   const [chatProvider, setChatProvider] = useState<"agy" | "embedded" | "openai_compat">(
     "agy"
@@ -186,6 +193,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setDefaultModel(settings.defaultModel);
       setDefaultEffort(settings.defaultEffort || "medium");
       setPlayerGender(settings.playerGender || "");
+      setPlayerName(settings.playerName || "");
+      setPlayerPersona(settings.playerPersona || "");
+      setSavedPersonas(settings.savedPersonas || []);
       setChatProvider(
         settings.chatProvider === "openai_compat"
           ? "openai_compat"
@@ -378,6 +388,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         defaultModel,
         defaultEffort,
         playerGender,
+        playerName: playerName.trim(),
+        playerPersona: playerPersona.trim(),
+        savedPersonas,
         chatProvider,
         llmBaseUrl,
         llmApiKey,
@@ -462,43 +475,168 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex-1 overflow-y-auto p-5">
               {/* TAB 1: 일반 */}
               <TabsContent value="general" className="mt-0 space-y-4">
-                {/* Default Player Gender */}
-                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                {/* Default Player Name, Gender & Persona */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-1.5">
+                        <UserRound className="w-3.5 h-3.5 text-amber-300" />
+                        <span>내 기본 프로필 · 페르소나</span>
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        새 책을 만들 때 자동으로 채워지며, 등장인물이 내 이름과 설정을 기억하고 반응해요.
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={!playerName.trim() && !playerPersona.trim()}
+                      onClick={() => {
+                        const cleanName = playerName.trim() || "주인공";
+                        const cleanPersona = playerPersona.trim();
+                        setSavedPersonas((prev) => {
+                          const existingIdx = prev.findIndex(
+                            (p) => p.name.toLowerCase() === cleanName.toLowerCase()
+                          );
+                          const nextPreset: PlayerPersonaPreset = {
+                            id:
+                              existingIdx >= 0
+                                ? prev[existingIdx].id
+                                : `persona-${Date.now()}`,
+                            name: cleanName,
+                            gender: playerGender,
+                            persona: cleanPersona,
+                          };
+                          if (existingIdx >= 0) {
+                            return prev.map((p, i) => (i === existingIdx ? nextPreset : p));
+                          }
+                          return [...prev, nextPreset];
+                        });
+                      }}
+                      className="h-7 px-2.5 text-[11px]"
+                    >
+                      <Plus className="w-3 h-3 text-amber-300" />
+                      <span>프리셋으로 저장</span>
+                    </Button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2.5 items-end">
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">
+                        내 이름 (주인공 이름)
+                      </label>
+                      <Input
+                        type="text"
+                        value={playerName}
+                        onChange={(e) => setPlayerName(e.target.value)}
+                        placeholder="예: 지우, 서연 (비워두면 '나')"
+                        className="h-8 text-[12.5px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">성별</label>
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            { id: "male", label: "남성" },
+                            { id: "female", label: "여성" },
+                            { id: "", label: "무관" },
+                          ] as const
+                        ).map((g) => (
+                          <Button
+                            key={g.id || "any"}
+                            type="button"
+                            size="sm"
+                            variant={playerGender === g.id ? "secondary" : "outline"}
+                            onClick={() => setPlayerGender(g.id)}
+                            className={cn(
+                              "h-8 px-2.5 text-[11.5px]",
+                              playerGender === g.id &&
+                                (g.id === "male"
+                                  ? "bg-sky-500/20 border-sky-400/50 text-sky-100"
+                                  : g.id === "female"
+                                  ? "bg-rose-500/20 border-rose-400/50 text-rose-100"
+                                  : "bg-white/[0.12] border-white/[0.25] text-white")
+                            )}
+                          >
+                            {g.label}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
                   <div>
-                    <div className="text-[12.5px] font-semibold text-zinc-100">
-                      기본 주인공(내) 성별
-                    </div>
-                    <div className="text-[11px] text-zinc-400 mt-0.5">
-                      새 책 추천 스토리와 채팅 시점·상대 캐릭터 구도에 자동 반영돼요.
-                    </div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">
+                      내 페르소나 · 성격 · 외형 설정
+                    </label>
+                    <Textarea
+                      rows={2}
+                      value={playerPersona}
+                      onChange={(e) => setPlayerPersona(e.target.value)}
+                      placeholder="예: 25세 복학생. 평소엔 무심하지만 잘 챙겨주는 성격, 낮고 차분한 목소리"
+                      className="text-[12px] leading-relaxed"
+                    />
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    {(
-                      [
-                        { id: "male", label: "남성" },
-                        { id: "female", label: "여성" },
-                        { id: "", label: "무관" },
-                      ] as const
-                    ).map((g) => (
-                      <Button
-                        key={g.id || "any"}
-                        size="sm"
-                        variant={playerGender === g.id ? "secondary" : "outline"}
-                        onClick={() => setPlayerGender(g.id)}
-                        className={cn(
-                          "h-8 px-3",
-                          playerGender === g.id &&
-                            (g.id === "male"
-                              ? "bg-sky-500/20 border-sky-400/50 text-sky-100"
-                              : g.id === "female"
-                              ? "bg-rose-500/20 border-rose-400/50 text-rose-100"
-                              : "bg-white/[0.12] border-white/[0.25] text-white")
-                        )}
-                      >
-                        {g.label}
-                      </Button>
-                    ))}
-                  </div>
+
+                  {savedPersonas.length > 0 && (
+                    <div className="pt-1 space-y-1.5">
+                      <div className="text-[10.5px] text-zinc-500">
+                        저장된 페르소나 프리셋 (누르면 바로 적용)
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {savedPersonas.map((preset) => {
+                          const isCurrent =
+                            preset.name === playerName.trim() &&
+                            preset.persona === playerPersona.trim() &&
+                            preset.gender === playerGender;
+                          return (
+                            <div
+                              key={preset.id}
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-lg border pl-2.5 pr-1 py-1 text-[11px] transition",
+                                isCurrent
+                                  ? "bg-amber-400/15 border-amber-300/45 text-amber-100"
+                                  : "bg-white/[0.03] border-white/[0.08] text-zinc-300 hover:border-white/[0.18]"
+                              )}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPlayerName(preset.name);
+                                  setPlayerGender(preset.gender || "");
+                                  setPlayerPersona(preset.persona);
+                                }}
+                                className="flex items-center gap-1.5 cursor-pointer text-left"
+                                title={preset.persona || preset.name}
+                              >
+                                <span className="font-medium">{preset.name}</span>
+                                {preset.gender === "male" && (
+                                  <span className="text-[9.5px] text-sky-300">남</span>
+                                )}
+                                {preset.gender === "female" && (
+                                  <span className="text-[9.5px] text-rose-300">여</span>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSavedPersonas((prev) =>
+                                    prev.filter((p) => p.id !== preset.id)
+                                  )
+                                }
+                                className="p-0.5 rounded hover:bg-white/[0.1] text-zinc-500 hover:text-rose-300 cursor-pointer"
+                                title="프리셋 삭제"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Writing Depth */}
@@ -541,7 +679,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
                       <span>StoryChat 버전</span>
                       <Badge variant="default">
-                        v{updateInfo?.currentVersion || "0.3.2"}
+                        v{updateInfo?.currentVersion || "0.3.3"}
                       </Badge>
                     </div>
                     <div className="text-[11px] text-zinc-400 mt-0.5 truncate">

@@ -13,7 +13,10 @@ pub struct Book {
     pub narrator_tone: String,
     pub auto_image: bool,
     pub is_adult: bool,
+    pub adult_intensity: String,
     pub player_gender: String,
+    pub player_name: String,
+    pub player_persona: String,
     pub image_provider: Option<String>,
     pub image_model: Option<String>,
     pub lora_name: Option<String>,
@@ -44,7 +47,10 @@ pub struct CreateBookInput {
     pub narrator_tone: Option<String>,
     pub auto_image: Option<bool>,
     pub is_adult: Option<bool>,
+    pub adult_intensity: Option<String>,
     pub player_gender: Option<String>,
+    pub player_name: Option<String>,
+    pub player_persona: Option<String>,
     pub image_provider: Option<String>,
     pub image_model: Option<String>,
     pub lora_name: Option<String>,
@@ -67,7 +73,10 @@ pub struct UpdateBookInput {
     pub narrator_tone: Option<String>,
     pub auto_image: Option<bool>,
     pub is_adult: Option<bool>,
+    pub adult_intensity: Option<String>,
     pub player_gender: Option<String>,
+    pub player_name: Option<String>,
+    pub player_persona: Option<String>,
     pub image_provider: Option<String>,
     pub image_model: Option<String>,
     pub lora_name: Option<String>,
@@ -170,6 +179,17 @@ fn default_auto() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PlayerPersonaPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub gender: String,
+    #[serde(default)]
+    pub persona: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default = "default_agy_path")]
     pub agy_path: String,
@@ -179,6 +199,12 @@ pub struct AppSettings {
     pub default_effort: String,
     #[serde(default)]
     pub player_gender: String,
+    #[serde(default)]
+    pub player_name: String,
+    #[serde(default)]
+    pub player_persona: String,
+    #[serde(default)]
+    pub saved_personas: Vec<PlayerPersonaPreset>,
     #[serde(default)]
     pub data_dir: String,
     #[serde(default = "default_chat_provider")]
@@ -244,6 +270,9 @@ pub struct SaveSettingsInput {
     pub default_model: String,
     pub default_effort: String,
     pub player_gender: Option<String>,
+    pub player_name: Option<String>,
+    pub player_persona: Option<String>,
+    pub saved_personas: Option<Vec<PlayerPersonaPreset>>,
     pub chat_provider: Option<String>,
     pub llm_base_url: Option<String>,
     pub llm_api_key: Option<String>,

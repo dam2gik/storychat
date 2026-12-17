@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDownCircle,
+  Home,
   Image as ImageIcon,
   Maximize2,
   MessageSquareText,
@@ -27,7 +28,7 @@ interface TitleBarProps {
   onOpenUpdateModal: () => void;
 }
 
-export const TitleBar: React.FC<TitleBarProps> = ({
+export const TitleBar = React.memo<TitleBarProps>(({
   selectedBook,
   isImageStudioMode,
   activeTab,
@@ -92,7 +93,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         <button
           type="button"
           onClick={onOpenStoryChat}
-          title="스토리챗으로 이동"
+          title="내 서재(홈)로 이동"
           className="flex items-center gap-2 shrink-0 pr-2 hover:opacity-90 transition cursor-pointer"
         >
           <img
@@ -109,6 +110,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         {isImageStudioMode ? (
           <>
             <span className="text-zinc-700 text-xs">/</span>
+            <button
+              type="button"
+              onClick={onOpenStoryChat}
+              title="내 서재(홈)로 나가기"
+              className="flex items-center gap-1 px-2 py-0.5 rounded-md text-[12px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition cursor-pointer shrink-0"
+            >
+              <Home className="w-3.5 h-3.5" />
+              <span>서재</span>
+            </button>
+            <span className="text-zinc-700 text-xs">/</span>
             <span
               data-tauri-drag-region
               className="text-[13px] font-medium text-amber-200 truncate"
@@ -116,34 +127,52 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               이미지 스튜디오
             </span>
           </>
-        ) : (
-          selectedBook && (
-            <>
-              <span className="text-zinc-700 text-xs">/</span>
-              <div
-                data-tauri-drag-region
-                className="flex items-center gap-2 min-w-0"
-              >
-                {selectedBook.isAdult && (
-                  <Badge variant="rose-solid" className="h-4 px-1.5 text-[9px] shrink-0">
-                    19
-                  </Badge>
-                )}
-                <span
-                  data-tauri-drag-region
-                  className="text-[13px] font-medium text-zinc-200 truncate"
-                >
-                  {selectedBook.title}
-                </span>
-                <Badge
-                  variant="secondary"
-                  className="hidden md:inline-flex shrink-0"
-                >
-                  {selectedBook.genre}
+        ) : selectedBook ? (
+          <>
+            <span className="text-zinc-700 text-xs">/</span>
+            <button
+              type="button"
+              onClick={onOpenStoryChat}
+              title="내 서재(홈)로 나가기"
+              className="flex items-center gap-1 px-2 py-0.5 rounded-md text-[12px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition cursor-pointer shrink-0"
+            >
+              <Home className="w-3.5 h-3.5" />
+              <span>서재</span>
+            </button>
+            <span className="text-zinc-700 text-xs">/</span>
+            <div
+              data-tauri-drag-region
+              className="flex items-center gap-2 min-w-0"
+            >
+              {selectedBook.isAdult && (
+                <Badge variant="rose-solid" className="h-4 px-1.5 text-[9px] shrink-0">
+                  19
                 </Badge>
-              </div>
-            </>
-          )
+              )}
+              <span
+                data-tauri-drag-region
+                className="text-[13px] font-medium text-zinc-200 truncate"
+              >
+                {selectedBook.title}
+              </span>
+              <Badge
+                variant="secondary"
+                className="hidden md:inline-flex shrink-0"
+              >
+                {selectedBook.genre}
+              </Badge>
+            </div>
+          </>
+        ) : (
+          <>
+            <span className="text-zinc-700 text-xs">/</span>
+            <span
+              data-tauri-drag-region
+              className="text-[12.5px] font-medium text-zinc-400 truncate"
+            >
+              내 서재
+            </span>
+          </>
         )}
       </div>
 
@@ -230,4 +259,4 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
     </header>
   );
-};
+});

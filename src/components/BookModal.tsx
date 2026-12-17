@@ -16,10 +16,12 @@ import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
 import {
   ADULT_CATEGORIES,
+  ADULT_INTENSITY_OPTIONS,
   ART_STYLE_CATEGORIES,
   ART_STYLE_PRESETS,
   CURATED_IMAGE_MODELS,
   GENERAL_CATEGORIES,
+  type AdultIntensity,
   type ArtStyleCategory,
   type ArtStylePreset,
   type Book,
@@ -27,6 +29,7 @@ import {
   type CreateBookInput,
   type EmbeddedPromptEngineStatus,
   type LocalArtEngineStatus,
+  type PlayerPersonaPreset,
   type StoryIdea,
   type UpdateBookInput,
 } from "../types";
@@ -267,6 +270,9 @@ interface BookModalProps {
   open: boolean;
   editingBook?: Book | null;
   defaultPlayerGender?: CharacterGender;
+  defaultPlayerName?: string;
+  defaultPlayerPersona?: string;
+  savedPersonas?: PlayerPersonaPreset[];
   onClose: () => void;
   onCreate: (input: CreateBookInput) => Promise<void>;
   onUpdate: (input: UpdateBookInput) => Promise<void>;
@@ -276,6 +282,9 @@ export const BookModal: React.FC<BookModalProps> = ({
   open,
   editingBook,
   defaultPlayerGender = "",
+  defaultPlayerName = "",
+  defaultPlayerPersona = "",
+  savedPersonas = [],
   onClose,
   onCreate,
   onUpdate,
@@ -295,6 +304,9 @@ export const BookModal: React.FC<BookModalProps> = ({
   const [autoImage, setAutoImage] = useState(true);
   const [isAdult, setIsAdult] = useState(false);
   const [playerGender, setPlayerGender] = useState<CharacterGender>("");
+  const [playerName, setPlayerName] = useState("");
+  const [playerPersona, setPlayerPersona] = useState("");
+  const [adultIntensity, setAdultIntensity] = useState<AdultIntensity>("explicit");
   const [imageProvider, setImageProvider] = useState<"agy" | "comfyui">("agy");
   const [imageModel, setImageModel] = useState("");
   const [loraName, setLoraName] = useState("");
@@ -348,6 +360,13 @@ export const BookModal: React.FC<BookModalProps> = ({
       setAutoImage(editingBook.autoImage);
       setIsAdult(editingBook.isAdult);
       setPlayerGender(editingBook.playerGender || "");
+      setPlayerName(editingBook.playerName || "");
+      setPlayerPersona(editingBook.playerPersona || "");
+      setAdultIntensity(
+        (ADULT_INTENSITY_OPTIONS.some((o) => o.id === editingBook.adultIntensity)
+          ? editingBook.adultIntensity
+          : "explicit") as AdultIntensity
+      );
       setImageProvider(editingBook.imageProvider === "comfyui" ? "comfyui" : "agy");
       setImageModel(editingBook.imageModel || "");
       setLoraName(editingBook.loraName || "");
@@ -391,6 +410,9 @@ export const BookModal: React.FC<BookModalProps> = ({
         }
       }
       setPlayerGender(rememberedGender);
+      setPlayerName(defaultPlayerName);
+      setPlayerPersona(defaultPlayerPersona);
+      setAdultIntensity("explicit");
       setImageProvider("agy");
       setImageModel("");
       setLoraName("");
@@ -399,7 +421,7 @@ export const BookModal: React.FC<BookModalProps> = ({
       setChatModel("");
       setModelAccordion("");
     }
-  }, [open, editingBook, defaultPlayerGender]);
+  }, [open, editingBook, defaultPlayerGender, defaultPlayerName, defaultPlayerPersona]);
 
   const handleChangePlayerGender = (next: CharacterGender) => {
     setPlayerGender(next);
@@ -519,7 +541,10 @@ export const BookModal: React.FC<BookModalProps> = ({
           narratorTone: narratorTone.trim(),
           autoImage,
           isAdult,
+          adultIntensity,
           playerGender,
+          playerName: playerName.trim(),
+          playerPersona: playerPersona.trim(),
           imageProvider,
           imageModel: imageProvider === "comfyui" ? imageModel : "",
           loraName: imageProvider === "comfyui" ? loraName : "",
@@ -538,7 +563,10 @@ export const BookModal: React.FC<BookModalProps> = ({
           narratorTone: narratorTone.trim(),
           autoImage,
           isAdult,
+          adultIntensity,
           playerGender,
+          playerName: playerName.trim(),
+          playerPersona: playerPersona.trim(),
           imageProvider,
           imageModel: imageProvider === "comfyui" ? imageModel : "",
           chatProvider: chatProvider || undefined,
@@ -1012,42 +1040,85 @@ export const BookModal: React.FC<BookModalProps> = ({
               </div>
             </div>
 
-            {/* Player Protagonist Gender (Always editable for both new & existing books) */}
-            <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-[#111114] border border-white/[0.07]">
-              <div>
-                <div className="text-[12px] font-medium text-zinc-200">
-                  주인공(플레이어) 성별
+            {/* Player Protagonist Name / Gender / Persona */}
+            <div className="p-3 rounded-lg bg-[#111114] border border-white/[0.07] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12px] font-medium text-zinc-200">
+                    나(주인공) · 이름 & 페르소나
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    등장인물이 내 이름으로 부르고, 적어둔 설정에 맞게 반응해요.
+                  </div>
                 </div>
-                <div className="text-[11px] text-zinc-500">
-                  선택한 성별을 기준으로 추천 스토리와 대화 시점·상대 캐릭터가 자연스럽게 맞춰져요.
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: "male", label: "남성" },
+                      { id: "female", label: "여성" },
+                      { id: "", label: "지정 안 함" },
+                    ] as const
+                  ).map((g) => (
+                    <Button
+                      key={g.id || "none"}
+                      size="xs"
+                      variant={playerGender === g.id ? "secondary" : "outline"}
+                      onClick={() => handleChangePlayerGender(g.id)}
+                      className={cn(
+                        playerGender === g.id &&
+                          (g.id === "male"
+                            ? "bg-sky-500/20 border-sky-400/50 text-sky-100"
+                            : g.id === "female"
+                            ? "bg-rose-500/20 border-rose-400/50 text-rose-100"
+                            : "bg-white/[0.12] border-white/[0.25] text-white")
+                      )}
+                    >
+                      {g.label}
+                    </Button>
+                  ))}
                 </div>
               </div>
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    { id: "male", label: "남성 주인공" },
-                    { id: "female", label: "여성 주인공" },
-                    { id: "", label: "지정 안 함" },
-                  ] as const
-                ).map((g) => (
-                  <Button
-                    key={g.id || "none"}
-                    size="xs"
-                    variant={playerGender === g.id ? "secondary" : "outline"}
-                    onClick={() => handleChangePlayerGender(g.id)}
-                    className={cn(
-                      playerGender === g.id &&
-                        (g.id === "male"
-                          ? "bg-sky-500/20 border-sky-400/50 text-sky-100"
-                          : g.id === "female"
-                          ? "bg-rose-500/20 border-rose-400/50 text-rose-100"
-                          : "bg-white/[0.12] border-white/[0.25] text-white")
-                    )}
-                  >
-                    {g.label}
-                  </Button>
-                ))}
-              </div>
+
+              {savedPersonas.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10.5px] text-zinc-500">내 프리셋</span>
+                  {savedPersonas.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      title={p.persona || p.name}
+                      onClick={() => {
+                        setPlayerName(p.name);
+                        setPlayerPersona(p.persona);
+                        if (p.gender) handleChangePlayerGender(p.gender);
+                      }}
+                      className={cn(
+                        "px-2 py-0.5 rounded-md text-[10.5px] border transition cursor-pointer",
+                        playerName === p.name && playerPersona === p.persona
+                          ? "bg-amber-400/15 border-amber-300/45 text-amber-100"
+                          : "bg-white/[0.03] border-white/[0.08] text-zinc-300 hover:border-white/[0.18]"
+                      )}
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <Input
+                type="text"
+                value={playerName}
+                onChange={(e) => setPlayerName(e.target.value)}
+                placeholder="내 이름 (예: 지훈 · 비워두면 '나')"
+                className="h-8 text-[12.5px]"
+              />
+              <Textarea
+                rows={2}
+                value={playerPersona}
+                onChange={(e) => setPlayerPersona(e.target.value)}
+                placeholder="내 페르소나 (예: 25살 복학생 선배. 무뚥뚥하지만 챙겨주는 성격, 큰 키에 낮은 목소리)"
+                className="text-[12px] leading-relaxed"
+              />
             </div>
 
             {/* Collapsible Detailed Chat & Image Model Picker */}
@@ -1182,6 +1253,32 @@ export const BookModal: React.FC<BookModalProps> = ({
                 />
               </div>
             </div>
+
+            {isAdult && (
+              <div className="p-3 rounded-lg bg-rose-950/25 border border-rose-500/25 space-y-2">
+                <div className="text-[12px] font-medium text-rose-100">19+ 묘사 수위</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  {ADULT_INTENSITY_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAdultIntensity(opt.id)}
+                      className={cn(
+                        "p-2.5 rounded-lg border text-left transition cursor-pointer",
+                        adultIntensity === opt.id
+                          ? "bg-rose-500/20 border-rose-400/55 text-rose-50"
+                          : "bg-black/25 border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      <div className="text-[12px] font-medium">{opt.label}</div>
+                      <div className="text-[10.5px] text-zinc-500 mt-0.5 leading-snug">
+                        {opt.desc}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <DialogFooter>

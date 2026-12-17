@@ -15,6 +15,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { toAssetUrl } from "../api";
+import { ThumbImg } from "./ThumbImg";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
 import {
@@ -444,8 +445,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                   >
                     <div className="relative aspect-[3/4] bg-[#0C0C0E] overflow-hidden">
                       {url && (
-                        <img
-                          src={url}
+                        <ThumbImg
+                          filePath={img.filePath}
                           alt={img.prompt}
                           className={cn(
                             "w-full h-full object-cover group-hover:scale-[1.02] transition duration-300",

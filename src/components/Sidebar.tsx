@@ -5,6 +5,7 @@ import {
   ChevronsUpDown,
   Eye,
   EyeOff,
+  Home,
   Image as ImageIcon,
   MessageSquareText,
   Palette,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import type { AgyStatus, Book } from "../types";
 import { toAssetUrl } from "../api";
+import { ThumbImg } from "./ThumbImg";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
@@ -50,7 +52,7 @@ function gradientForId(id: string) {
   return SPINE_GRADIENTS[hash % SPINE_GRADIENTS.length];
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar = React.memo<SidebarProps>(({
   books,
   selectedBookId,
   isImageStudioMode,
@@ -227,11 +229,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
 
-        {/* New Book Primary Action */}
+        {/* New Book Primary Action + Home Library Button */}
         <Button onClick={onNewBook} className="w-full h-9 text-[12.5px]">
           <Plus className="w-4 h-4 stroke-[2.2]" />
           <span>새 책 만들기</span>
         </Button>
+
+        <button
+          type="button"
+          onClick={onOpenStoryChat}
+          className={cn(
+            "w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition cursor-pointer",
+            !isImageStudioMode && selectedBookId === null
+              ? "bg-amber-400/14 text-amber-100 border border-amber-300/30"
+              : "text-zinc-300 hover:bg-white/[0.06] hover:text-white border border-transparent"
+          )}
+        >
+          <span className="flex items-center gap-2">
+            <Home className="w-3.5 h-3.5 text-amber-300/90" />
+            <span>홈 · 내 서재</span>
+          </span>
+          <span className="text-[10.5px] text-zinc-400 tabular-nums">{books.length}</span>
+        </button>
       </div>
 
       {/* Bookshelf Header */}
@@ -287,8 +306,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   )}
                 >
                   {coverUrl ? (
-                    <img
-                      src={coverUrl}
+                    <ThumbImg
+                      filePath={book.coverImagePath}
                       alt={book.title}
                       className={cn(
                         "w-full h-full object-cover transition",
@@ -380,4 +399,4 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
     </aside>
   );
-};
+});

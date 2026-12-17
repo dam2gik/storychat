@@ -27,6 +27,10 @@ impl Database {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+            PRAGMA mmap_size = 67108864;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS books (
@@ -88,6 +92,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_images_book
                 ON images(book_id, created_at);
 
+            CREATE INDEX IF NOT EXISTS idx_images_message
+                ON images(message_id);
+
             CREATE TABLE IF NOT EXISTS works (
                 id TEXT PRIMARY KEY,
                 book_id TEXT NOT NULL,
@@ -147,7 +154,19 @@ impl Database {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE books ADD COLUMN adult_intensity TEXT NOT NULL DEFAULT 'explicit'",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE books ADD COLUMN player_gender TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE books ADD COLUMN player_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE books ADD COLUMN player_persona TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute("ALTER TABLE books ADD COLUMN image_provider TEXT", []);
@@ -263,6 +282,9 @@ impl Database {
             default_model: get_val("default_model", ""),
             default_effort: get_val("default_effort", "medium"),
             player_gender: get_val("player_gender", ""),
+            player_name: get_val("player_name", ""),
+            player_persona: get_val("player_persona", ""),
+            saved_personas: Vec::new(),
             data_dir: self.data_dir.to_string_lossy().to_string(),
             chat_provider: get_val("chat_provider", "agy"),
             llm_base_url: get_val("llm_base_url", "http://127.0.0.1:11434/v1"),
@@ -344,6 +366,34 @@ impl Database {
                     .as_deref()
                     .unwrap_or(&current.player_gender),
             ),
+            player_name: input
+                .player_name
+                .unwrap_or(current.player_name)
+                .trim()
+                .to_string(),
+            player_persona: input
+                .player_persona
+                .unwrap_or(current.player_persona)
+                .trim()
+                .to_string(),
+            saved_personas: input
+                .saved_personas
+                .unwrap_or(current.saved_personas)
+                .into_iter()
+                .filter_map(|mut p| {
+                    p.name = p.name.trim().to_string();
+                    p.persona = p.persona.trim().to_string();
+                    p.gender = Self::normalize_gender(&p.gender);
+                    if p.id.trim().is_empty() {
+                        p.id = Uuid::new_v4().to_string();
+                    }
+                    if p.name.is_empty() && p.persona.is_empty() {
+                        None
+                    } else {
+                        Some(p)
+                    }
+                })
+                .collect(),
             data_dir: self.data_dir.to_string_lossy().to_string(),
             chat_provider: input
                 .chat_provider
@@ -489,6 +539,8 @@ impl Database {
         }
         imported.data_dir = self.data_dir.to_string_lossy().to_string();
         imported.player_gender = Self::normalize_gender(&imported.player_gender);
+        imported.player_name = imported.player_name.trim().to_string();
+        imported.player_persona = imported.player_persona.trim().to_string();
         imported.comfyui_lora_strength = imported.comfyui_lora_strength.clamp(0.0, 1.5);
         imported.llm_temperature = imported.llm_temperature.clamp(0.0, 2.0);
         imported.llm_models_dir = imported.llm_models_dir.trim().to_string();
@@ -506,6 +558,14 @@ impl Database {
         Ok(fresh)
     }
 
+    fn normalize_adult_intensity(raw: &str) -> String {
+        match raw.trim().to_lowercase().as_str() {
+            "sensual" | "soft" | "romantic" => "sensual".to_string(),
+            "unrestricted" | "extreme" | "max" => "unrestricted".to_string(),
+            _ => "explicit".to_string(),
+        }
+    }
+
     pub fn list_books(&self) -> Result<Vec<Book>, String> {
         let mut stmt = self
             .conn
@@ -513,7 +573,8 @@ impl Database {
                 "
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
-                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.player_gender,
+                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.adult_intensity,
+                    b.player_gender, b.player_name, b.player_persona,
                     b.image_provider, b.image_model, b.lora_name, b.lora_strength,
                     b.chat_provider, b.chat_model,
                     b.agy_conversation_id,
@@ -543,23 +604,28 @@ impl Database {
                     narrator_tone: row.get(7)?,
                     auto_image: row.get::<_, i64>(8)? != 0,
                     is_adult: row.get::<_, i64>(9)? != 0,
-                    player_gender: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-                    image_provider: row.get(11)?,
-                    image_model: row.get(12)?,
-                    lora_name: row.get(13)?,
-                    lora_strength: row.get::<_, Option<f64>>(14)?.unwrap_or(0.75),
-                    chat_provider: row.get(15)?,
-                    chat_model: row.get(16)?,
-                    agy_conversation_id: row.get(17)?,
-                    agy_model: row.get(18)?,
-                    cover_image_id: row.get(19)?,
-                    cover_image_path: row.get(20)?,
-                    story_memory: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
-                    message_count: row.get(22)?,
-                    image_count: row.get(23)?,
-                    work_count: row.get(24)?,
-                    created_at: row.get(25)?,
-                    updated_at: row.get(26)?,
+                    adult_intensity: Self::normalize_adult_intensity(
+                        &row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    ),
+                    player_gender: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                    player_name: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    player_persona: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    image_provider: row.get(14)?,
+                    image_model: row.get(15)?,
+                    lora_name: row.get(16)?,
+                    lora_strength: row.get::<_, Option<f64>>(17)?.unwrap_or(0.75),
+                    chat_provider: row.get(18)?,
+                    chat_model: row.get(19)?,
+                    agy_conversation_id: row.get(20)?,
+                    agy_model: row.get(21)?,
+                    cover_image_id: row.get(22)?,
+                    cover_image_path: row.get(23)?,
+                    story_memory: row.get::<_, Option<String>>(24)?.unwrap_or_default(),
+                    message_count: row.get(25)?,
+                    image_count: row.get(26)?,
+                    work_count: row.get(27)?,
+                    created_at: row.get(28)?,
+                    updated_at: row.get(29)?,
                 })
             })
             .map_err(|e| format!("Failed to query books: {e}"))?;
@@ -577,7 +643,8 @@ impl Database {
                 "
                 SELECT
                     b.id, b.title, b.subtitle, b.genre, b.concept, b.characters,
-                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.player_gender,
+                    b.art_style, b.narrator_tone, b.auto_image, b.is_adult, b.adult_intensity,
+                    b.player_gender, b.player_name, b.player_persona,
                     b.image_provider, b.image_model, b.lora_name, b.lora_strength,
                     b.chat_provider, b.chat_model,
                     b.agy_conversation_id,
@@ -604,23 +671,28 @@ impl Database {
                         narrator_tone: row.get(7)?,
                         auto_image: row.get::<_, i64>(8)? != 0,
                         is_adult: row.get::<_, i64>(9)? != 0,
-                        player_gender: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-                        image_provider: row.get(11)?,
-                        image_model: row.get(12)?,
-                        lora_name: row.get(13)?,
-                        lora_strength: row.get::<_, Option<f64>>(14)?.unwrap_or(0.75),
-                        chat_provider: row.get(15)?,
-                        chat_model: row.get(16)?,
-                        agy_conversation_id: row.get(17)?,
-                        agy_model: row.get(18)?,
-                        cover_image_id: row.get(19)?,
-                        cover_image_path: row.get(20)?,
-                        story_memory: row.get::<_, Option<String>>(21)?.unwrap_or_default(),
-                        message_count: row.get(22)?,
-                        image_count: row.get(23)?,
-                        work_count: row.get(24)?,
-                        created_at: row.get(25)?,
-                        updated_at: row.get(26)?,
+                        adult_intensity: Self::normalize_adult_intensity(
+                            &row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                        ),
+                        player_gender: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                        player_name: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                        player_persona: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                        image_provider: row.get(14)?,
+                        image_model: row.get(15)?,
+                        lora_name: row.get(16)?,
+                        lora_strength: row.get::<_, Option<f64>>(17)?.unwrap_or(0.75),
+                        chat_provider: row.get(18)?,
+                        chat_model: row.get(19)?,
+                        agy_conversation_id: row.get(20)?,
+                        agy_model: row.get(21)?,
+                        cover_image_id: row.get(22)?,
+                        cover_image_path: row.get(23)?,
+                        story_memory: row.get::<_, Option<String>>(24)?.unwrap_or_default(),
+                        message_count: row.get(25)?,
+                        image_count: row.get(26)?,
+                        work_count: row.get(27)?,
+                        created_at: row.get(28)?,
+                        updated_at: row.get(29)?,
                     })
                 },
             )
@@ -637,7 +709,11 @@ impl Database {
             .unwrap_or_else(|| "몰입감 있고 서정적인 인터랙티브 스토리텔링".to_string());
         let auto_image = if input.auto_image.unwrap_or(true) { 1 } else { 0 };
         let is_adult = if input.is_adult.unwrap_or(false) { 1 } else { 0 };
+        let adult_intensity =
+            Self::normalize_adult_intensity(input.adult_intensity.as_deref().unwrap_or("explicit"));
         let player_gender = Self::normalize_gender(input.player_gender.as_deref().unwrap_or(""));
+        let player_name = input.player_name.unwrap_or_default().trim().to_string();
+        let player_persona = input.player_persona.unwrap_or_default().trim().to_string();
         let image_provider = input.image_provider.filter(|s| !s.trim().is_empty());
         let image_model = input.image_model.filter(|s| !s.trim().is_empty());
         let lora_name = input.lora_name.filter(|s| !s.trim().is_empty());
@@ -649,11 +725,12 @@ impl Database {
             .execute(
                 "INSERT INTO books (
                     id, title, subtitle, genre, concept, characters,
-                    art_style, narrator_tone, auto_image, is_adult, player_gender,
+                    art_style, narrator_tone, auto_image, is_adult, adult_intensity,
+                    player_gender, player_name, player_persona,
                     image_provider, image_model, lora_name, lora_strength,
                     chat_provider, chat_model,
                     agy_model, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                 params![
                     id,
                     input.title.trim(),
@@ -665,7 +742,10 @@ impl Database {
                     narrator_tone.trim(),
                     auto_image,
                     is_adult,
+                    adult_intensity,
                     player_gender,
+                    player_name,
+                    player_persona,
                     image_provider,
                     image_model,
                     lora_name,
@@ -713,9 +793,24 @@ impl Database {
         } else {
             0
         };
+        let adult_intensity = match input.adult_intensity {
+            Some(v) => Self::normalize_adult_intensity(&v),
+            None => current.adult_intensity,
+        };
+        let player_gender_updated = input.player_gender.is_some();
         let player_gender = match input.player_gender {
             Some(g) => Self::normalize_gender(&g),
             None => current.player_gender,
+        };
+        let player_name_updated = input.player_name.is_some();
+        let player_name = match input.player_name {
+            Some(n) => n.trim().to_string(),
+            None => current.player_name,
+        };
+        let player_persona_updated = input.player_persona.is_some();
+        let player_persona = match input.player_persona {
+            Some(p) => p.trim().to_string(),
+            None => current.player_persona,
         };
         let image_provider = match input.image_provider {
             Some(p) if !p.trim().is_empty() => Some(p),
@@ -757,11 +852,12 @@ impl Database {
             .execute(
                 "UPDATE books SET
                     title = ?1, subtitle = ?2, genre = ?3, concept = ?4, characters = ?5,
-                    art_style = ?6, narrator_tone = ?7, auto_image = ?8, is_adult = ?9, player_gender = ?10,
-                    image_provider = ?11, image_model = ?12, lora_name = ?13, lora_strength = ?14,
-                    chat_provider = ?15, chat_model = ?16,
-                    agy_model = ?17, cover_image_id = ?18, updated_at = ?19
-                 WHERE id = ?20",
+                    art_style = ?6, narrator_tone = ?7, auto_image = ?8, is_adult = ?9, adult_intensity = ?10,
+                    player_gender = ?11, player_name = ?12, player_persona = ?13,
+                    image_provider = ?14, image_model = ?15, lora_name = ?16, lora_strength = ?17,
+                    chat_provider = ?18, chat_model = ?19,
+                    agy_model = ?20, cover_image_id = ?21, updated_at = ?22
+                 WHERE id = ?23",
                 params![
                     title,
                     subtitle,
@@ -772,7 +868,10 @@ impl Database {
                     narrator_tone,
                     auto_image,
                     is_adult,
+                    adult_intensity,
                     player_gender,
+                    player_name,
+                    player_persona,
                     image_provider,
                     image_model,
                     lora_name,
@@ -789,10 +888,20 @@ impl Database {
 
         let updated = self.get_book(&input.id)?;
         let _ = self.ensure_protagonist_character(&input.id);
-        if !updated.player_gender.is_empty() {
+        if player_gender_updated || player_name_updated || player_persona_updated {
+            let protag_name = if updated.player_name.trim().is_empty() {
+                "나".to_string()
+            } else {
+                updated.player_name.trim().to_string()
+            };
+            let protag_role = if updated.player_persona.trim().is_empty() {
+                "이야기의 주인공 (플레이어)".to_string()
+            } else {
+                updated.player_persona.trim().to_string()
+            };
             let _ = self.conn.execute(
-                "UPDATE book_characters SET gender = ?1, updated_at = ?2 WHERE book_id = ?3 AND is_protagonist = 1",
-                params![updated.player_gender, now, input.id],
+                "UPDATE book_characters SET name = ?1, gender = ?2, role_summary = ?3, updated_at = ?4 WHERE book_id = ?5 AND is_protagonist = 1",
+                params![protag_name, updated.player_gender, protag_role, now, input.id],
             );
         }
         if characters_updated {
@@ -1548,17 +1657,25 @@ impl Database {
         if let Some(protag) = existing.into_iter().find(|c| c.is_protagonist) {
             return Ok(protag);
         }
-        let player_gender = self
-            .get_book(book_id)
-            .map(|b| b.player_gender)
-            .unwrap_or_default();
+        let book = self.get_book(book_id).ok();
+        let player_gender = book.as_ref().map(|b| b.player_gender.clone()).unwrap_or_default();
+        let player_name = book
+            .as_ref()
+            .map(|b| b.player_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "나".to_string());
+        let player_persona = book
+            .as_ref()
+            .map(|b| b.player_persona.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "이야기의 주인공 (플레이어)".to_string());
         self.upsert_character_internal(
             UpsertCharacterInput {
                 id: None,
                 book_id: book_id.to_string(),
-                name: "나".to_string(),
+                name: player_name,
                 gender: Some(player_gender),
-                role_summary: Some("이야기의 주인공 (플레이어)".to_string()),
+                role_summary: Some(player_persona),
                 visual_design: Some(String::new()),
                 seed: None,
                 lock_design: Some(true),
@@ -1775,9 +1892,19 @@ impl Database {
                 .map_err(|e| format!("Failed to update character: {e}"))?;
 
             if is_protagonist {
+                let saved_player_name = if clean_name == "나" {
+                    String::new()
+                } else {
+                    clean_name.clone()
+                };
+                let saved_persona = if role_summary == "이야기의 주인공 (플레이어)" {
+                    String::new()
+                } else {
+                    role_summary.clone()
+                };
                 let _ = self.conn.execute(
-                    "UPDATE books SET player_gender = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![gender, now, current.book_id],
+                    "UPDATE books SET player_gender = ?1, player_name = ?2, player_persona = ?3, updated_at = ?4 WHERE id = ?5",
+                    params![gender, saved_player_name, saved_persona, now, current.book_id],
                 );
             } else if sync_book_text {
                 self.sync_book_characters_text(&current.book_id);
@@ -1930,6 +2057,9 @@ mod tests {
                 default_model: "".to_string(),
                 default_effort: "medium".to_string(),
                 player_gender: Some("male".to_string()),
+                player_name: None,
+                player_persona: None,
+                saved_personas: None,
                 chat_provider: Some("embedded".to_string()),
                 llm_base_url: None,
                 llm_api_key: Some("secret-llm-key".to_string()),

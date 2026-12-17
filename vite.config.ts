@@ -15,6 +15,35 @@ export default defineConfig(async () => ({
       "@": srcDir,
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules")) {
+            if (id.includes("react-dom") || id.includes("/react/")) {
+              return "react-vendor";
+            }
+            if (id.includes("@radix-ui")) {
+              return "radix-ui";
+            }
+            if (
+              id.includes("react-markdown") ||
+              id.includes("remark-") ||
+              id.includes("micromark") ||
+              id.includes("mdast") ||
+              id.includes("unified")
+            ) {
+              return "markdown";
+            }
+            if (id.includes("lucide-react")) {
+              return "lucide-icons";
+            }
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   clearScreen: false,
   server: {
     port: 1420,
