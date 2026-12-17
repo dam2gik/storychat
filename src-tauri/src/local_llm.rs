@@ -13,18 +13,20 @@ use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const EMBEDDED_LLM_PORT: u16 = 11488;
-pub const DEFAULT_LOCAL_CHAT_MODEL_FILE: &str = "gemma-2-9b-it-abliterated-Q4_K_M.gguf";
+pub const DEFAULT_LOCAL_CHAT_MODEL_FILE: &str = "EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf";
 
 // Vulkan-enabled llama-server works on NVIDIA (RTX 4050), AMD, Intel GPUs AND falls back to CPU with -ngl 0!
 const LLAMA_VULKAN_ZIP_URL: &str =
     "https://github.com/ggml-org/llama.cpp/releases/download/b13358/llama-b13358-bin-win-vulkan-x64.zip";
 const DEFAULT_CHAT_GGUF_URL: &str =
-    "https://huggingface.co/bartowski/gemma-2-9b-it-abliterated-GGUF/resolve/main/gemma-2-9b-it-abliterated-Q4_K_M.gguf";
+    "https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct-GGUF/resolve/main/EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf";
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-static START_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+// A chat waiter keeps the priority gate until it acquires the device.
+// Background jobs requeue behind it after the current inference finishes.
+static CHAT_GATE: AsyncMutex<()> = AsyncMutex::const_new(());
 static INFERENCE_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static BEST_VULKAN_DEVICE: OnceLock<Option<String>> = OnceLock::new();
 static HARDWARE_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
@@ -32,10 +34,6 @@ static CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 static ACTIVE_MODEL: OnceLock<Mutex<String>> = OnceLock::new();
 static ACTIVE_GPU_LAYERS: OnceLock<Mutex<i32>> = OnceLock::new();
 static ACTIVE_PRESET: OnceLock<Mutex<String>> = OnceLock::new();
-
-fn start_lock() -> &'static AsyncMutex<()> {
-    START_LOCK.get_or_init(|| AsyncMutex::new(()))
-}
 
 fn inference_lock() -> &'static AsyncMutex<()> {
     INFERENCE_LOCK.get_or_init(|| AsyncMutex::new(()))
@@ -182,7 +180,7 @@ pub fn detect_hardware_profile(data_dir: &Path) -> HardwareProfile {
 
             let recommended_tier = if has_discrete_gpu && vram_mb >= 10_000 {
                 "high".to_string()
-            } else if has_discrete_gpu && vram_mb >= 5_400 {
+            } else if has_discrete_gpu && vram_mb >= 7_168 {
                 "balanced".to_string()
             } else {
                 "low".to_string()
@@ -191,11 +189,11 @@ pub fn detect_hardware_profile(data_dir: &Path) -> HardwareProfile {
             let vram_gb = (vram_mb as f64) / 1024.0;
             let summary = if has_discrete_gpu && vram_mb >= 10_000 {
                 format!(
-                    "고성능 외장 GPU({vram_gb:.1}GB VRAM · {ram_gb}GB RAM) 감지! 12B~14B 고정밀 무검열 모델도 최고 품질로 쾌적하게 돌릴 수 있어요."
+                    "고성능 외장 GPU({vram_gb:.1}GB VRAM · {ram_gb}GB RAM) 감지! 긴 대화에는 8K 모드를 사용할 수 있어요."
                 )
-            } else if has_discrete_gpu && vram_mb >= 5_400 {
+            } else if has_discrete_gpu && vram_mb >= 7_168 {
                 format!(
-                    "외장 GPU({vram_gb:.1}GB VRAM · {ram_gb}GB RAM) 감지! 5.4GB 이하 모델은 GPU에 100% 올라가 초고속(3~5초)으로 답해요."
+                    "외장 GPU({vram_gb:.1}GB VRAM · {ram_gb}GB RAM) 감지! 대화 길이와 여유 메모리에 맞춰 GPU 사용량을 조절해요."
                 )
             } else {
                 format!(
@@ -296,10 +294,21 @@ pub async fn free_comfyui_vram() {
         .await;
 }
 
-/// Acquire exclusive inference guard while streaming from the embedded llama-server so
-/// background ComfyUI image/avatar jobs never kill llama-server mid-stream.
-pub async fn lock_inference() -> tokio::sync::MutexGuard<'static, ()> {
-    inference_lock().lock().await
+pub type DeviceGuard = tokio::sync::MutexGuard<'static, ()>;
+
+pub async fn reserve_device(chat: bool) -> DeviceGuard {
+    if chat {
+        let _priority = CHAT_GATE.lock().await;
+        return inference_lock().lock().await;
+    }
+    loop {
+        let device = inference_lock().lock().await;
+        if CHAT_GATE.try_lock().is_ok() {
+            return device;
+        }
+        drop(device);
+        drop(CHAT_GATE.lock().await);
+    }
 }
 
 pub fn is_moe_model(file_name: &str) -> bool {
@@ -400,30 +409,9 @@ pub fn list_installed_gguf_models(data_dir: &Path, custom_dir: Option<&str>) -> 
             }
         }
     }
-    // Larger chat models first (e.g. 30B/12B/9B before 7B)
+    // The smallest fallback is last.
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     found.into_iter().map(|(_, name)| name).collect()
-}
-
-fn rp_model_priority(file_name: &str) -> u8 {
-    let lower = file_name.to_lowercase();
-    if lower.contains("erotic")
-        || lower.contains("fallen")
-        || lower.contains("lumimaid")
-        || lower.contains("rocinante")
-        || lower.contains("wayfarer")
-        || lower.contains("nemomix")
-        || lower.contains("cydonia")
-        || lower.contains("stheno")
-        || lower.contains("-rp")
-        || lower.contains("_rp")
-    {
-        2
-    } else if lower.contains("abliterated") || lower.contains("uncensored") {
-        1
-    } else {
-        0
-    }
 }
 
 pub fn resolve_model_file(
@@ -440,13 +428,8 @@ pub fn resolve_model_file(
             return Some(exact.clone());
         }
     }
-    // Prefer dedicated RP / uncensored fine-tuned models over plain abliterated base instruct models,
-    // preserving largest-first ordering within the same priority tier.
-    installed
-        .into_iter()
-        .enumerate()
-        .min_by_key(|(idx, name)| (std::cmp::Reverse(rp_model_priority(name)), *idx))
-        .map(|(_, name)| name)
+    // Prefer the smallest available model when no explicit selection is installed.
+    installed.into_iter().last()
 }
 
 pub fn friendly_model_label(file_name: &str) -> String {
@@ -465,6 +448,8 @@ pub fn friendly_model_label(file_name: &str) -> String {
         "Gemma 2 9B 무검열".to_string()
     } else if lower.contains("exaone-3.5-7.8b") {
         "LG EXAONE 3.5 7.8B".to_string()
+    } else if lower.contains("qwen3-4b") {
+        "Qwen3 4B".to_string()
     } else if lower.contains("qwen3-8b") {
         "Qwen3 8B".to_string()
     } else if lower.contains("mistral-nemo") {
@@ -511,7 +496,7 @@ pub async fn get_status(data_dir: &Path, custom_dir: Option<&str>) -> EmbeddedPr
         .ok()
         .map(|s| s.clone())
         .filter(|s| !s.is_empty())
-        .or_else(|| installed_models.first().cloned())
+        .or_else(|| installed_models.last().cloned())
         .unwrap_or_default();
 
     let active_ngl = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(0);
@@ -549,23 +534,12 @@ pub async fn get_status(data_dir: &Path, custom_dir: Option<&str>) -> EmbeddedPr
     }
 }
 
-/// Release GPU VRAM before ComfyUI starts drawing an image/video so 6GB VRAM laptops never OOM.
-/// Waits for any in-flight chat stream to finish first so it NEVER disconnects an active story reply!
-pub async fn yield_gpu_for_comfyui() {
-    let _guard = inference_lock().lock().await;
-    let ngl = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(0);
-    if ngl > 0 {
+pub async fn reserve_for_comfyui() -> DeviceGuard {
+    let guard = reserve_device(false).await;
+    if active_gpu_slot().lock().is_ok_and(|v| *v > 0) {
         shutdown_embedded_llm();
     }
-}
-
-pub async fn ensure_running(data_dir: &Path, custom_dir: Option<&str>) -> Result<String, String> {
-    let model = resolve_model_file(data_dir, custom_dir, None).ok_or_else(|| {
-        "설치된 내장 로컬 모델이 아직 없어요. 환경 설정에서 8B~12B 모델을 설치해 주세요."
-            .to_string()
-    })?;
-    // For prompt-helper tasks alongside ComfyUI, run CPU mode (0 VRAM) so image generation never conflicts!
-    ensure_running_model(data_dir, custom_dir, &model, false, "low").await
+    guard
 }
 
 pub async fn ensure_running_chat(
@@ -574,14 +548,16 @@ pub async fn ensure_running_chat(
     preferred_model: Option<&str>,
     use_gpu: bool,
     performance_preset: &str,
-) -> Result<(String, String), String> {
+    chat: bool,
+) -> Result<(String, String, DeviceGuard), String> {
+    let guard = reserve_device(chat).await;
     let model = resolve_model_file(data_dir, custom_dir, preferred_model).ok_or_else(|| {
         "설치된 내장 로컬 모델이 없어요. 환경 설정에서 로컬 대화 모델을 먼저 설치해 주세요."
             .to_string()
     })?;
     let url =
         ensure_running_model(data_dir, custom_dir, &model, use_gpu, performance_preset).await?;
-    Ok((url, model))
+    Ok((url, model, guard))
 }
 
 pub fn delete_gguf_model(
@@ -604,67 +580,20 @@ pub fn delete_gguf_model(
     Ok(())
 }
 
-pub async fn ensure_running_model(
+async fn ensure_running_model(
     data_dir: &Path,
     custom_dir: Option<&str>,
     model_file: &str,
     use_gpu: bool,
     performance_preset: &str,
 ) -> Result<String, String> {
-    let hw = detect_hardware_profile(data_dir);
     let eff_preset = resolve_effective_preset(performance_preset, data_dir);
-    let model_path_probe = model_file_path_for(data_dir, custom_dir, model_file);
-    let model_size_bytes = fs::metadata(&model_path_probe).map(|m| m.len()).unwrap_or(0);
     let is_moe = is_moe_model(model_file);
-    let vram_bytes = hw.vram_mb.saturating_mul(1024 * 1024);
-
-    // Hardware + preset aware VRAM layer offloading:
-    // - MoE (e.g. Qwen3-30B-A3B): `--cpu-moe` keeps all 128 giant MoE experts in System RAM while
-    //   offloading ALL lightweight attention + KV cache layers (`-ngl 99`) onto discrete GPU!
-    // - Dense models fitting inside (VRAM - 650MB): `-ngl 99` (100% GPU -> 35–55 tok/s!)
-    // - Dense models slightly larger than VRAM: proportional split tuned by preset
-    let desired_ngl: i32 = if !use_gpu || !has_vulkan_runtime(data_dir) {
-        0
-    } else if is_moe {
-        99
-    } else if vram_bytes > 0 && model_size_bytes + 650_000_000 <= vram_bytes {
-        99
-    } else if model_size_bytes <= 5_400_000_000 {
-        if eff_preset == "low" { 24 } else { 99 }
-    } else if model_size_bytes <= 9_000_000_000 {
-        match eff_preset.as_str() {
-            "high" => 30,
-            "low" => 16,
-            _ => 26,
-        }
-    } else {
-        match eff_preset.as_str() {
-            "high" => 20,
-            "low" => 10,
-            _ => 16,
-        }
-    };
-
-    let already_matching = {
-        let cur_m = active_model_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
-        let cur_g = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(-1);
-        let cur_p = active_preset_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
-        cur_m.eq_ignore_ascii_case(model_file) && cur_g == desired_ngl && cur_p == eff_preset
-    };
-
-    if already_matching && probe_embedded_alive().await {
-        return Ok(embedded_llm_base_url());
-    }
-
-    let _guard = start_lock().lock().await;
-
-    let already_matching_2 = {
-        let cur_m = active_model_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
-        let cur_g = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(-1);
-        let cur_p = active_preset_slot().lock().ok().map(|s| s.clone()).unwrap_or_default();
-        cur_m.eq_ignore_ascii_case(model_file) && cur_g == desired_ngl && cur_p == eff_preset
-    };
-    if already_matching_2 && probe_embedded_alive().await {
+    let gpu = use_gpu && has_vulkan_runtime(data_dir);
+    let same_model = active_model_slot().lock().is_ok_and(|m| m.eq_ignore_ascii_case(model_file));
+    let same_mode = active_gpu_slot().lock().is_ok_and(|g| (*g > 0) == gpu);
+    let same_preset = active_preset_slot().lock().is_ok_and(|p| *p == eff_preset);
+    if same_model && same_mode && same_preset && probe_embedded_alive().await {
         return Ok(embedded_llm_base_url());
     }
 
@@ -689,11 +618,11 @@ pub async fn ensure_running_model(
     }
 
     // Free ComfyUI cached diffusion models from VRAM before loading llama-server onto discrete GPU
-    if desired_ngl > 0 {
+    if gpu {
         free_comfyui_vram().await;
     }
 
-    let best_gpu_dev = if desired_ngl > 0 {
+    let best_gpu_dev = if gpu {
         detect_best_vulkan_device(&bin)
     } else {
         None
@@ -705,7 +634,7 @@ pub async fn ensure_running_model(
 
     // Context size tuned by performance preset:
     // - low: 4096 (fastest response & lowest VRAM/heat)
-    // - balanced: 6144 (optimal speed + 8 recent turns + Gemini story_memory)
+    // - balanced: 6144
     // - high: 8192 (maximum long-form local context)
     let ctx_size = match eff_preset.as_str() {
         "low" => "4096",
@@ -713,6 +642,7 @@ pub async fn ensure_running_model(
         _ => "6144",
     };
 
+    const AUTO_GPU: i32 = i32::MAX;
     let spawn_with_ngl = |ngl: i32| -> Result<tokio::process::Child, String> {
         let mut cmd = Command::new(&bin);
         if let Some(parent) = bin.parent() {
@@ -735,14 +665,19 @@ pub async fn ensure_running_model(
             "q8_0".to_string(),
             "-ctv".to_string(),
             "q8_0".to_string(),
-            "-ngl".to_string(),
-            ngl.to_string(),
             "-t".to_string(),
             threads.to_string(),
             "--no-webui".to_string(),
             "--no-jinja".to_string(),
             "--skip-chat-parsing".to_string(),
         ];
+        // Leave layer count unset for llama.cpp to budget weights, KV and compute
+        // buffers against live free VRAM. Explicit counts are for fallback only.
+        if ngl == AUTO_GPU {
+            args.extend(["--fit-target".to_string(), "384".to_string()]);
+        } else {
+            args.extend(["-ngl".to_string(), ngl.to_string()]);
+        }
         if ngl > 0 {
             if let Some(ref dev) = best_gpu_dev {
                 args.push("-dev".to_string());
@@ -767,7 +702,7 @@ pub async fn ensure_running_model(
             .map_err(|_| "내장 로컬 엔진을 실행하지 못했어요.".to_string())
     };
 
-    let mut actual_ngl = desired_ngl;
+    let mut actual_ngl = if gpu { AUTO_GPU } else { 0 };
     let mut child = spawn_with_ngl(actual_ngl)?;
 
     if let Some(pid) = child.id() {
@@ -1012,7 +947,7 @@ pub async fn install_embedded_prompt_engine(
         download_file_with_progress(
             app,
             "2/2",
-            "Gemma 2 9B 무검열 모델 (5.4GB)",
+            "EXAONE 3.5 7.8B Q4 (4.44 GiB)",
             DEFAULT_CHAT_GGUF_URL,
             &model_path,
         )

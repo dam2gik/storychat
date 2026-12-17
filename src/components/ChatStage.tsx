@@ -1380,7 +1380,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                   <div className="text-[12px] font-medium text-zinc-200">
                     자동 이미지 그리기
                   </div>
-                  <div className="text-[10px] text-zinc-500">장면 전환 시 자동 생성</div>
+                  <div className="text-[10px] text-zinc-500">배경 전환 시 그림 · 대기 중 인물 프로필</div>
                 </div>
                 <Switch
                   checked={book.autoImage}

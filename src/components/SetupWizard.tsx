@@ -56,17 +56,17 @@ const STEPS = [
 
 const FEATURED_LLM_IDS = [
   "fallen-gemma3-12b-fast",
-  "qwen3-30b-a3b-erotic",
+  "qwen3-4b",
   "exaone-35-78b",
 ];
 
 const LLM_FIT_HINTS: Record<string, string> = {
-  "fallen-gemma3-12b-fast": "가장 추천! 6GB GPU에 100% 올라가 초고속 응답 + 회피 없는 12B 무검열 RP",
+  "fallen-gemma3-12b-fast": "8GB GPU에 권장하는 12B Q3 역할극 모델",
   "fallen-gemma3-12b": "8GB+ GPU 추천 · 12B 고정밀 Q4 무검열 RP 파인튜닝",
   "qwen3-30b-a3b-erotic": "32GB RAM 전용 · 30B 최강 지능 + 성인 픽션 특화 (응답은 다소 느림)",
   "qwen3-30b-a3b-abliterated": "32GB RAM 범용 30B MoE · 탄탄한 장편 전개와 추론력",
   "gemma3-12b-abliterated": "부드러운 한국어 감성 묘사 · 12B abliterated 버전",
-  "exaone-35-78b": "가볍고 빠른 한국어 특화 · 6GB GPU 100% 고속 · 일상·로맨스에 최적화",
+  "exaone-35-78b": "한국어 특화 · 6GB GPU에서 권장하는 7.8B Q4",
   "qwen3-14b-abliterated": "14B 고지능 밀집 모델 · 복잡한 세계관 설정 유지에 강함",
   "gemma2-9b-abliterated": "9B 경량 무검열 · 빠른 응답과 무난한 표현력",
 };
@@ -177,7 +177,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
       if (emb) {
         setEmbeddedStatus(emb);
         if (!embeddedChatModel && emb.installedModels.length > 0) {
-          setEmbeddedChatModel(emb.installedModels[0]);
+          setEmbeddedChatModel(emb.installedModels.slice(-1)[0] || "");
         }
       }
       if (art) {
@@ -244,10 +244,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     geminiSupportEnabled,
     llmModelsDir: llmModelsDir.trim(),
     imagePromptProvider:
-      chatProvider === "embedded" &&
-      (embeddedChatModel || (embeddedStatus?.installedModels.length ?? 0) > 0)
-        ? "embedded"
-        : (settings.imagePromptProvider as "same" | "embedded" | "openai_compat") || "same",
+      (settings.imagePromptProvider as "same" | "embedded" | "openai_compat") || "same",
     imagePromptBaseUrl: settings.imagePromptBaseUrl || "http://127.0.0.1:11434/v1",
     imagePromptApiKey: settings.imagePromptApiKey || "",
     imagePromptModel: settings.imagePromptModel || "",
@@ -630,7 +627,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                       로컬 대화 모델 저장 폴더 (선택)
                     </div>
                     <p className="text-[11.5px] text-zinc-400 mt-0.5">
-                      무검열 로컬 모델은 4~14GB 용량이 필요해요. C: 드라이브가 부족하면{" "}
+                      로컬 모델은 약 2.5~14GB 용량이 필요해요. C: 드라이브가 부족하면{" "}
                       <span className="text-zinc-300">D:\StoryChatModels</span> 처럼 여유 드라이브 경로를 적어주세요.
                     </p>
                   </div>

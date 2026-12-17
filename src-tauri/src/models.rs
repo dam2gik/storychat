@@ -97,6 +97,10 @@ pub struct Message {
     pub scene_title: Option<String>,
     pub mood: Option<String>,
     pub image_prompt: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub memory_note: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub scene_key: Option<String>,
     pub choices: Vec<String>,
     pub turn_index: i64,
     pub created_at: String,

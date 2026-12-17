@@ -131,6 +131,7 @@ export const api = {
     caption?: string | null;
     turnIndex?: number | null;
     useCustomPrompt?: boolean;
+    automatic?: boolean;
   }) =>
     invoke<LibraryImage>("generate_scene_image", {
       bookId: params.bookId,
@@ -140,6 +141,7 @@ export const api = {
       caption: params.caption ?? null,
       turnIndex: params.turnIndex ?? 0,
       useCustomPrompt: params.useCustomPrompt ?? false,
+      automatic: params.automatic ?? false,
     }),
   deleteImage: (imageId: string) => invoke<void>("delete_image", { imageId }),
 

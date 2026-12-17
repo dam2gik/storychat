@@ -76,6 +76,10 @@ pub struct StoryMeta {
     #[serde(default)]
     pub should_generate_image: bool,
     #[serde(default)]
+    pub scene_key: Option<String>,
+    #[serde(default)]
+    pub memory_note: Option<String>,
+    #[serde(default)]
     pub image_prompt: Option<String>,
     #[serde(default)]
     pub choices: Vec<String>,
@@ -98,7 +102,8 @@ fn parse_story_meta_resilient(json_str: &str) -> StoryMeta {
 
     // Regex field-level fallback so image_prompt / scene_title are never lost on malformed JSON
     let mut meta = StoryMeta {
-        should_generate_image: true,
+        should_generate_image: Regex::new(r#""should_generate_image"\s*:\s*true\b"#)
+            .unwrap().is_match(&flattened),
         ..StoryMeta::default()
     };
     let extract_str = |key: &str| -> Option<String> {
@@ -118,6 +123,8 @@ fn parse_story_meta_resilient(json_str: &str) -> StoryMeta {
     };
     meta.scene_title = extract_str("scene_title");
     meta.mood = extract_str("mood");
+    meta.memory_note = extract_str("memory_note");
+    meta.scene_key = extract_str("scene_key");
     meta.image_prompt = extract_str("image_prompt");
     meta
 }
@@ -161,7 +168,7 @@ fn fake_image_line_re() -> &'static Regex {
 fn leaked_meta_section_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?s)\n+[ \t]*(?:[>→▶\-*•#]*\s*)*(?:\*\*)?(?:\[(?:선택|결론|상황|분기|요약|분석|질문|현재|감정|관계|다음|안내|메모|노트)[^\]]{0,16}\]|(?:선택지|결론|상황\s*분기|상황\s*분석|질문|다음\s*선택지)\s*[:：]|선택지\*\*).*$").unwrap()
+        Regex::new(r"(?s)\n+[ \t]*(?:[>→▶\-*•#]*\s*)*(?:(?i:(?:scene[ _]+(?:key|title)|memory[ _]+note|should[ _]+generate[ _]+image|image[ _]+prompt)\s*[:：]|```json\b)|(?:\*\*)?(?:\[(?:선택|결론|상황|분기|요약|분석|질문|현재|감정|관계|다음|안내|메모|노트)[^\]]{0,16}\]|(?:선택지|결론|상황\s*분기|상황\s*분석|질문|다음\s*선택지)\s*[:：]|선택지\*\*)).*$").unwrap()
     })
 }
 
@@ -230,8 +237,12 @@ pub fn extract_story_meta(raw: &str) -> (String, StoryMeta) {
         return (cleaned, meta);
     }
 
-    let mut meta = StoryMeta::default();
-    let cleaned = clean_narrative_and_rescue_choices(raw, &mut meta.choices);
+    // A response cut off at the token limit can still contain a complete narrative.
+    let (body, mut meta) = match raw.split_once("<!--STORYCHAT_META") {
+        Some((body, partial)) => (body, parse_story_meta_resilient(partial)),
+        None => (raw, StoryMeta::default()),
+    };
+    let cleaned = clean_narrative_and_rescue_choices(body, &mut meta.choices);
     (cleaned, meta)
 }
 
@@ -304,7 +315,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
     let meta_contract = format!(
         r#"
 응답의 맨 마지막 줄에는 아래 형식의 숨김 메타데이터 블록 1개를 줄바꿈 없이 한 줄 JSON으로 덧붙이세요:
-<!--STORYCHAT_META {{"scene_title":"현재 장면의 짧은 한국어 제목","mood":"장면 분위기 1~2단어","should_generate_image":true,"image_prompt":"Detailed English visual illustration prompt depicting this exact scene, characters, lighting, composition, matching the book art style, no text or watermarks","choices":["플레이어가 선택할 수 있는 행동 1","행동 2","행동 3"]}} -->
+<!--STORYCHAT_META {{"scene_title":"현재 장면의 짧은 한국어 제목","mood":"장면 분위기 1~2단어","scene_key":"장소·시간대","memory_note":"주요 사건·약속·감정 변화 한 문장","should_generate_image":false,"image_prompt":"Detailed English visual illustration prompt depicting this exact scene, characters, lighting, composition, matching the book art style, no text or watermarks","choices":["플레이어가 선택할 수 있는 행동 1","행동 2","행동 3"]}} -->
 
 스토리텔링 가이드:
 - 도구 호출이나 파일 작업 없이, 한국어 이야기 본문과 마지막 메타데이터 블록만 출력하세요.
@@ -315,7 +326,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
   2) 각 등장인물은 자신이 실제로 알고 있는 정보·기억·감정선의 범위 안에서 개연성 있게 행동하세요. 기존 주요 인물의 성격과 관계는 일관되게 유지하되, 전개상 필요한 단역이나 새로운 만남은 자연스럽게 등장시켜도 좋습니다.
   3) 장면 분위기에 맞춰 호흡을 유연하게 조절하세요(티키타카 대화는 경쾌하게, 감정선은 여운 있게). 같은 표현이나 대사의 기계적 반복은 피하세요.
 - **읽기 편한 서술과 대사 구분**: 서술은 일반 문단으로, 캐릭터의 말 대사는 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 줄바꿈해 구분해 주세요. 본문 안에 가짜 이미지 안내(`📸`, `[생성된 이미지: ...]`), 텍스트 선택지 목록(`→ [선택지]`), 메타 요약 블록(`**[결론]**`, `**[상황 분기]**`, `[요약]`), 게임 진행자 질문(`당신은 어떻게 할 계획인가요?`, `원하시는 선택지를 말씀해주세요`)은 절대 쓰지 말고 오직 소설 본문만 작성하세요.
-- should_generate_image는 기본 true로 두고, image_prompt는 현재 장면의 인물 표정·행동·구도·배경·자연스러운 조명을 영어 한 줄로 묘사하세요(화풍은 책 설정 화풍이 자동 적용됨, 큰따옴표 안에 따옴표 금지).
+- 같은 장소·시간대에는 scene_key를 유지하고 첫 장면과 배경 전환에만 should_generate_image를 true로 설정하세요. image_prompt는 현재 장면의 인물 표정·행동·구도·배경·자연스러운 조명을 영어 한 줄로 묘사하세요(화풍은 책 설정 화풍이 자동 적용됨, 큰따옴표 안에 따옴표 금지).
 {adult_image_rule}
 - choices는 플레이어가 이어갈 수 있는 서로 다른 결의 다음 행동·대사 3개를 간결하게 제안하세요.
 "#

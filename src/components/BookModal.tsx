@@ -1218,7 +1218,7 @@ export const BookModal: React.FC<BookModalProps> = ({
                     <span>자동 이미지 그리기</span>
                   </div>
                   <p className="text-[11px] text-zinc-400 mt-0.5 leading-snug">
-                    장면이 바뀔 때 어울리는 그림을 자동으로 그려 보관해요.
+                    첫 장면과 배경이 바뀔 때 그림을 만들고, 대화가 잠시 멈추면 발화자의 프로필을 한 장씩 그려요.
                   </p>
                 </div>
                 <Switch checked={autoImage} onCheckedChange={setAutoImage} />

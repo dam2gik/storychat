@@ -375,17 +375,23 @@ fn settings_for_embedded_llm(
     cloned
 }
 
-async fn try_embedded_helper_settings(
+async fn embedded_session(
     data_dir: &std::path::Path,
     settings: &AppSettings,
-) -> Option<AppSettings> {
-    let custom_dir = Some(settings.llm_models_dir.as_str());
-    let st = local_llm::get_status(data_dir, custom_dir).await;
-    if !st.installed {
-        return None;
-    }
-    let url = local_llm::ensure_running(data_dir, custom_dir).await.ok()?;
-    Some(settings_for_embedded_llm(settings, &url, "local-helper"))
+    chat: bool,
+) -> Result<(AppSettings, local_llm::DeviceGuard), String> {
+    let preset = local_llm::resolve_effective_preset(&settings.performance_preset, data_dir);
+    let (url, model, guard) = local_llm::ensure_running_chat(
+        data_dir,
+        Some(&settings.llm_models_dir),
+        Some(&settings.embedded_chat_model),
+        settings.embedded_llm_gpu,
+        &preset,
+        chat,
+    ).await?;
+    let mut embedded = settings_for_embedded_llm(settings, &url, &model);
+    embedded.performance_preset = preset;
+    Ok((embedded, guard))
 }
 
 /// Background Gemini Director & Memory Keeper when chatting via a local model:
@@ -745,16 +751,7 @@ async fn generate_story_ideas(
                 .await;
         }
         if provider == "embedded" {
-            if let Ok((url, model_name)) = local_llm::ensure_running_chat(
-                &data_dir,
-                Some(&settings.llm_models_dir),
-                Some(&settings.embedded_chat_model),
-                settings.embedded_llm_gpu,
-                &settings.performance_preset,
-            )
-            .await
-            {
-                let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+            if let Ok((emb, _device)) = embedded_session(&data_dir, &settings, true).await {
                 if let Ok(ideas) =
                     llm::generate_story_ideas_for_theme(&emb, &theme, is_adult, effective_gender)
                         .await
@@ -841,15 +838,7 @@ async fn start_book_opening(
     let output = if provider == "openai_compat" {
         llm::run_story_chat_turn(&app, &settings, &book, &[], opening_directive).await?
     } else if provider == "embedded" {
-        let (url, model_name) = local_llm::ensure_running_chat(
-            &data_dir,
-            Some(&settings.llm_models_dir),
-            Some(&settings.embedded_chat_model),
-            settings.embedded_llm_gpu,
-            &settings.performance_preset,
-        )
-        .await?;
-        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        let (emb, _device) = embedded_session(&data_dir, &settings, true).await?;
         llm::run_story_chat_turn(&app, &emb, &book, &[], opening_directive).await?
     } else {
         let prompt = agy::build_chat_prompt(&book, "", true, true);
@@ -870,6 +859,7 @@ async fn start_book_opening(
             None,
             &[],
             turn_index,
+            None,
         )?;
         let ai_msg = db.insert_message(
             &book_id,
@@ -880,6 +870,7 @@ async fn start_book_opening(
             output.meta.image_prompt.as_deref(),
             &output.meta.choices,
             turn_index + 1,
+            Some(&output.meta),
         )?;
         (sys_msg, ai_msg)
     };
@@ -901,6 +892,24 @@ async fn start_book_opening(
         suggested_image_prompt: output.meta.image_prompt,
         conversation_id: output.conversation_id,
     })
+}
+
+fn should_draw_scene(auto: bool, history: &[Message], meta: &agy::StoryMeta) -> bool {
+    if !auto {
+        return false;
+    }
+    let Some(previous) = history.iter().rev().find(|m| m.role == "assistant") else {
+        return true;
+    };
+    let key = meta.scene_key.as_deref().unwrap_or("").trim();
+    if let Some(old) = previous.scene_key.as_deref().filter(|_| !key.is_empty()) {
+        let normalize = |value: &str| value.chars().filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase).collect::<String>();
+        if normalize(old) == normalize(key) {
+            return false;
+        }
+    }
+    meta.should_generate_image
 }
 
 #[tauri::command]
@@ -934,6 +943,7 @@ async fn send_chat_message(
             None,
             &[],
             turn_index,
+            None,
         )?;
         (book, settings, data_dir, history_before, user_msg, is_first)
     };
@@ -942,17 +952,8 @@ async fn send_chat_message(
     let output_res = if provider == "openai_compat" {
         llm::run_story_chat_turn(&app, &settings, &book, &history_before, trimmed).await
     } else if provider == "embedded" {
-        match local_llm::ensure_running_chat(
-            &data_dir,
-            Some(&settings.llm_models_dir),
-            Some(&settings.embedded_chat_model),
-            settings.embedded_llm_gpu,
-            &settings.performance_preset,
-        )
-        .await
-        {
-            Ok((url, model_name)) => {
-                let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        match embedded_session(&data_dir, &settings, true).await {
+            Ok((emb, _device)) => {
                 llm::run_story_chat_turn(&app, &emb, &book, &history_before, trimmed).await
             }
             Err(e) => Err(e),
@@ -988,6 +989,7 @@ async fn send_chat_message(
             output.meta.image_prompt.as_deref(),
             &output.meta.choices,
             next_turn,
+            Some(&output.meta),
         )?
     };
 
@@ -1004,7 +1006,7 @@ async fn send_chat_message(
     Ok(ChatTurnResult {
         user_message,
         assistant_message,
-        should_generate_image: book.auto_image,
+        should_generate_image: should_draw_scene(book.auto_image, &history_before, &output.meta),
         suggested_image_prompt: output.meta.image_prompt,
         conversation_id: output.conversation_id,
     })
@@ -1041,15 +1043,7 @@ async fn refresh_choices(
                 llm::generate_fresh_choices(&settings, &book, &messages, &prev_choices).await?
             }
             Err(_) if provider == "embedded" => {
-                let (url, model_name) = local_llm::ensure_running_chat(
-                    &data_dir,
-                    Some(&settings.llm_models_dir),
-                    Some(&settings.embedded_chat_model),
-                    settings.embedded_llm_gpu,
-                    &settings.performance_preset,
-                )
-                .await?;
-                let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+                let (emb, _device) = embedded_session(&data_dir, &settings, true).await?;
                 llm::generate_fresh_choices(&emb, &book, &messages, &prev_choices).await?
             }
             Err(e) => return Err(e),
@@ -1057,15 +1051,7 @@ async fn refresh_choices(
     } else if provider == "openai_compat" {
         llm::generate_fresh_choices(&settings, &book, &messages, &prev_choices).await?
     } else {
-        let (url, model_name) = local_llm::ensure_running_chat(
-            &data_dir,
-            Some(&settings.llm_models_dir),
-            Some(&settings.embedded_chat_model),
-            settings.embedded_llm_gpu,
-            &settings.performance_preset,
-        )
-        .await?;
-        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        let (emb, _device) = embedded_session(&data_dir, &settings, true).await?;
         llm::generate_fresh_choices(&emb, &book, &messages, &prev_choices).await?
     };
 
@@ -1117,15 +1103,7 @@ async fn regenerate_last_turn(
     let output = if provider == "openai_compat" {
         llm::run_story_chat_turn(&app, &settings, &book, &history_before, &regen_directive).await?
     } else if provider == "embedded" {
-        let (url, model_name) = local_llm::ensure_running_chat(
-            &data_dir,
-            Some(&settings.llm_models_dir),
-            Some(&settings.embedded_chat_model),
-            settings.embedded_llm_gpu,
-            &settings.performance_preset,
-        )
-        .await?;
-        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        let (emb, _device) = embedded_session(&data_dir, &settings, true).await?;
         llm::run_story_chat_turn(&app, &emb, &book, &history_before, &regen_directive).await?
     } else {
         let prompt = agy::build_regenerate_prompt(&book, last_user_text.as_deref());
@@ -1147,13 +1125,14 @@ async fn regenerate_last_turn(
             output.meta.image_prompt.as_deref(),
             &output.meta.choices,
             last_assistant.turn_index,
+            Some(&output.meta),
         )?
     };
 
     Ok(ChatTurnResult {
         user_message: assistant_message.clone(),
         assistant_message,
-        should_generate_image: book.auto_image,
+        should_generate_image: should_draw_scene(book.auto_image, &history_before, &output.meta),
         suggested_image_prompt: output.meta.image_prompt,
         conversation_id: output.conversation_id,
     })
@@ -1163,6 +1142,15 @@ async fn regenerate_last_turn(
 fn list_images(state: State<'_, AppState>, book_id: String) -> Result<Vec<LibraryImage>, String> {
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.list_images(&book_id)
+}
+
+fn preview_dimensions(width: i64, height: i64) -> (i64, i64) {
+    let longest = width.max(height);
+    if longest <= 896 {
+        return (width, height);
+    }
+    let scaled = |side: i64| ((side as f64 * 14.0 / longest as f64).ceil() as i64 * 64).max(512);
+    (scaled(width), scaled(height))
 }
 
 #[tauri::command]
@@ -1176,8 +1164,9 @@ async fn generate_scene_image(
     caption: Option<String>,
     turn_index: Option<i64>,
     use_custom_prompt: Option<bool>,
+    automatic: Option<bool>,
 ) -> Result<LibraryImage, String> {
-    let (book, settings, data_dir, images_dir, mut characters, target_msg_content) = {
+    let (book, mut settings, data_dir, images_dir, mut characters, target_msg_content) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let book = db.get_book(&book_id)?;
         let settings = db.get_settings()?;
@@ -1195,6 +1184,18 @@ async fn generate_scene_image(
         };
         (book, settings, data_dir, images_dir, characters, msg_content)
     };
+
+    if automatic.unwrap_or(false) {
+        match local_llm::resolve_effective_preset(&settings.performance_preset, &data_dir).as_str() {
+            "low" => {
+                (settings.comfyui_width, settings.comfyui_height) =
+                    preview_dimensions(settings.comfyui_width, settings.comfyui_height);
+                settings.comfyui_steps = settings.comfyui_steps.min(16);
+            }
+            "balanced" => settings.comfyui_steps = settings.comfyui_steps.min(20),
+            _ => {}
+        }
+    }
 
     // Auto-lock visual_design for any locked character in this scene who doesn't have one yet,
     // so characters stay visually consistent across turns even if the user never manually generated profiles!
@@ -1240,7 +1241,7 @@ async fn generate_scene_image(
             let provider = resolve_chat_provider(Some(&book), &settings);
             let synthesized = if provider == "openai_compat" {
                 llm::generate_character_visual_design_via_llm(&settings, &book, &char_snapshot).await
-            } else if let Some(emb) = try_embedded_helper_settings(&data_dir, &settings).await {
+            } else if let Ok((emb, _device)) = embedded_session(&data_dir, &settings, false).await {
                 match llm::generate_character_visual_design_via_llm(&emb, &book, &char_snapshot).await
                 {
                     Ok(d) => Ok(d),
@@ -1280,20 +1281,17 @@ async fn generate_scene_image(
         }
     }
 
-    // Hybrid Mode & Missing-Meta Guard:
-    // 1) When user enabled built-in ("embedded") or custom ("openai_compat") prompt helper, OR
-    // 2) When the chat model omitted <!--STORYCHAT_META--> so the prompt fell back to raw/truncated Korean prose:
-    // automatically craft a clean English visual illustration prompt from the Korean scene!
+    // Reuse usable English scene descriptions unless an external writer was requested.
     let mut effective_prompt = prompt.clone();
     let has_hangul = effective_prompt
         .chars()
         .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    let missing_description = effective_prompt.split_whitespace().count() < 3 || has_hangul;
+    let local_helper = settings.image_prompt_provider == "embedded"
+        || resolve_chat_provider(Some(&book), &settings) == "embedded";
     let needs_auto_prompt = !use_custom_prompt.unwrap_or(false)
         && !target_msg_content.trim().is_empty()
-        && (settings.image_prompt_provider == "embedded"
-            || settings.image_prompt_provider == "openai_compat"
-            || effective_prompt.trim().is_empty()
-            || has_hangul);
+        && (settings.image_prompt_provider == "openai_compat" || (local_helper && missing_description));
 
     if needs_auto_prompt {
         let mut crafted_opt: Option<String> = None;
@@ -1330,24 +1328,15 @@ async fn generate_scene_image(
                     detail: "장면에 어울리는 그림 설명을 다듬고 있어요...".to_string(),
                 },
             );
-            // Reuse active GPU-accelerated local model if installed so crafting takes ~2-3s
-            if let Ok((embedded_url, model_name)) = local_llm::ensure_running_chat(
-                &data_dir,
-                Some(&settings.llm_models_dir),
-                Some(&settings.embedded_chat_model),
-                settings.embedded_llm_gpu,
-                &settings.performance_preset,
-            )
-            .await
-            {
+            if let Ok((emb, _device)) = embedded_session(&data_dir, &settings, false).await {
                 if let Ok(crafted) = llm::generate_scene_image_prompt(
                     &settings,
                     &book,
                     &characters,
                     scene_title.as_deref().unwrap_or(""),
                     &target_msg_content,
-                    Some(&embedded_url),
-                    Some(&model_name),
+                    Some(&emb.llm_base_url),
+                    Some(&emb.llm_model),
                 )
                 .await
                 {
@@ -1477,7 +1466,7 @@ async fn generate_character_design(
     let provider = resolve_chat_provider(Some(&book), &settings);
     let design = if provider == "openai_compat" {
         llm::generate_character_visual_design_via_llm(&settings, &book, &character).await?
-    } else if let Some(emb) = try_embedded_helper_settings(&data_dir, &settings).await {
+    } else if let Ok((emb, _device)) = embedded_session(&data_dir, &settings, false).await {
         match llm::generate_character_visual_design_via_llm(&emb, &book, &character).await {
             Ok(d) => d,
             Err(_) => agy::generate_character_visual_design(&settings, &book, &character).await?,
@@ -1510,7 +1499,7 @@ async fn generate_character_avatar(
     character_id: String,
     randomize_seed: Option<bool>,
 ) -> Result<CharacterProfile, String> {
-    let (book, settings, data_dir, mut character, chars_dir) = {
+    let (book, mut settings, data_dir, mut character, chars_dir) = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         (
             db.get_book(&book_id)?,
@@ -1527,7 +1516,7 @@ async fn generate_character_avatar(
         let provider = resolve_chat_provider(Some(&book), &settings);
         let synthesized = if provider == "openai_compat" {
             llm::generate_character_visual_design_via_llm(&settings, &book, &character).await
-        } else if let Some(emb) = try_embedded_helper_settings(&data_dir, &settings).await {
+        } else if let Ok((emb, _device)) = embedded_session(&data_dir, &settings, false).await {
             match llm::generate_character_visual_design_via_llm(&emb, &book, &character).await {
                 Ok(d) => Ok(d),
                 Err(_) => agy::generate_character_visual_design(&settings, &book, &character).await,
@@ -1574,6 +1563,12 @@ async fn generate_character_avatar(
     );
 
     let (_img_id, saved_path) = if effective_provider == "comfyui" {
+        let size = if local_llm::resolve_effective_preset(&settings.performance_preset, &data_dir) == "low" {
+            settings.comfyui_steps = settings.comfyui_steps.min(16);
+            512
+        } else {
+            768
+        };
         comfyui::generate_image_via_comfyui_with_options(
             &app,
             &settings,
@@ -1582,7 +1577,7 @@ async fn generate_character_avatar(
             &portrait_prompt,
             &chars_dir,
             Some(next_seed as u64),
-            Some((768, 768)),
+            Some((size, size)),
             Some(&format!("{}의 프로필 이미지를 그리는 중이에요...", character.name)),
         )
         .await?
@@ -1925,15 +1920,7 @@ async fn transform_book_to_work(
         )
         .await?
     } else if provider == "embedded" {
-        let (url, model_name) = local_llm::ensure_running_chat(
-            &data_dir,
-            Some(&settings.llm_models_dir),
-            Some(&settings.embedded_chat_model),
-            settings.embedded_llm_gpu,
-            &settings.performance_preset,
-        )
-        .await?;
-        let emb = settings_for_embedded_llm(&settings, &url, &model_name);
+        let (emb, _device) = embedded_session(&data_dir, &settings, true).await?;
         llm::transform_book_via_llm(
             &app,
             &emb,
@@ -2198,6 +2185,59 @@ mod tests {
     }
 
     #[test]
+    fn preview_limits_and_partial_story_metadata() {
+        assert_eq!(preview_dimensions(1152, 768), (896, 640));
+        assert_eq!(preview_dimensions(768, 1152), (640, 896));
+        assert_eq!(preview_dimensions(768, 768), (768, 768));
+        let (body, meta) = agy::extract_story_meta(
+            r#"무대가 밝아졌다.
+<!--STORYCHAT_META {"scene_key":"극장","should_generate_image":false,"choices":["#,
+        );
+        assert_eq!(body, "무대가 밝아졌다.");
+        assert!(!meta.should_generate_image);
+        assert_eq!(meta.scene_key.as_deref(), Some("극장"));
+        let leaked = "항구의 아침이었다.\n**scene key: 항구 아침**\n메모";
+        assert_eq!(agy::strip_partial_meta_for_display(leaked), "항구의 아침이었다.");
+        assert_eq!(agy::extract_story_meta(leaked).0, "항구의 아침이었다.");
+    }
+
+    #[tokio::test]
+    async fn chat_precedes_queued_art_without_interrupting_active_job() {
+        let active = local_llm::reserve_device(false).await;
+        let queued = tokio::spawn(local_llm::reserve_device(false));
+        tokio::task::yield_now().await;
+        let chat = tokio::spawn(local_llm::reserve_device(true));
+        tokio::task::yield_now().await;
+        assert!(!chat.is_finished());
+        drop(active);
+        let limit = std::time::Duration::from_secs(2);
+        let chat_guard = tokio::time::timeout(limit, chat).await.unwrap().unwrap();
+        assert!(!queued.is_finished());
+        drop(chat_guard);
+        drop(tokio::time::timeout(limit, queued).await.unwrap().unwrap());
+    }
+
+    #[test]
+    fn upgrade_preserves_messages_and_can_run_twice() {
+        let dir = std::env::temp_dir().join(format!("storychat_upgrade_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = rusqlite::Connection::open(dir.join("storychat.db")).unwrap();
+        legacy.execute_batch("CREATE TABLE messages (
+            id TEXT, book_id TEXT, role TEXT, content TEXT, scene_title TEXT, mood TEXT,
+            image_prompt TEXT, choices_json TEXT, turn_index INTEGER, created_at TEXT);
+            INSERT INTO messages VALUES ('1','old','assistant','기존 본문',NULL,NULL,NULL,'[]',1,'');")
+            .unwrap();
+        drop(legacy);
+        for _ in 0..2 {
+            let db = Database::init(dir.clone()).unwrap();
+            let messages = db.list_messages("old").unwrap();
+            assert_eq!(messages[0].content, "기존 본문");
+            assert!(messages[0].memory_note.is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn sqlite_lifecycle_and_exports_with_illustrations() {
         let tmp = std::env::temp_dir().join(format!("storychat_test_{}", uuid::Uuid::new_v4()));
         let db = Database::init(tmp.clone()).expect("db init");
@@ -2238,8 +2278,29 @@ mod tests {
                 Some("Harbor bells"),
                 &["확인한다".to_string()],
                 1,
+                Some(&agy::StoryMeta {
+                    scene_key: Some("안개 항구".into()),
+                    memory_note: Some("엘레나가 종을 울렸다.".into()),
+                    ..Default::default()
+                }),
             )
             .expect("insert msg");
+        let history = db.list_messages(&book.id).unwrap();
+        assert_eq!(history[0].memory_note.as_deref(), Some("엘레나가 종을 울렸다."));
+        let mut meta = agy::StoryMeta {
+            scene_key: Some("안개 항구".into()),
+            should_generate_image: true,
+            ..Default::default()
+        };
+        assert!(should_draw_scene(true, &[], &meta));
+        assert!(!should_draw_scene(true, &history, &meta));
+        meta.scene_key = Some("안개·항구".into());
+        assert!(!should_draw_scene(true, &history, &meta));
+        meta.scene_key = Some("산길".into());
+        assert!(should_draw_scene(true, &history, &meta));
+        assert!(!should_draw_scene(false, &history, &meta));
+        meta.should_generate_image = false;
+        assert!(!should_draw_scene(true, &history, &meta));
 
         let img_dir = db.book_images_dir(&book.id).expect("img dir");
         let img_path = img_dir.join("img1.png");

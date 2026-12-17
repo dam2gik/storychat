@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, X } from "lucide-react";
 import { api } from "./api";
+import { parseStorySegments } from "./utils/storyParser";
 import type { AnimateTarget } from "./components/AnimateDialog";
 import { ChatStage } from "./components/ChatStage";
 import { ConfirmDialog, type ConfirmDialogState } from "./components/ConfirmDialog";
@@ -441,47 +442,6 @@ export const App: React.FC = () => {
     void refreshBookData(selectedBookId);
   }, [selectedBookId, refreshBookData]);
 
-  const autoPopulatedBooksRef = useRef<Set<string>>(new Set());
-
-  const autoGenerateProfilesForBook = useCallback(async (bookId: string) => {
-    if (autoPopulatedBooksRef.current.has(bookId)) return;
-    autoPopulatedBooksRef.current.add(bookId);
-
-    try {
-      const chars = await api.listCharacters(bookId);
-      const missing = chars.filter((c) => !c.avatarImagePath);
-      if (missing.length === 0) return;
-
-      for (const ch of missing) {
-        setGeneratingCharIds((prev) => ({ ...prev, [ch.id]: true }));
-        try {
-          const updated = await api.generateCharacterAvatar(bookId, ch.id, false);
-          if (selectedBookIdRef.current === bookId) {
-            setCharacters((prev) =>
-              prev.map((c) => (c.id === updated.id ? updated : c))
-            );
-          }
-        } catch {
-          // Silently skip if art engine isn't ready yet; visual_design will still auto-lock on first scene!
-        } finally {
-          setGeneratingCharIds((prev) => {
-            const next = { ...prev };
-            delete next[ch.id];
-            return next;
-          });
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  // Auto-generate missing character profiles when a book is opened after startup
-  useEffect(() => {
-    if (!openingDone || !selectedBookId) return;
-    void autoGenerateProfilesForBook(selectedBookId);
-  }, [openingDone, selectedBookId, autoGenerateProfilesForBook]);
-
   useEffect(() => {
     let unlistenChat: (() => void) | undefined;
     let unlistenWork: (() => void) | undefined;
@@ -724,8 +684,6 @@ export const App: React.FC = () => {
       setIsImageStudioMode(false);
       setSelectedBookId(created.id);
       setActiveTab("chat");
-      // Automatically generate character designs & profile avatars in the background
-      void autoGenerateProfilesForBook(created.id);
     } catch (e) {
       reportError(e);
     }
@@ -739,9 +697,6 @@ export const App: React.FC = () => {
         const chars = await api.listCharacters(input.id);
         setCharacters(chars);
       }
-      // If the user added new characters while editing the book, auto-generate their profiles too
-      autoPopulatedBooksRef.current.delete(input.id);
-      void autoGenerateProfilesForBook(input.id);
     } catch (e) {
       reportError(e);
     }
@@ -795,13 +750,15 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleGenerateCharacterAvatar = async (
+  const [profileTurn, setProfileTurn] = useState<Message | null>(null);
+  const handleGenerateCharacterAvatar = useCallback(async (
     characterId: string,
-    randomizeSeed = false
+    randomizeSeed = false,
+    background = false
   ): Promise<CharacterProfile | null> => {
     if (!selectedBook) return null;
     setGeneratingCharIds((prev) => ({ ...prev, [characterId]: true }));
-    setErrorBanner(null);
+    if (!background) setErrorBanner(null);
     try {
       const updated = await api.generateCharacterAvatar(
         selectedBook.id,
@@ -811,7 +768,7 @@ export const App: React.FC = () => {
       setCharacters((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       return updated;
     } catch (e) {
-      reportError(e);
+      if (!background) reportError(e);
       return null;
     } finally {
       setGeneratingCharIds((prev) => {
@@ -820,12 +777,31 @@ export const App: React.FC = () => {
         return next;
       });
     }
-  };
+  }, [selectedBook, reportError]);
+
+  // Schedule at most one portrait from a new turn, after the player pauses.
+  useEffect(() => {
+    if (!profileTurn || !selectedBook?.autoImage || profileTurn.bookId !== selectedBook.id ||
+        messages[messages.length - 1]?.id !== profileTurn.id ||
+        activeTab !== "chat" || isStreamingChat || autoPlayActive ||
+        Object.keys(generatingImageMsgIds).length || Object.keys(generatingCharIds).length) return;
+    const speakers = new Set(parseStorySegments(profileTurn.content)
+      .flatMap((part) => part.type === "dialogue" ? [part.speaker] : []));
+    const next = characters.find((ch) => !ch.avatarImagePath && speakers.has(ch.name));
+    if (!next) return;
+    const timer = window.setTimeout(() => {
+      setProfileTurn(null);
+      void handleGenerateCharacterAvatar(next.id, false, true);
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [profileTurn, selectedBook, messages, activeTab, isStreamingChat, autoPlayActive, characters,
+      generatingImageMsgIds, generatingCharIds, handleGenerateCharacterAvatar]);
 
   const handleGenerateAllMissingAvatars = async () => {
     if (!selectedBook) return;
-    const missing = characters.filter((c) => !c.avatarImagePath);
+    const missing = characters.filter((c) => !c.avatarImagePath && !generatingCharIds[c.id]);
     for (const ch of missing) {
+      if (selectedBookIdRef.current !== selectedBook.id) break;
       await handleGenerateCharacterAvatar(ch.id, false);
     }
   };
@@ -892,7 +868,8 @@ export const App: React.FC = () => {
       bookId: string,
       message: Message,
       customPrompt?: string,
-      useCustomPrompt = false
+      useCustomPrompt = false,
+      automatic = false
     ) => {
       const promptToUse =
         customPrompt?.trim() ||
@@ -913,6 +890,7 @@ export const App: React.FC = () => {
           caption: message.sceneTitle || `장면 ${message.turnIndex} 일러스트`,
           turnIndex: message.turnIndex,
           useCustomPrompt,
+          automatic,
         });
         if (selectedBookIdRef.current === bookId) {
           setImages((prev) => (prev.some((i) => i.id === img.id) ? prev : [img, ...prev]));
@@ -954,6 +932,8 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  useEffect(() => setProfileTurn(null), [selectedBookId]);
+
   // Automatically stop Auto-Play when switching books or leaving the chat stage
   useEffect(() => {
     setAutoPlayActive(false);
@@ -979,11 +959,14 @@ export const App: React.FC = () => {
         const result = await api.startBookOpening(selectedBook.id);
         await Promise.all([refreshBookData(selectedBook.id), refreshBooks()]);
 
+        setProfileTurn(result.assistantMessage);
         if (result.shouldGenerateImage && result.assistantMessage) {
           void triggerImageGeneration(
             selectedBook.id,
             result.assistantMessage,
-            result.suggestedImagePrompt ?? undefined
+            result.suggestedImagePrompt ?? undefined,
+            false,
+            true
           );
         }
       } catch (e) {
@@ -1032,11 +1015,14 @@ export const App: React.FC = () => {
         const result = await api.sendChatMessage(selectedBook.id, content);
         await Promise.all([refreshBookData(selectedBook.id), refreshBooks()]);
 
+        setProfileTurn(result.assistantMessage);
         if (result.shouldGenerateImage && result.assistantMessage) {
           void triggerImageGeneration(
             selectedBook.id,
             result.assistantMessage,
-            result.suggestedImagePrompt ?? undefined
+            result.suggestedImagePrompt ?? undefined,
+            false,
+            true
           );
         }
       } catch (e) {
@@ -1169,11 +1155,14 @@ export const App: React.FC = () => {
       await refreshBookData(selectedBook.id);
       await refreshBooks();
 
+      setProfileTurn(result.assistantMessage);
       if (result.shouldGenerateImage && result.assistantMessage) {
         void triggerImageGeneration(
           selectedBook.id,
           result.assistantMessage,
-          result.suggestedImagePrompt ?? undefined
+          result.suggestedImagePrompt ?? undefined,
+          false,
+          true
         );
       }
     } catch (e) {

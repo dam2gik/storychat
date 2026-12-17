@@ -150,7 +150,39 @@ async fn resolve_model_name(
     })
 }
 
-fn build_story_system_prompt(book: &Book) -> String {
+// Retrieve only relevant events, including older books that predate memory_note.
+fn recall_events(history: &[Message], directive: &str) -> String {
+    let mut turns = history.iter().rev().filter(|m| m.role == "assistant");
+    let Some(latest) = turns.next() else { return String::new() };
+    let mut notes = vec![format!("현재: {} {} {}",
+        latest.scene_key.as_deref().or(latest.scene_title.as_deref()).unwrap_or(""),
+        latest.mood.as_deref().unwrap_or(""),
+        latest.memory_note.as_deref().unwrap_or(""))];
+    let keywords: Vec<_> = directive.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 2)
+        .take(12)
+        .map(|word| word.trim_end_matches(['은', '는', '을', '를', '이', '가']).to_lowercase())
+        .filter(|word| word.chars().count() >= 2)
+        .collect();
+    let mut best = Vec::new();
+    for (age, msg) in turns.enumerate() {
+        let event = msg.memory_note.as_deref().unwrap_or(&msg.content);
+        let lower = event.to_lowercase();
+        let score = keywords.iter().filter(|k| lower.contains(k.as_str())).count();
+        if score > 0 || age == 0 {
+            best.push((score, msg.turn_index, event));
+            best.sort_by_key(|&(score, turn, _)| std::cmp::Reverse((score, turn)));
+            best.truncate(3);
+        }
+    }
+    best.sort_by_key(|&(_, turn, _)| turn);
+    for (_, turn, event) in best {
+        notes.push(format!("기록 {turn}: {}", event.chars().take(88).collect::<String>()));
+    }
+    notes.join("\n")
+}
+
+fn build_story_system_prompt(book: &Book, recall: &str) -> String {
     let rating_guide = if book.is_adult {
         match book.adult_intensity.trim() {
             "sensual" => {
@@ -197,48 +229,20 @@ fn build_story_system_prompt(book: &Book) -> String {
         )
     };
 
-    let memory_section = if book.story_memory.trim().is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\n[누적 줄거리 & 인물 관계 기억 노트 — 앞선 사건·약속·감정 변화를 반드시 일관되게 기억하고 이어서 전개하세요]\n{}",
-            book.story_memory.trim()
-        )
-    };
-
+    let memory_section = format!("\n[장면과 과거 기록]\n{recall}\n{}", book.story_memory);
     format!(
-        r#"당신은 인터랙티브 스토리북 '{title}'의 전속 스토리텔러입니다.
-사용자와 호흡을 맞추며 자연스럽고 살아있는 이야기를 함께 전개해 나갑니다.
-
+        r#"'{title}'의 한국어 소설 본문과 대사만 쓰세요. 시점·문체·관계를 지키고 플레이어 대사를 대신 쓰거나 문장을 반복하지 마세요. 대사는 한 줄에 인물명: "대사" 형식입니다. 안내문과 선택지 목록은 본문에 넣지 마세요.
+마지막 줄에만 다음 JSON을 붙이세요. 같은 장소·시간대에는 scene_key를 유지하고 첫 장면과 배경 전환에만 should_generate_image를 true로 설정하세요.
+<!--STORYCHAT_META {{"scene_title":"장면 제목","scene_key":"장소·시간대","mood":"감정","memory_note":"인물의 사건·약속·관계 변화를 한 문장으로","should_generate_image":false,"image_prompt":"English description of visible action, setting and lighting","choices":["행동1","행동2","행동3"]}} -->
 [작품 설정]
-- 제목: {title}
-- 부제: {subtitle}
-- 장르: {genre}
-- 핵심 컨셉 및 세계관:
-{concept}
-- 주요 등장인물:
-{characters}
-- 주인공(플레이어) 이름: {player_name_line}
-- 주인공(플레이어) 성별: {player_gender_guide}{player_persona_section}
-- 일러스트 화풍: {art_style}
-- 서술 톤 & 연출 지침:
-{narrator_tone}
-- 연령 등급 지침: {rating_guide}{memory_section}
-
-[유연한 스토리텔링 원칙]
-1. 작품 설정 우선: 위의 [핵심 컨셉]과 [서술 톤 & 연출 지침]에 시점(1인칭/2인칭/3인칭), 교차 장면(`---`), 문체, 전개 방식이 적혀 있다면 그 설정을 최우선으로 존중하세요.
-2. 플레이어 중심 & 자연스러운 상호작용: 이야기의 중심축은 플레이어 본인이지만, 상황에 따라 등장인물들 사이의 자연스러운 대화나 짧은 시점 전환도 유도리 있게 허용하세요. 다만 플레이어가 자연스럽게 끼어들고 반응할 여지를 남기고, 플레이어의 대사(`나: "..."`)는 대신 지어내지 마세요.
-3. 개연성과 장면 호흡: 사용자가 요청하지 않은 갑작스러운 시간 점프·장소 이동·억지 우연을 피하고, 직전 행동과 감정이 자연스럽게 이어지게 쓰세요. 각 인물은 자신이 실제로 보고 들은 정보와 감정선 안에서 일관되게 행동하세요.
-4. 자연스러운 리듬: 장면 분위기에 따라 분량과 호흡을 유연하게 조절하되, 같은 대사나 유사한 표현을 한 턴 안에서 반복하지 마세요.
-
-[출력 형식]
-1. 이야기 본문은 자연스러운 한국어 소설 서술과 캐릭터 대사로만 작성하세요. `<think>` 태그, 가짜 이미지 안내(`📸`, `[생성된 이미지: ...]`), 본문 내 텍스트 선택지(`→ [선택지]`), 메타 정리 블록(`**[결론]**`, `**[상황 분기]**`, `[요약]`), 진행자 질문(`당신은 어떻게 할 계획인가요?`, `원하시는 선택지를 말씀해주세요`)은 본문에 절대 넣지 마세요. (이미지와 선택지는 앱 UI가 아래 JSON으로 자동 표시합니다.)
-2. 서술은 일반 문단으로, 캐릭터 대사는 단독 줄에 `캐릭터이름: "대사 내용"` 형식으로 구분해 주세요.
-3. 응답의 맨 마지막 줄에는 아래 숨김 메타데이터 블록 1개를 줄바꿈 없이 한 줄 JSON으로 덧붙이세요:
-<!--STORYCHAT_META {{"scene_title":"현재 장면의 짧은 한국어 제목","mood":"장면 분위기 1~2단어","should_generate_image":true,"image_prompt":"Detailed English visual illustration prompt depicting this exact scene, characters, lighting, composition, matching the book art style, no text or watermarks","choices":["다음 행동 1","다음 행동 2","다음 행동 3"]}} -->
-- image_prompt는 현재 장면의 인물 표정·행동·구도·배경·조명만 영어로 묘사하세요(화풍은 책 설정 화풍이 자동 적용됨).
-- choices는 서로 다른 결의 다음 행동·대사 3개를 간결하게 제안하세요."#,
-        title = book.title,
+주인공: {player_name_line} {player_gender_guide}{player_persona_section}
+{memory_section}
+문체: {narrator_tone}
+인물: {characters}
+세계관: {genre} {subtitle} {concept}
+화풍: {art_style}
+등급: {rating_guide}"#,
+        title = book.title.chars().take(48).collect::<String>(),
         subtitle = if book.subtitle.is_empty() { "없음" } else { &book.subtitle },
         genre = book.genre,
         concept = book.concept,
@@ -332,6 +336,30 @@ fn estimate_tokens(text: &str) -> usize {
     non_ascii + (ascii + 2) / 3 + 10
 }
 
+fn compact_system_prompt(text: &str, budget: usize) -> String {
+    let Some((contract, settings)) = text.split_once("\n[작품 설정]\n") else {
+        let keep = text.chars().count() * budget / estimate_tokens(text);
+        return text.chars().take(keep).collect();
+    };
+    let mut out = format!("{contract}\n[작품 설정]\n");
+    let fields: Vec<_> = settings.lines().filter(|line| !line.trim().is_empty()).collect();
+    let mut remaining = budget.saturating_sub(estimate_tokens(&out));
+    for (i, line) in fields.iter().enumerate() {
+        let allowance = remaining / (fields.len() - i);
+        let mut cost = 0;
+        for ch in line.chars() {
+            cost += if ch.is_ascii() { 1 } else { 3 };
+            if cost > allowance.saturating_sub(1) * 3 {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('\n');
+        remaining = remaining.saturating_sub(cost.div_ceil(3) + 1);
+    }
+    out
+}
+
 fn trim_messages_to_budget(raw: Vec<Value>, max_prompt_tokens: usize) -> Vec<Value> {
     let normalized = normalize_chat_messages(raw);
     if normalized.is_empty() {
@@ -348,17 +376,16 @@ fn trim_messages_to_budget(raw: Vec<Value>, max_prompt_tokens: usize) -> Vec<Val
         }
     }
 
-    // Reserve budget for system prompt (cap system text if extraordinarily huge)
+    // Preserve the output contract while sharing the remaining space between story fields.
     let mut used = 0usize;
     if let Some(ref mut sys) = system_msg {
         if let Some(text) = sys.get("content").and_then(|v| v.as_str()) {
             let sys_budget = (max_prompt_tokens * 55) / 100;
             let est = estimate_tokens(text);
             if est > sys_budget {
-                let keep_chars = text.chars().count().saturating_mul(sys_budget) / est.max(1);
-                let truncated: String = text.chars().take(keep_chars.max(400)).collect();
-                *sys = json!({ "role": "system", "content": truncated });
+                let truncated = compact_system_prompt(text, sys_budget);
                 used += estimate_tokens(&truncated);
+                sys["content"] = Value::String(truncated);
             } else {
                 used += est;
             }
@@ -401,11 +428,22 @@ fn trim_messages_to_budget(raw: Vec<Value>, max_prompt_tokens: usize) -> Vec<Val
     normalize_chat_messages(rebuilt)
 }
 
+// Keep metadata valid even with a small model. Restrict the grammar to embedded story turns.
+const STORY_GRAMMAR: &str = r#"root ::= story "\n<!--STORYCHAT_META " meta " -->"
+story ::= [가-힣“"「『‘'] [^<>{}\r_\u005B\u005D]{1,500} [.!?。…’”"」』] [ \n]{0,2}
+meta ::= "{\"scene_title\":" short ",\"scene_key\":" short ",\"mood\":" short ",\"memory_note\":" note ",\"should_generate_image\":" flag ",\"image_prompt\":" image ",\"choices\":[" choice "," choice "," choice "]}"
+flag ::= "true" | "false"
+short ::= "\"" [가-힣A-Za-z0-9] [^"\\\n\r]{0,23} "\""
+note ::= "\"" [^"\\\n\r]{1,78} "\""
+choice ::= "\"" [^"\\\n\r]{1,32} "\""
+image ::= "\"" [a-zA-Z] [a-zA-Z0-9 .,()':/_-]{5,160} "\"""#;
+
 async fn stream_chat_completions<F>(
     settings: &AppSettings,
     model: &str,
     messages: Vec<Value>,
     temperature: f64,
+    story: bool,
     mut on_delta: F,
 ) -> Result<String, String>
 where
@@ -413,13 +451,6 @@ where
 {
     let base = normalize_base_url(&settings.llm_base_url);
     let url = format!("{base}/chat/completions");
-
-    // Hold inference guard when calling embedded llama-server so background ComfyUI never kills it mid-stream
-    let _embedded_guard = if base.contains(&format!(":{}", crate::local_llm::EMBEDDED_LLM_PORT)) {
-        Some(crate::local_llm::lock_inference().await)
-    } else {
-        None
-    };
 
     let client = stream_http_client();
 
@@ -441,9 +472,8 @@ where
 
     for attempt in 0..3 {
         let trimmed_messages = trim_messages_to_budget(messages.clone(), current_budget);
-        let body = if is_embedded_local {
-            // Official Qwen3 / Gemma3 anti-repetition sampling profile for llama-server:
-            // prevents phrase-echoing loops ("오늘 밤은 특별하게..." x3) and keeps Korean prose crisp.
+        let mut body = if is_embedded_local {
+            // Repeated JSON keys need milder penalties than free-form completions.
             json!({
                 "model": model,
                 "messages": trimmed_messages,
@@ -451,10 +481,10 @@ where
                 "top_p": 0.85,
                 "top_k": 25,
                 "min_p": 0.05,
-                "repeat_penalty": 1.16,
+                "repeat_penalty": if story { 1.08 } else { 1.16 },
                 "repeat_last_n": 128,
-                "presence_penalty": 0.75,
-                "frequency_penalty": 0.35,
+                "presence_penalty": if story { 0.25 } else { 0.75 },
+                "frequency_penalty": if story { 0.10 } else { 0.35 },
                 "max_tokens": 950,
                 "stream": true
             })
@@ -469,6 +499,10 @@ where
                 "stream": true
             })
         };
+
+        if is_embedded_local && story {
+            body["grammar"] = json!(STORY_GRAMMAR);
+        }
 
         let resp = apply_auth(client.post(&url).json(&body), &settings.llm_api_key)
             .send()
@@ -493,7 +527,7 @@ where
 
         if is_ctx_overflow && attempt < 2 {
             // Automatically shrink history budget and retry seamlessly!
-            current_budget = if attempt == 0 { 2600 } else { 1400 };
+            current_budget = (current_budget * 2 / 3).max(1100);
             continue;
         }
 
@@ -509,7 +543,7 @@ where
         None => return Err(last_err),
     };
 
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let mut accumulated = String::new();
 
     while let Some(chunk) = resp
@@ -517,11 +551,10 @@ where
         .await
         .map_err(|_| "이야기를 받아오는 중 연결이 끊어졌어요.".to_string())?
     {
-        let piece = String::from_utf8_lossy(&chunk);
-        buffer.push_str(&piece);
-
-        while let Some(nl_pos) = buffer.find('\n') {
-            let line = buffer[..nl_pos].trim().to_string();
+        // SSE chunks may split a UTF-8 syllable. Decode only complete lines.
+        buffer.extend_from_slice(&chunk);
+        while let Some(nl_pos) = buffer.iter().position(|&byte| byte == b'\n') {
+            let line = String::from_utf8_lossy(&buffer[..nl_pos]).trim().to_owned();
             buffer.drain(..=nl_pos);
 
             if line.is_empty() || !line.starts_with("data:") {
@@ -546,6 +579,7 @@ where
     }
 
     // Handle non-streaming JSON fallback if a server ignored stream:true
+    let buffer = String::from_utf8_lossy(&buffer);
     if accumulated.is_empty() && !buffer.trim().is_empty() {
         if let Ok(val) = serde_json::from_str::<Value>(buffer.trim()) {
             if let Some(content) = val
@@ -574,12 +608,6 @@ async fn run_oneshot_completion(
     let model = resolve_model_name(settings, book).await?;
     let base = normalize_base_url(&settings.llm_base_url);
     let url = format!("{base}/chat/completions");
-
-    let _embedded_guard = if base.contains(&format!(":{}", crate::local_llm::EMBEDDED_LLM_PORT)) {
-        Some(crate::local_llm::lock_inference().await)
-    } else {
-        None
-    };
 
     let client = stream_http_client();
 
@@ -657,46 +685,46 @@ pub async fn run_story_chat_turn(
 
     let mut api_messages: Vec<Value> = vec![json!({
         "role": "system",
-        "content": build_story_system_prompt(book)
+        "content": build_story_system_prompt(book, &recall_events(history, user_directive))
     })];
 
     // Filter out OOC soft-deflection replies and orphaned consecutive duplicate retries BEFORE
     // slicing the recent 14 turns so real story context is never pushed out by retry spam!
-    let mut clean_turns: Vec<(String, String)> = Vec::new();
+    let mut clean_turns: Vec<(&str, &str)> = Vec::new();
     for msg in history {
         if msg.role != "user" && msg.role != "assistant" {
             continue;
         }
         if book.is_adult && msg.role == "assistant" && is_ooc_deflection(&msg.content) {
             // Also drop the immediately preceding user turn if it was only paired with a deflection
-            if clean_turns.last().map(|(r, _)| r.as_str()) == Some("user") {
+            if clean_turns.last().map(|(r, _)| *r) == Some("user") {
                 clean_turns.pop();
             }
             continue;
         }
         if let Some((prev_role, prev_content)) = clean_turns.last() {
-            if prev_role == &msg.role && prev_content.trim() == msg.content.trim() {
+            if *prev_role == msg.role && prev_content.trim() == msg.content.trim() {
                 continue;
             }
         }
-        clean_turns.push((msg.role.clone(), msg.content.clone()));
+        clean_turns.push((&msg.role, &msg.content));
     }
 
     // Drop trailing orphaned user turns left over from prior errors before appending the current user_directive
-    while clean_turns.last().map(|(r, _)| r.as_str()) == Some("user") {
+    while clean_turns.last().map(|(r, _)| *r) == Some("user") {
         clean_turns.pop();
     }
 
     // Keep recent turns tuned by performance preset for embedded local LLM
-    // (older plot lives in Gemini's story_memory!) and 14 turns for external/cloud LLMs.
+    // Older events are supplied separately from SQLite.
     let is_embedded_local = settings
         .llm_base_url
         .contains(&format!(":{}", crate::local_llm::EMBEDDED_LLM_PORT));
     let keep_window = if is_embedded_local {
         match settings.performance_preset.trim().to_lowercase().as_str() {
-            "low" => 6,
+            "low" => 4,
             "high" => 14,
-            _ => 8,
+            _ => 6,
         }
     } else {
         14
@@ -761,6 +789,7 @@ pub async fn run_story_chat_turn(
         &model,
         api_messages,
         settings.llm_temperature,
+        true,
         move |delta, full| {
             let no_think = strip_thinking_tags(full);
             let display_text = strip_partial_meta_for_display(&no_think);
@@ -779,6 +808,9 @@ pub async fn run_story_chat_turn(
 
     let cleaned_raw = strip_thinking_tags(&raw_text);
     let (narrative, meta) = extract_story_meta(&cleaned_raw);
+    if narrative.is_empty() {
+        return Err("작성된 본문이 없어요. 다시 시도해 주세요.".to_string());
+    }
     let _ = app.emit(
         "chat-stream",
         ChatStreamPayload {
@@ -1036,6 +1068,7 @@ pub async fn transform_book_via_llm(
         &model,
         vec![json!({ "role": "user", "content": prompt })],
         settings.llm_temperature,
+        false,
         move |delta, full| {
             let _ = app_clone.emit(
                 "work-stream",
@@ -1108,6 +1141,7 @@ STRICT RULES:
         &model,
         vec![json!({ "role": "user", "content": prompt })],
         0.5,
+        false,
         |_, _| {},
     )
     .await?;
@@ -1200,12 +1234,6 @@ pub async fn generate_scene_image_prompt(
         user_prompt.push_str("\n/no_think");
     }
 
-    let _embedded_guard = if base.contains(&format!(":{}", crate::local_llm::EMBEDDED_LLM_PORT)) {
-        Some(crate::local_llm::lock_inference().await)
-    } else {
-        None
-    };
-
     let client = stream_http_client();
 
     let mut req = client.post(format!("{base}/chat/completions")).json(&json!({
@@ -1269,4 +1297,42 @@ pub async fn generate_scene_image_prompt(
         return Err("로컬 모델이 유효한 이미지 프롬프트를 생성하지 못했어요.".to_string());
     }
     Ok(cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_budget_preserves_contract_and_latest_directive() {
+        let system = format!("규칙 <!--STORYCHAT_META -->\n[작품 설정]\n주인공: 지훈\n세계관: {}\n등급: 전체", "한글".repeat(6000));
+        let result = trim_messages_to_budget(vec![
+            json!({"role":"system", "content":system}),
+            json!({"role":"user", "content":"계속해 줘"}),
+        ], 2000);
+        let compact = result[0]["content"].as_str().unwrap();
+        assert!(compact.contains("STORYCHAT_META"));
+        assert!(compact.contains("주인공: 지훈"));
+        assert!(compact.contains("등급: 전체"));
+        assert!(estimate_tokens(compact) <= 1100);
+        assert_eq!(result[1]["content"], "계속해 줘");
+    }
+
+    #[test]
+    fn recall_finds_old_promises_in_legacy_messages() {
+        let mut history = Vec::new();
+        for turn in 1..=10 {
+            let content = if turn == 1 { "은빛 열쇠를 피아노에 숨겼다" } else { "파도가 부서졌다" };
+            let msg: Message = serde_json::from_value(json!({
+                "id": turn.to_string(), "bookId": "book", "turnIndex": turn,
+                "role": "assistant", "content": content, "choices": [], "createdAt": ""
+            })).unwrap();
+            history.push(msg);
+        }
+        let recall = recall_events(&history, "열쇠는 어디 있지?");
+        assert!(recall.contains("피아노"));
+        assert!(recall.lines().count() <= 4);
+        history.remove(0);
+        assert!(!recall_events(&history, "열쇠는?").contains("피아노"));
+    }
 }

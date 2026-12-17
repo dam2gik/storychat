@@ -92,6 +92,7 @@ interface SettingsModalProps {
 }
 
 const SIZE_PRESETS = [
+  { label: "가로 경량", w: 896, h: 640 },
   { label: "세로 표지 (추천)", w: 768, h: 1024 },
   { label: "세로 큰 화면", w: 832, h: 1216 },
   { label: "정사각형", w: 1024, h: 1024 },
@@ -679,7 +680,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
                       <span>StoryChat 버전</span>
                       <Badge variant="default">
-                        v{updateInfo?.currentVersion || "0.3.3"}
+                        v{updateInfo?.currentVersion || "0.4.0"}
                       </Badge>
                     </div>
                     <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
@@ -919,7 +920,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       기본 이야기 작가 (채팅 본문 & 작품 엮기)
                     </div>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
-                      무검열 자유 전개를 원하면 <strong>내장 로컬 작가</strong>를 고르고, 아래에서 8B~9B 모델을 설치해 두세요.
+                      <strong>내장 로컬 작가</strong>는 대화에서 관련 사건을 찾아 다음 장면에 반영해요.
                     </p>
                   </div>
 
@@ -1245,6 +1246,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
 
+                  <p className="text-[11px] text-zinc-400">
+                    {PERFORMANCE_PRESETS.find((p) => p.id === (performancePreset === "auto"
+                      ? hwProfile?.recommendedTier : performancePreset))?.desc}
+                  </p>
+
                   {/* Vulkan GPU Acceleration Toggle */}
                   <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg bg-[#16161B] border border-white/[0.06]">
                     <div className="min-w-0">
@@ -1469,7 +1475,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                             embeddedChatModel.toLowerCase() ===
                                             m.fileName.toLowerCase()
                                           ) {
-                                            setEmbeddedChatModel(st.installedModels[0] || "");
+                                            setEmbeddedChatModel(st.installedModels.slice(-1)[0] || "");
                                           }
                                         })
                                         .catch(() => {});
@@ -1482,7 +1488,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               ) : (
                                 <Button
                                   size="xs"
-                                  variant={m.recommended ? "amber" : "outline"}
+                                  variant={isTopPick ? "amber" : "outline"}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void handleDownloadLocalChatModel(
@@ -1583,7 +1589,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                         embeddedChatModel.toLowerCase() ===
                                         customFile.toLowerCase()
                                       ) {
-                                        setEmbeddedChatModel(st.installedModels[0] || "");
+                                        setEmbeddedChatModel(st.installedModels.slice(-1)[0] || "");
                                       }
                                     })
                                     .catch(() => {});
@@ -1610,7 +1616,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       장면 이미지 프롬프트 작성 방식
                     </div>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
-                      채팅은 Gemini를 쓰면서, 이미지 장면 설명만 내장 도우미가 작성하게 분리할 수 있어요.
+                      채팅에서 받은 영어 설명은 그대로 사용해요. 별도 서버를 지정하면 설명을 다시 작성해요.
                     </p>
                   </div>
 
@@ -1640,9 +1646,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           : "bg-[#16161B] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
                       )}
                     >
-                      <div className="text-[12px] font-semibold">내장 경량 도우미 (하이브리드)</div>
+                      <div className="text-[12px] font-semibold">내장 모델로 보완</div>
                       <div className="text-[10.5px] text-zinc-400 mt-0.5">
-                        장면 텍스트 → 이미지 설명 자동 작성 전용
+                        영어 설명이 없으면 내장 모델로 작성
                       </div>
                     </button>
                   </div>

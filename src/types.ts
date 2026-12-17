@@ -190,21 +190,21 @@ export const PERFORMANCE_PRESETS: Array<{
     id: "low",
     label: "저사양 · 쾌적",
     shortLabel: "저사양",
-    desc: "가장 빠른 응답 · 발열/메모리 절약 (4K · 최근 6턴)",
+    desc: "4K · 최근 메시지 4개 · 자동 그림 최대 896px, 16단계",
     detail: "내장그래픽·4~6GB 노트북에서도 가볍고 빠르게 답해요.",
   },
   {
     id: "balanced",
     label: "균형 · 추천",
     shortLabel: "균형",
-    desc: "속도와 서사 품질의 최적 균형 (6K · 최근 8턴)",
-    detail: "RTX 4050/4060(6~8GB)에 가장 잘 맞는 추천 프리셋이에요.",
+    desc: "6K · 최근 메시지 6개 · 자동 그림 최대 20단계",
+    detail: "8GB GPU에서 대화와 그림을 번갈아 생성해요.",
   },
   {
     id: "high",
     label: "최고사양 · 장편",
     shortLabel: "최고사양",
-    desc: "긴 문맥 기억과 고품질 묘사 (8K · 최근 14턴)",
+    desc: "긴 문맥 기억과 고품질 묘사 (8K · 최근 메시지 14개)",
     detail: "12GB+ VRAM 또는 32GB+ RAM에서 장편 몰입에 좋아요.",
   },
 ];
@@ -371,7 +371,6 @@ export interface CuratedLocalChatModel {
   sizeGb: number;
   summary: string;
   downloadUrl: string;
-  recommended?: boolean;
   helperOnly?: boolean;
 }
 
@@ -393,11 +392,11 @@ export function evaluateLocalModelFit(
     };
   }
   const vramGb = hw.vramMb / 1024;
-  if (hw.hasDiscreteGpu && model.sizeGb <= vramGb - 0.55) {
+  if (hw.hasDiscreteGpu && model.sizeGb <= vramGb - 1.25) {
     return {
       level: "fast",
-      badge: "⚡ 내 PC 초고속 (GPU 100%)",
-      reason: `${hw.gpuName} (${vramGb.toFixed(1)}GB) 안에 통째로 올라가 3~5초 만에 답해요.`,
+      badge: "GPU 메모리 여유 예상",
+      reason: `${hw.gpuName} (${vramGb.toFixed(1)}GB) 에서 모델 로딩 후 대화용 메모리를 확보할 수 있어요.`,
     };
   }
   if (hw.hasDiscreteGpu && model.sizeGb <= vramGb + 2.8 && hw.ramGb >= 16) {
@@ -430,32 +429,34 @@ export function pickBestLocalModelForPreset(
       ? (hw?.recommendedTier as "low" | "balanced" | "high") || "balanced"
       : preset;
   const vramGb = hw ? hw.vramMb / 1024 : 6;
-  if (effective === "low") {
-    return vramGb >= 5.6 ? "fallen-gemma3-12b-fast" : "exaone-35-78b";
-  }
-  if (effective === "high") {
-    if (vramGb >= 10) return "qwen3-14b-abliterated";
-    if (vramGb >= 7.5) return "fallen-gemma3-12b";
-    return "fallen-gemma3-12b-fast";
-  }
-  // balanced
-  if (vramGb >= 7.5) return "fallen-gemma3-12b";
-  if (vramGb >= 5.5) return "fallen-gemma3-12b-fast";
-  return "exaone-35-78b";
+  if (vramGb < 5.7) return "qwen3-4b";
+  if (effective === "low" || vramGb < 7.5) return "exaone-35-78b";
+  if (vramGb < 9) return "fallen-gemma3-12b-fast";
+  if (effective === "high" && vramGb >= 10) return "qwen3-14b-abliterated";
+  return "fallen-gemma3-12b";
 }
 
 export const CURATED_LOCAL_CHAT_MODELS: CuratedLocalChatModel[] = [
   {
+    id: "qwen3-4b",
+    name: "Qwen3 4B Q4",
+    fileName: "Qwen3-4B-Q4_K_M.gguf",
+    badge: "저메모리 · 4B",
+    sizeLabel: "2.5 GB",
+    sizeGb: 2.5,
+    summary: "짧은 대화와 메모리가 적은 PC에 맞춘 경량 모델이에요.",
+    downloadUrl: "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+  },
+  {
     id: "fallen-gemma3-12b-fast",
-    name: "Fallen Gemma 3 12B RP (초고속 · 추천)",
+    name: "Fallen Gemma 3 12B RP (Q3)",
     fileName: "TheDrummer_Fallen-Gemma3-12B-v1-Q3_K_S.gguf",
-    badge: "6GB GPU 100% 가속 · 무검열 RP",
+    badge: "8GB GPU 추천 · Q3",
     sizeLabel: "5.1 GB",
     sizeGb: 5.08,
-    summary: "RTX 4050(6GB) GPU 안에 통째로 올라가 초고속으로 답하는 12B 무검열 RP 모델! 순화·회피 없이 한국어 묘사 최상.",
+    summary: "12B 역할극 모델을 Q3로 압축해 GPU 메모리 부담을 줄였어요.",
     downloadUrl:
       "https://huggingface.co/bartowski/TheDrummer_Fallen-Gemma3-12B-v1-GGUF/resolve/main/TheDrummer_Fallen-Gemma3-12B-v1-Q3_K_S.gguf",
-    recommended: true,
   },
   {
     id: "fallen-gemma3-12b",

@@ -191,6 +191,17 @@ impl Database {
             [],
         );
 
+        for column in ["memory_note", "scene_key"] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1)",
+                [column], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !exists {
+                conn.execute(&format!("ALTER TABLE messages ADD COLUMN {column} TEXT"), [])
+                    .map_err(|e| format!("Failed to migrate message metadata: {e}"))?;
+            }
+        }
+
         Ok(Self { conn, data_dir })
     }
 
@@ -963,7 +974,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, book_id, role, content, scene_title, mood, image_prompt, choices_json, turn_index, created_at
+                "SELECT id, book_id, role, content, scene_title, mood, image_prompt, choices_json, turn_index, created_at, memory_note, scene_key
                  FROM messages WHERE book_id = ?1
                  ORDER BY turn_index ASC, created_at ASC",
             )
@@ -984,6 +995,8 @@ impl Database {
                     choices,
                     turn_index: row.get(8)?,
                     created_at: row.get(9)?,
+                    memory_note: row.get(10)?,
+                    scene_key: row.get(11)?,
                 })
             })
             .map_err(|e| format!("Failed to query messages: {e}"))?;
@@ -1017,16 +1030,21 @@ impl Database {
         image_prompt: Option<&str>,
         choices: &[String],
         turn_index: i64,
+        meta: Option<&crate::agy::StoryMeta>,
     ) -> Result<Message, String> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        let memory_note = meta.and_then(|m| m.memory_note.as_deref())
+            .map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(160).collect::<String>());
+        let scene_key = meta.and_then(|m| m.scene_key.as_deref())
+            .map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(60).collect::<String>());
         let choices_json = serde_json::to_string(choices).unwrap_or_else(|_| "[]".to_string());
 
         self.conn
             .execute(
                 "INSERT INTO messages (
-                    id, book_id, role, content, scene_title, mood, image_prompt, choices_json, turn_index, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    id, book_id, role, content, scene_title, mood, image_prompt, choices_json, turn_index, created_at, memory_note, scene_key
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     book_id,
@@ -1037,7 +1055,9 @@ impl Database {
                     image_prompt,
                     choices_json,
                     turn_index,
-                    now
+                    now,
+                    memory_note,
+                    scene_key
                 ],
             )
             .map_err(|e| format!("Failed to insert message: {e}"))?;
@@ -1052,6 +1072,8 @@ impl Database {
             scene_title: scene_title.map(|s| s.to_string()),
             mood: mood.map(|s| s.to_string()),
             image_prompt: image_prompt.map(|s| s.to_string()),
+            memory_note,
+            scene_key,
             choices: choices.to_vec(),
             turn_index,
             created_at: now,
@@ -1107,7 +1129,7 @@ impl Database {
 
         self.conn
             .query_row(
-                "SELECT id, book_id, role, content, scene_title, mood, image_prompt, choices_json, turn_index, created_at
+                "SELECT id, book_id, role, content, scene_title, mood, image_prompt, choices_json, turn_index, created_at, memory_note, scene_key
                  FROM messages WHERE id = ?1",
                 [message_id],
                 |row| {
@@ -1124,6 +1146,8 @@ impl Database {
                         choices: parsed,
                         turn_index: row.get(8)?,
                         created_at: row.get(9)?,
+                        memory_note: row.get(10)?,
+                        scene_key: row.get(11)?,
                     })
                 },
             )

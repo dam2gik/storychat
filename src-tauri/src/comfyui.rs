@@ -467,10 +467,6 @@ pub async fn ensure_local_art_engine_running(
     book_id: &str,
     message_id: Option<&str>,
 ) -> Result<String, String> {
-    // Release GPU VRAM from embedded llama-server (if GPU-accelerated) so ComfyUI never OOMs on 6GB cards
-    // Awaits any active chat stream first so ComfyUI never interrupts an ongoing story turn!
-    crate::local_llm::yield_gpu_for_comfyui().await;
-
     if let Some(active) = probe_comfyui_alive(url).await {
         return Ok(active);
     }
@@ -1082,6 +1078,7 @@ pub async fn generate_image_via_comfyui_with_options(
     size_override: Option<(i64, i64)>,
     progress_detail: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
+    let _device = crate::local_llm::reserve_for_comfyui().await;
     let base =
         ensure_local_art_engine_running(app, &settings.comfyui_url, &book.id, message_id).await?;
     let client = comfy_api_client();
@@ -1875,6 +1872,7 @@ pub async fn animate_image_via_comfyui(
         return Err("원본 이미지 파일을 찾을 수 없어요.".to_string());
     }
 
+    let _device = crate::local_llm::reserve_for_comfyui().await;
     let base =
         ensure_local_art_engine_running(app, &settings.comfyui_url, book_id, message_id).await?;
     let client = comfy_api_client();
