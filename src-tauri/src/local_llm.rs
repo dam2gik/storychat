@@ -434,7 +434,13 @@ pub fn resolve_model_file(
 
 pub fn friendly_model_label(file_name: &str) -> String {
     let lower = file_name.to_lowercase();
-    if lower.contains("qwen3-30b") && lower.contains("erotic") {
+    if lower.contains("amadeus") {
+        "Qwen3.5 4B Amadeus".into()
+    } else if lower.contains("hauhaucs") {
+        "Qwen3 4B HauhauCS".into()
+    } else if lower.contains("exaone-3.5-7.8b") && lower.contains("abliterated") {
+        "EXAONE 3.5 7.8B Abliterated".into()
+    } else if lower.contains("qwen3-30b") && lower.contains("erotic") {
         "Qwen3 30B-A3B 무검열 성인소설 (MoE)".to_string()
     } else if lower.contains("qwen3-30b") {
         "Qwen3 30B-A3B 무검열 (MoE)".to_string()
@@ -668,9 +674,12 @@ async fn ensure_running_model(
             "-t".to_string(),
             threads.to_string(),
             "--no-webui".to_string(),
-            "--no-jinja".to_string(),
-            "--skip-chat-parsing".to_string(),
         ];
+        if model_file.to_ascii_lowercase().contains("qwen3") {
+            args.extend(["--jinja".into(), "--reasoning".into(), "off".into()]);
+        } else {
+            args.extend(["--no-jinja".into(), "--skip-chat-parsing".into()]);
+        }
         // Leave layer count unset for llama.cpp to budget weights, KV and compute
         // buffers against live free VRAM. Explicit counts are for fallback only.
         if ngl == AUTO_GPU {

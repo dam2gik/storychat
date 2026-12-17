@@ -430,7 +430,7 @@ export function pickBestLocalModelForPreset(
       : preset;
   const vramGb = hw ? hw.vramMb / 1024 : 6;
   if (vramGb < 5.7) return "qwen3-4b";
-  if (effective === "low" || vramGb < 7.5) return "exaone-35-78b";
+  if (effective === "low" || vramGb < 7.5) return "amadeus-4b";
   if (vramGb < 9) return "fallen-gemma3-12b-fast";
   if (effective === "high" && vramGb >= 10) return "qwen3-14b-abliterated";
   return "fallen-gemma3-12b";
@@ -446,6 +446,36 @@ export const CURATED_LOCAL_CHAT_MODELS: CuratedLocalChatModel[] = [
     sizeGb: 2.5,
     summary: "짧은 대화와 메모리가 적은 PC에 맞춘 경량 모델이에요.",
     downloadUrl: "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+  },
+  {
+    id: "amadeus-4b",
+    name: "Qwen3.5 4B Amadeus Q6",
+    fileName: "Qwen3.5-4B-Amadeus-Q6_K.gguf",
+    badge: "거절 완화",
+    sizeLabel: "3.56 GB",
+    sizeGb: 3.56,
+    summary: "한국어 대화와 장문에 쓸 수 있는 거절 완화 모델이에요.",
+    downloadUrl: "https://huggingface.co/Jitheswar/Qwen3.5-4B-Amadeus/resolve/main/Qwen3.5-4B-Amadeus-Q6_K.gguf",
+  },
+  {
+    id: "hauhau-4b",
+    name: "Qwen3 4B HauhauCS Aggressive Q4",
+    fileName: "Qwen3-4B-2507-Instruct-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+    badge: "거절 완화",
+    sizeLabel: "2.50 GB",
+    sizeGb: 2.5,
+    summary: "메모리를 적게 쓰는 비추론형 모델이에요. 장면 지시를 놓칠 수 있어요.",
+    downloadUrl: "https://huggingface.co/Unrestricted/Qwen3-4B-2507-Instruct-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3-4B-2507-Instruct-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+  },
+  {
+    id: "exaone-abliterated",
+    name: "EXAONE 3.5 7.8B Abliterated Q4",
+    fileName: "EXAONE-3.5-7.8B-Instruct-abliterated.Q4_K_M.gguf",
+    badge: "거절 완화",
+    sizeLabel: "4.77 GB",
+    sizeGb: 4.77,
+    summary: "한국어 중심의 거절 완화 모델이에요. 6GB GPU에서는 속도가 느려질 수 있어요.",
+    downloadUrl: "https://huggingface.co/mradermacher/EXAONE-3.5-7.8B-Instruct-abliterated-GGUF/resolve/main/EXAONE-3.5-7.8B-Instruct-abliterated.Q4_K_M.gguf",
   },
   {
     id: "fallen-gemma3-12b-fast",
@@ -1134,3 +1164,11 @@ export const WORK_FORMATS: {
     description: "원하는 문체, 시점, 포맷을 직접 지시해 자유롭게 창작",
   },
 ];
+
+export interface DetailRepair {
+  imageId: string;
+  target: "hand" | "joint" | "face";
+  x: number;
+  y: number;
+  size: number;
+}

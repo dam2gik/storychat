@@ -55,6 +55,7 @@ const STEPS = [
 ] as const;
 
 const FEATURED_LLM_IDS = [
+  "amadeus-4b",
   "fallen-gemma3-12b-fast",
   "qwen3-4b",
   "exaone-35-78b",
@@ -66,7 +67,8 @@ const LLM_FIT_HINTS: Record<string, string> = {
   "qwen3-30b-a3b-erotic": "32GB RAM 전용 · 30B 최강 지능 + 성인 픽션 특화 (응답은 다소 느림)",
   "qwen3-30b-a3b-abliterated": "32GB RAM 범용 30B MoE · 탄탄한 장편 전개와 추론력",
   "gemma3-12b-abliterated": "부드러운 한국어 감성 묘사 · 12B abliterated 버전",
-  "exaone-35-78b": "한국어 특화 · 6GB GPU에서 권장하는 7.8B Q4",
+  "amadeus-4b": "6GB GPU 권장 · 거절 완화 4B Q6",
+  "exaone-35-78b": "한국어 특화 · 7.8B Q4",
   "qwen3-14b-abliterated": "14B 고지능 밀집 모델 · 복잡한 세계관 설정 유지에 강함",
   "gemma2-9b-abliterated": "9B 경량 무검열 · 빠른 응답과 무난한 표현력",
 };

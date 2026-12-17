@@ -781,6 +781,8 @@ export const App: React.FC = () => {
 
   // Schedule at most one portrait from a new turn, after the player pauses.
   useEffect(() => {
+    // In low mode a background portrait would evict the chat model on an idle turn.
+    if (settings?.performancePreset === "low") return;
     if (!profileTurn || !selectedBook?.autoImage || profileTurn.bookId !== selectedBook.id ||
         messages[messages.length - 1]?.id !== profileTurn.id ||
         activeTab !== "chat" || isStreamingChat || autoPlayActive ||
@@ -792,9 +794,9 @@ export const App: React.FC = () => {
     const timer = window.setTimeout(() => {
       setProfileTurn(null);
       void handleGenerateCharacterAvatar(next.id, false, true);
-    }, 8000);
+    }, settings?.performancePreset === "high" ? 8000 : 30000);
     return () => window.clearTimeout(timer);
-  }, [profileTurn, selectedBook, messages, activeTab, isStreamingChat, autoPlayActive, characters,
+  }, [profileTurn, settings?.performancePreset, selectedBook, messages, activeTab, isStreamingChat, autoPlayActive, characters,
       generatingImageMsgIds, generatingCharIds, handleGenerateCharacterAvatar]);
 
   const handleGenerateAllMissingAvatars = async () => {
@@ -1612,6 +1614,28 @@ export const App: React.FC = () => {
                       Boolean(customPrompt?.trim())
                     )
                   }
+                  onRepairImage={(selectedBook.imageProvider || settings?.imageProvider) === "comfyui"
+                    ? async (img, repair) => {
+                        const id = img.messageId;
+                        if (!id) return;
+                        setGeneratingImageMsgIds(prev => ({ ...prev, [id]: "선택한 부분을 보정하고 있어요…" }));
+                        try {
+                          const result = await api.repairSceneImage(repair);
+                          if (selectedBookIdRef.current === img.bookId) {
+                            setImages(prev => [result, ...prev.filter(item => item.id !== result.id)]);
+                          }
+                          await refreshBooks();
+                        } catch (err) {
+                          reportError(err);
+                        } finally {
+                          setGeneratingImageMsgIds(prev => {
+                            const updated = { ...prev };
+                            delete updated[id];
+                            return updated;
+                          });
+                        }
+                      }
+                    : undefined}
                   onAnimateLibraryImage={handleOpenAnimateLibrary}
                   onResetChat={handleResetChat}
                   onToggleAutoImage={async (next) =>

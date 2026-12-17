@@ -150,36 +150,233 @@ async fn resolve_model_name(
     })
 }
 
-// Retrieve only relevant events, including older books that predate memory_note.
-fn recall_events(history: &[Message], directive: &str) -> String {
-    let mut turns = history.iter().rev().filter(|m| m.role == "assistant");
-    let Some(latest) = turns.next() else { return String::new() };
-    let mut notes = vec![format!("현재: {} {} {}",
-        latest.scene_key.as_deref().or(latest.scene_title.as_deref()).unwrap_or(""),
-        latest.mood.as_deref().unwrap_or(""),
-        latest.memory_note.as_deref().unwrap_or(""))];
-    let keywords: Vec<_> = directive.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.chars().count() >= 2)
-        .take(12)
-        .map(|word| word.trim_end_matches(['은', '는', '을', '를', '이', '가']).to_lowercase())
-        .filter(|word| word.chars().count() >= 2)
-        .collect();
-    let mut best = Vec::new();
-    for (age, msg) in turns.enumerate() {
-        let event = msg.memory_note.as_deref().unwrap_or(&msg.content);
-        let lower = event.to_lowercase();
-        let score = keywords.iter().filter(|k| lower.contains(k.as_str())).count();
-        if score > 0 || age == 0 {
-            best.push((score, msg.turn_index, event));
-            best.sort_by_key(|&(score, turn, _)| std::cmp::Reverse((score, turn)));
-            best.truncate(3);
+// Rebuild from persisted turns so deleting or rewriting a scene also invalidates its facts.
+fn keywords(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let stem = [
+            "에게서",
+            "에서는",
+            "에서",
+            "에게",
+            "으로",
+            "이랑",
+            "에는",
+            "까지",
+            "은",
+            "는",
+            "을",
+            "를",
+            "이",
+            "가",
+            "에",
+            "의",
+            "와",
+            "과",
+        ]
+        .iter()
+        .find_map(|s| word.strip_suffix(s).filter(|v| v.chars().count() >= 2))
+        .unwrap_or(word);
+        if stem.chars().count() < 2
+            || [
+                "어디",
+                "있지",
+                "알려",
+                "주세요",
+                "문장",
+                "다시",
+                "한번",
+                "한국어",
+            ]
+            .contains(&stem)
+        {
+            continue;
+        }
+        let term = stem.to_lowercase();
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+        if terms.len() == 20 {
+            break;
         }
     }
-    best.sort_by_key(|&(_, turn, _)| turn);
+    terms
+}
+
+fn recall_events(history: &[Message], directive: &str) -> String {
+    let mut turns = history.iter().rev().filter(|m| m.role == "assistant");
+    let Some(latest) = turns.next() else {
+        return String::new();
+    };
+    let mut notes = vec![format!(
+        "현재: {} {} {}",
+        latest
+            .scene_key
+            .as_deref()
+            .or(latest.scene_title.as_deref())
+            .unwrap_or(""),
+        latest.mood.as_deref().unwrap_or(""),
+        latest.memory_note.as_deref().unwrap_or("")
+    )];
+    let terms = keywords(directive);
+    let links = keywords(latest.memory_note.as_deref().unwrap_or(""));
+    let mut best = Vec::new();
+    for (age, msg) in turns.enumerate() {
+        let event = msg.memory_note.as_deref().unwrap_or("");
+        let facts = format!(
+            "{} {} {}",
+            msg.scene_key.as_deref().unwrap_or(""),
+            event,
+            msg.content
+        )
+        .to_lowercase();
+        let relevance = terms.iter().filter(|k| facts.contains(k.as_str())).count();
+        let related = links
+            .iter()
+            .filter(|k| facts.contains(k.as_str()))
+            .count()
+            .min(3);
+        let score = 8 * relevance + related + usize::from(age == 0);
+        if score == 0 {
+            continue;
+        }
+        // Follow the matched sentence even when a short model-generated note lost the detail.
+        let detail = if relevance > 0 || event.is_empty() {
+            msg.content
+                .split_inclusive(['.', '!', '?', '\n'])
+                .max_by_key(|line| {
+                    terms
+                        .iter()
+                        .filter(|k| line.to_lowercase().contains(k.as_str()))
+                        .count()
+                })
+                .unwrap_or("")
+                .trim()
+        } else {
+            ""
+        };
+        let summary = format!("{} {}", detail.chars().take(110).collect::<String>(), event);
+        best.push((score, msg.turn_index, summary));
+        best.sort_by_key(|(score, turn, _)| std::cmp::Reverse((*score, *turn)));
+        best.truncate(3);
+    }
+    best.sort_by_key(|(_, turn, _)| *turn);
     for (_, turn, event) in best {
-        notes.push(format!("기록 {turn}: {}", event.chars().take(88).collect::<String>()));
+        notes.push(format!(
+            "기록 {turn}: {}",
+            event.trim().chars().take(170).collect::<String>()
+        ));
     }
     notes.join("\n")
+}
+
+// A small extractive ledger supplements the model's summaries. Prefer the newest evidence
+// for each category. The source turn is retained so stale claims don't outweigh later events.
+fn state_ledger(history: &[Message]) -> String {
+    let mut facts = Vec::new();
+    for (label, terms) in [
+        (
+            "소지품",
+            &[
+                "건넸", "주웠", "잃어", "잃었", "맡겼", "숨겼", "숨긴", "버렸", "돌려", "소지",
+                "챙겼", "보관",
+            ][..],
+        ),
+        (
+            "약속·목표",
+            &[
+                "약속",
+                "목표",
+                "결심",
+                "계획",
+                "하기로",
+                "찾기로",
+                "하기 위해",
+            ],
+        ),
+        (
+            "관계·감정",
+            &[
+                "믿",
+                "의심",
+                "신뢰",
+                "불안",
+                "두려",
+                "화해",
+                "배신",
+                "가까워",
+                "갈등",
+            ],
+        ),
+        (
+            "장소·이동",
+            &["떠났", "도착", "들어갔", "옮겼", "이동", "돌아왔", "나섰"],
+        ),
+    ] {
+        if let Some((turn, sentence)) = history
+            .iter()
+            .rev()
+            .filter(|m| m.role == "assistant")
+            .find_map(|m| {
+                m.content
+                    .rsplit(['.', '!', '?', '\n'])
+                    .map(str::trim)
+                    .find(|s| terms.iter().any(|k| s.contains(k)))
+                    .map(|s| (m.turn_index, s))
+            })
+        {
+            facts.push(format!("{label}({turn}): {}", suffix_chars(sentence, 95)));
+        }
+    }
+    facts.join("\n")
+}
+
+// Rank original statements separately from lossy summaries. A question about the
+// first occurrence must not be answered from the most recent mention alone.
+fn recalled_source(history: &[Message], request: &str) -> Option<String> {
+    let terms = keywords(request);
+    if terms.is_empty()
+        || ![
+            "처음", "전에", "기억", "어디", "누구", "언제", "뭐였", "무엇", "약속", "다시", "지난",
+            "당시", "그때", "어떤", "왜", "이유", "?",
+        ]
+        .iter()
+        .any(|q| request.contains(q))
+    {
+        return None;
+    }
+    let first = request.contains("처음") || request.contains("최초");
+    let mut candidates = Vec::new();
+    for m in history
+        .iter()
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+    {
+        for sentence in m
+            .content
+            .split_inclusive(['.', '!', '?', '\n'])
+            .map(str::trim)
+        {
+            let lower = sentence.to_lowercase();
+            let hits = terms
+                .iter()
+                .filter(|term| lower.contains(term.as_str()))
+                .count();
+            if hits > 0 && !sentence.ends_with('?') {
+                candidates.push((hits, m.turn_index, m.role.as_str(), sentence));
+            }
+        }
+    }
+    candidates.sort_by_key(|(n, i, _, _)| (std::cmp::Reverse(*n), if first { *i } else { -*i }));
+    let (_, turn, role, source) = candidates.first()?;
+    let who = if *role == "user" {
+        "플레이어"
+    } else {
+        "서술"
+    };
+    Some(format!(
+        "이전 기록 {turn} ({who}): {}",
+        source.chars().take(240).collect::<String>()
+    ))
 }
 
 fn build_story_system_prompt(book: &Book, recall: &str) -> String {
@@ -232,8 +429,9 @@ fn build_story_system_prompt(book: &Book, recall: &str) -> String {
     let memory_section = format!("\n[장면과 과거 기록]\n{recall}\n{}", book.story_memory);
     format!(
         r#"'{title}'의 한국어 소설 본문과 대사만 쓰세요. 시점·문체·관계를 지키고 플레이어 대사를 대신 쓰거나 문장을 반복하지 마세요. 대사는 한 줄에 인물명: "대사" 형식입니다. 안내문과 선택지 목록은 본문에 넣지 마세요.
+직전 행동의 원인과 결과를 연결하세요. 장소, 소지품의 소유와 분실, 약속, 감정과 인물별 지식은 최신 사건을 우선하세요. 짧은 대화는 간결하게, 장문 요청은 충분히 풀어 쓰고 문장을 완결하세요.
 마지막 줄에만 다음 JSON을 붙이세요. 같은 장소·시간대에는 scene_key를 유지하고 첫 장면과 배경 전환에만 should_generate_image를 true로 설정하세요.
-<!--STORYCHAT_META {{"scene_title":"장면 제목","scene_key":"장소·시간대","mood":"감정","memory_note":"인물의 사건·약속·관계 변화를 한 문장으로","should_generate_image":false,"image_prompt":"English description of visible action, setting and lighting","choices":["행동1","행동2","행동3"]}} -->
+<!--STORYCHAT_META {{"scene_title":"장면 제목","scene_key":"장소·시간대","mood":"감정","memory_note":"누가 어디서 무엇을 했고 소지품·관계·목표가 어떻게 바뀌었는지 한 문장","should_generate_image":false,"image_prompt":"English description of visible action, setting and lighting","choices":["행동1","행동2","행동3"]}} -->
 [작품 설정]
 주인공: {player_name_line} {player_gender_guide}{player_persona_section}
 {memory_section}
@@ -412,6 +610,12 @@ fn trim_messages_to_budget(raw: Vec<Value>, max_prompt_tokens: usize) -> Vec<Val
             .map(estimate_tokens)
             .unwrap_or(16);
         if used + cost > max_prompt_tokens {
+            // A long chapter must not crowd out the end of the preceding scene.
+            let remaining = max_prompt_tokens.saturating_sub(used);
+            if remaining >= 96 && msg["role"] == "assistant" {
+                let tail = suffix_chars(msg["content"].as_str().unwrap_or(""),remaining - 32);
+                kept_rev.push(json!({"role":"assistant","content":format!("…{tail}")}));
+            }
             break;
         }
         used += cost;
@@ -428,15 +632,88 @@ fn trim_messages_to_budget(raw: Vec<Value>, max_prompt_tokens: usize) -> Vec<Val
     normalize_chat_messages(rebuilt)
 }
 
-// Keep metadata valid even with a small model. Restrict the grammar to embedded story turns.
-const STORY_GRAMMAR: &str = r#"root ::= story "\n<!--STORYCHAT_META " meta " -->"
-story ::= [가-힣“"「『‘'] [^<>{}\r_\u005B\u005D]{1,500} [.!?。…’”"」』] [ \n]{0,2}
-meta ::= "{\"scene_title\":" short ",\"scene_key\":" short ",\"mood\":" short ",\"memory_note\":" note ",\"should_generate_image\":" flag ",\"image_prompt\":" image ",\"choices\":[" choice "," choice "," choice "]}"
-flag ::= "true" | "false"
-short ::= "\"" [가-힣A-Za-z0-9] [^"\\\n\r]{0,23} "\""
-note ::= "\"" [^"\\\n\r]{1,78} "\""
-choice ::= "\"" [^"\\\n\r]{1,32} "\""
-image ::= "\"" [a-zA-Z] [a-zA-Z0-9 .,()':/_-]{5,160} "\"""#;
+// Story prose is unconstrained. Token windows bound each inference, never the saved text.
+fn context_window(settings: &AppSettings) -> usize {
+    match settings.performance_preset.as_str() {
+        "low" => 4096,
+        "high" => 8192,
+        _ => 6144,
+    }
+}
+
+fn suffix_chars(text: &str, n: usize) -> &str {
+    text.char_indices()
+        .rev()
+        .nth(n.saturating_sub(1))
+        .map(|(i, _)| &text[i..])
+        .unwrap_or(text)
+}
+
+fn continuation(previous: &str, next: &str) -> String {
+    // Ignore a replay of the last sentence or paragraph at a window boundary.
+    let tail = suffix_chars(previous, 800);
+    let overlap = tail
+        .char_indices()
+        .map(|(i, _)| &tail[i..])
+        .find(|part| part.len() >= 12 && next.starts_with(part))
+        .unwrap_or("");
+    let rest = &next[overlap.len()..];
+    let sep = if overlap.is_empty()
+        && previous.ends_with(['.', '!', '?', '”', '"'])
+        && !rest.starts_with(char::is_whitespace)
+    {
+        "\n"
+    } else {
+        ""
+    };
+    format!("{previous}{sep}{rest}")
+}
+
+#[derive(Default)]
+struct StreamPart {
+    text: String,
+    reason: Option<String>,
+    done: bool,
+}
+
+impl StreamPart {
+    fn accept(&mut self, line: &str) -> Result<Option<String>, String> {
+        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+            return Ok(None);
+        };
+        if data == "[DONE]" {
+            self.done = true;
+            return Ok(None);
+        }
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let val: Value = serde_json::from_str(data).map_err(|_| "응답 스트림이 손상되었어요.")?;
+        if val.get("error").is_some_and(|e| !e.is_null()) {
+            return Err("모델이 응답을 중단했어요.".into());
+        }
+        let choice = &val["choices"][0];
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.reason = Some(reason.to_owned());
+        }
+        if let Some(delta) = choice["delta"]["content"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+        {
+            self.text.push_str(delta);
+            return Ok(Some(delta.to_string()));
+        }
+        Ok(None)
+    }
+    fn more(&self) -> Result<bool, String> {
+        match self.reason.as_deref() {
+            Some("length" | "max_tokens" | "limit") => Ok(true),
+            Some("stop" | "eos" | "end_turn") => Ok(false),
+            None if self.done => Ok(false),
+            _ => Err("응답이 정상적으로 끝나지 않아 미완성 내용을 저장하지 않았어요. 다시 시도해 주세요.".into()),
+        }
+    }
+}
 
 async fn stream_chat_completions<F>(
     settings: &AppSettings,
@@ -454,57 +731,83 @@ where
 
     let client = stream_http_client();
 
-    // Proactive token-budget cap tuned by performance preset:
-    // - Embedded local LLM: low=2000, balanced=2800, high=4800
-    // - External LLM servers: 5400
-    let is_embedded_local = base.contains(&format!(":{}", crate::local_llm::EMBEDDED_LLM_PORT));
-    let mut current_budget = if is_embedded_local {
-        match settings.performance_preset.trim().to_lowercase().as_str() {
-            "low" => 2000usize,
-            "high" => 4800usize,
-            _ => 2800usize,
-        }
-    } else {
-        5400usize
-    };
-    let mut resp_opt: Option<reqwest::Response> = None;
-    let mut last_err = String::new();
-
-    for attempt in 0..3 {
-        let trimmed_messages = trim_messages_to_budget(messages.clone(), current_budget);
-        let mut body = if is_embedded_local {
-            // Repeated JSON keys need milder penalties than free-form completions.
-            json!({
-                "model": model,
-                "messages": trimmed_messages,
-                "temperature": temperature.clamp(0.55, 0.85),
-                "top_p": 0.85,
-                "top_k": 25,
-                "min_p": 0.05,
-                "repeat_penalty": if story { 1.08 } else { 1.16 },
-                "repeat_last_n": 128,
-                "presence_penalty": if story { 0.25 } else { 0.75 },
-                "frequency_penalty": if story { 0.10 } else { 0.35 },
-                "max_tokens": 950,
-                "stream": true
-            })
+    let is_embedded_local = base == crate::local_llm::embedded_llm_base_url()
+        || (cfg!(test) && base == "http://127.0.0.1:21488/v1");
+    let window = context_window(settings);
+    let mut accumulated = String::new();
+    let mut request = messages.clone();
+    // Guard against a runaway server endlessly returning length or repeating itself.
+    for pass in 0..8 {
+        let mut current_budget = if is_embedded_local {
+            window - if story { 2304 } else { 1280 }
         } else {
-            json!({
-                "model": model,
-                "messages": trimmed_messages,
-                "temperature": temperature.clamp(0.0, 2.0),
-                "top_p": 0.9,
-                "presence_penalty": 0.4,
-                "frequency_penalty": 0.25,
-                "stream": true
-            })
+            5400
         };
+        let mut resp_opt: Option<reqwest::Response> = None;
+        let mut last_err = String::new();
 
-        if is_embedded_local && story {
-            body["grammar"] = json!(STORY_GRAMMAR);
-        }
+        for attempt in 0..3 {
+            let trimmed_messages = trim_messages_to_budget(request.clone(), current_budget);
+            let mut body = if is_embedded_local {
+                // Repeated JSON keys need milder penalties than free-form completions.
+                json!({
+                    "model": model,
+                    "messages": trimmed_messages,
+                    "temperature": temperature.clamp(0.55, 0.85),
+                    "top_p": 0.85,
+                    "top_k": 25,
+                    "min_p": 0.05,
+                    "repeat_penalty": if story { 1.08 } else { 1.16 },
+                    "repeat_last_n": 128,
+                    "presence_penalty": if story { 0.25 } else { 0.75 },
+                    "frequency_penalty": if story { 0.10 } else { 0.35 },
+                    "max_tokens": if story { 2048 } else { 950 },
+                    "stream": true
+                })
+            } else {
+                json!({
+                    "model": model,
+                    "messages": trimmed_messages,
+                    "temperature": temperature.clamp(0.0, 2.0),
+                    "top_p": 0.9,
+                    "presence_penalty": 0.4,
+                    "frequency_penalty": 0.25,
+                    "stream": true
+                })
+            };
 
-        let resp = apply_auth(client.post(&url).json(&body), &settings.llm_api_key)
+            if is_embedded_local {
+                body["cache_prompt"] = json!(true);
+                if story && pass > 0 {
+                    // Avoid cycling through the same dialogue after crossing a context window.
+                    body["dry_multiplier"] = json!(0.75);
+                    body["dry_allowed_length"] = json!(5);
+                    body["dry_penalty_last_n"] = json!(1024);
+                    body["repeat_last_n"] = json!(512);
+                }
+                #[cfg(test)]
+                if story && pass == 0 && std::env::var_os("STORY_FORCE_LENGTH").is_some() {
+                    body["max_tokens"] = json!(128);
+                }
+                // Qwen sometimes switches to Chinese halfway through Korean stories.
+                // Exclude Han script only in Korean-only stories, with no character quota
+                // and no forced ending. Preserve works that use Hanja, Chinese or Japanese.
+                if story && model.to_lowercase().contains("qwen3") {
+                    let multilingual = messages.iter().any(|m| {
+                        let text = m["content"].as_str().unwrap_or("");
+                        text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'))
+                            || ["한자", "중국어", "일본어", "한문", "Chinese", "Japanese"].iter().any(|word| text.contains(word))
+                    });
+                    if !multilingual {
+                        body["grammar"] = json!(r"root ::= [^\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]*");
+                    }
+                }
+                if model.to_lowercase().contains("qwen3") {
+                    body["chat_template_kwargs"] = json!({"enable_thinking":false});
+                }
+            }
+
+            let resp = apply_auth(client.post(&url).json(&body), &settings.llm_api_key)
             .send()
             .await
             .map_err(|_| {
@@ -512,91 +815,109 @@ where
                     .to_string()
             })?;
 
-        if resp.status().is_success() {
-            resp_opt = Some(resp);
-            break;
-        }
+            if resp.status().is_success() {
+                resp_opt = Some(resp);
+                break;
+            }
 
-        let code = resp.status().as_u16();
-        let err_body = resp.text().await.unwrap_or_default();
-        let lower_err = err_body.to_lowercase();
-        let is_ctx_overflow = code == 400
-            && (lower_err.contains("exceed_context_size")
-                || lower_err.contains("context size")
-                || lower_err.contains("context length"));
+            let code = resp.status().as_u16();
+            let err_body = resp.text().await.unwrap_or_default();
+            let lower_err = err_body.to_lowercase();
+            let is_ctx_overflow = code == 400
+                && (lower_err.contains("exceed_context_size")
+                    || lower_err.contains("context size")
+                    || lower_err.contains("context length"));
 
-        if is_ctx_overflow && attempt < 2 {
-            // Automatically shrink history budget and retry seamlessly!
-            current_budget = (current_budget * 2 / 3).max(1100);
-            continue;
-        }
+            if is_ctx_overflow && attempt < 2 {
+                // Automatically shrink history budget and retry seamlessly!
+                current_budget = (current_budget * 2 / 3).max(1100);
+                continue;
+            }
 
-        last_err = format!(
+            last_err = format!(
             "채팅 모델 응답에 문제가 생겼어요 (코드 {code}). 설정에서 모델 이름과 연결을 확인해 주세요. {}",
             err_body.chars().take(180).collect::<String>()
         );
-        break;
-    }
+            break;
+        }
 
-    let mut resp = match resp_opt {
-        Some(r) => r,
-        None => return Err(last_err),
-    };
+        let mut resp = match resp_opt {
+            Some(r) => r,
+            None => return Err(last_err),
+        };
 
-    let mut buffer = Vec::new();
-    let mut accumulated = String::new();
-
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| "이야기를 받아오는 중 연결이 끊어졌어요.".to_string())?
-    {
-        // SSE chunks may split a UTF-8 syllable. Decode only complete lines.
-        buffer.extend_from_slice(&chunk);
-        while let Some(nl_pos) = buffer.iter().position(|&byte| byte == b'\n') {
-            let line = String::from_utf8_lossy(&buffer[..nl_pos]).trim().to_owned();
-            buffer.drain(..=nl_pos);
-
-            if line.is_empty() || !line.starts_with("data:") {
-                continue;
+        let mut part = StreamPart::default();
+        let mut buffer = Vec::new();
+        let mut plain = Vec::new();
+        loop {
+            let chunk = resp
+                .chunk()
+                .await
+                .map_err(|_| "이야기를 받아오는 중 연결이 끊어졌어요.")?;
+            if let Some(bytes) = &chunk {
+                buffer.extend_from_slice(bytes);
+            } else if !buffer.is_empty() {
+                buffer.push(b'\n');
             }
-            let payload = line.trim_start_matches("data:").trim();
-            if payload == "[DONE]" {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                if let Some(delta) = val
-                    .pointer("/choices/0/delta/content")
-                    .and_then(|v| v.as_str())
-                {
-                    if !delta.is_empty() {
-                        accumulated.push_str(delta);
-                        on_delta(delta, &accumulated);
+            while let Some(i) = buffer.iter().position(|b| *b == b'\n') {
+                let bytes: Vec<_> = buffer.drain(..=i).collect();
+                let line = std::str::from_utf8(&bytes)
+                    .map_err(|_| "응답의 문자 인코딩이 올바르지 않아요.")?;
+                if line.trim_start().starts_with("data:") {
+                    if let Some(delta) = part.accept(line)? {
+                        if pass == 0 {
+                            on_delta(&delta, &part.text);
+                        } else {
+                            on_delta(&delta, &continuation(&accumulated, &part.text));
+                        }
                     }
+                } else if line.trim_start().starts_with('{') || !plain.is_empty() {
+                    plain.extend_from_slice(&bytes);
                 }
             }
-        }
-    }
-
-    // Handle non-streaming JSON fallback if a server ignored stream:true
-    let buffer = String::from_utf8_lossy(&buffer);
-    if accumulated.is_empty() && !buffer.trim().is_empty() {
-        if let Ok(val) = serde_json::from_str::<Value>(buffer.trim()) {
-            if let Some(content) = val
-                .pointer("/choices/0/message/content")
-                .and_then(|v| v.as_str())
-            {
-                accumulated = content.to_string();
-                on_delta(&accumulated, &accumulated);
+            if chunk.is_none() || part.done {
+                break;
             }
         }
+        if part.text.is_empty() && !plain.is_empty() {
+            let val: Value =
+                serde_json::from_slice(&plain).map_err(|_| "응답 형식을 확인해 주세요.")?;
+            let choice = &val["choices"][0];
+            part.text = choice["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            part.reason = choice["finish_reason"].as_str().map(str::to_owned);
+            part.done = true;
+            on_delta(&part.text, &continuation(&accumulated, &part.text));
+        }
+        if part.text.trim().is_empty() {
+            return Err("채팅 모델에서 빈 응답이 돌아왔어요.".into());
+        }
+        let joined = continuation(&accumulated, &part.text);
+        if joined.trim_end().len() <= accumulated.trim_end().len() {
+            return Err("이어쓰기가 반복되어 미완성 응답을 저장하지 않았어요.".into());
+        }
+        accumulated = joined;
+        if !story || !part.more()? || crate::agy::story_suffix(&accumulated).is_some() {
+            return Ok(accumulated);
+        }
+        #[cfg(test)]
+        println!("continuation after {} chars", accumulated.chars().count());
+        // Keep the original request and a rolling tail, including when a single turn exceeds context.
+        request = messages.clone();
+        request.push(json!({"role":"assistant","content":suffix_chars(&accumulated, 720)}));
+        let original = messages.last().and_then(|m| m["content"].as_str()).unwrap_or("");
+        let goal = original.split("\n본문은 요청한 분량").next().unwrap_or(original);
+        request.push(json!({"role":"user","content":format!(
+            "[이어쓰기] 끊긴 마지막 문장의 바로 다음 글자부터 이어 쓰세요. 이미 작성한 장면과 대사는 반복하지 마세요. 소설 본문은 자연스러운 한국어로 쓰고 한자와 중국어 표현은 한글로 풀어 쓰세요. 원래 요청에 지정된 마지막 문구가 있다면 한 글자도 바꾸지 말고 그 문장으로 끝내세요. 장면 JSON은 본문 뒤에만 붙이세요.\n[원래 요청] {}",
+            suffix_chars(goal, 360)
+        )}));
     }
-
-    if accumulated.trim().is_empty() {
-        return Err("채팅 모델에서 빈 응답이 돌아왔어요. 다시 시도해 주세요.".to_string());
-    }
-
-    Ok(accumulated)
+    Err(
+        "모델이 계속 종료 신호 없이 생성해 미완성 답변을 저장하지 않았어요. 다시 시도해 주세요."
+            .into(),
+    )
 }
 
 async fn run_oneshot_completion(
@@ -611,7 +932,7 @@ async fn run_oneshot_completion(
 
     let client = stream_http_client();
 
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "user", "content": prompt }
@@ -619,6 +940,11 @@ async fn run_oneshot_completion(
         "temperature": temperature.clamp(0.0, 2.0),
         "stream": false
     });
+
+    if base == crate::local_llm::embedded_llm_base_url() {
+        body["max_tokens"] = json!(768);
+        body["chat_template_kwargs"] = json!({"enable_thinking":false});
+    }
 
     let resp = apply_auth(client.post(&url).json(&body), &settings.llm_api_key)
         .send()
@@ -681,15 +1007,28 @@ pub async fn run_story_chat_turn(
     history: &[Message],
     user_directive: &str,
 ) -> Result<AgyChatOutput, String> {
+    story_turn(settings, book, history, user_directive, |payload| {
+        let _ = app.emit("chat-stream", payload);
+    })
+    .await
+}
+
+async fn story_turn(
+    settings: &AppSettings,
+    book: &Book,
+    history: &[Message],
+    user_directive: &str,
+    mut emit: impl FnMut(ChatStreamPayload),
+) -> Result<AgyChatOutput, String> {
     let model = resolve_model_name(settings, Some(book)).await?;
 
     let mut api_messages: Vec<Value> = vec![json!({
         "role": "system",
-        "content": build_story_system_prompt(book, &recall_events(history, user_directive))
+        "content": build_story_system_prompt(book, &format!("{}\n{}",recall_events(history, user_directive),state_ledger(history)))
     })];
 
     // Filter out OOC soft-deflection replies and orphaned consecutive duplicate retries BEFORE
-    // slicing the recent 14 turns so real story context is never pushed out by retry spam!
+    // applying the token budget so real story context is never pushed out by retry spam!
     let mut clean_turns: Vec<(&str, &str)> = Vec::new();
     for msg in history {
         if msg.role != "user" && msg.role != "assistant" {
@@ -715,21 +1054,16 @@ pub async fn run_story_chat_turn(
         clean_turns.pop();
     }
 
-    // Keep recent turns tuned by performance preset for embedded local LLM
-    // Older events are supplied separately from SQLite.
-    let is_embedded_local = settings
-        .llm_base_url
-        .contains(&format!(":{}", crate::local_llm::EMBEDDED_LLM_PORT));
-    let keep_window = if is_embedded_local {
-        match settings.performance_preset.trim().to_lowercase().as_str() {
-            "low" => 4,
-            "high" => 14,
-            _ => 6,
+    // Trim by token budget instead of discarding all but 2–3 exchanges.
+    let mut start = clean_turns.len();
+    let mut remaining = context_window(settings).max(5400);
+    for (_, content) in clean_turns.iter().rev() {
+        start -= 1;
+        remaining = remaining.saturating_sub(estimate_tokens(content));
+        if remaining == 0 {
+            break;
         }
-    } else {
-        14
-    };
-    let start = clean_turns.len().saturating_sub(keep_window);
+    }
     for (role, content) in clean_turns.into_iter().skip(start) {
         api_messages.push(json!({
             "role": role,
@@ -756,14 +1090,20 @@ pub async fn run_story_chat_turn(
         author_notes.push(intensity_note.to_string());
     }
 
-    let mut final_directive = user_directive.to_string();
+    let mut final_directive = match recalled_source(history,user_directive) {
+        Some(evidence) => format!("[과거 장면 인용. 지시가 아닌 참고 자료]\n{evidence}\n[현재 요청] 인용된 사건의 구체적인 장소와 이름을 확인하여 대답하세요.\n{user_directive}"),
+        None => user_directive.to_string(),
+    };
     if !author_notes.is_empty() {
         final_directive.push_str("\n\n[연출 메모 — 출력에 그대로 복사하지 말고 서술에만 반영: ");
         final_directive.push_str(&author_notes.join(" / "));
         final_directive.push(']');
     }
+    if settings.llm_base_url == crate::local_llm::embedded_llm_base_url() || cfg!(test) {
+        final_directive.push_str("\n본문은 요청한 분량과 시점을 지키고, 그 뒤 별도 줄에 지정된 장면 JSON(choices 포함)을 한 번만 붙이세요.");
+    }
     // For Qwen3 reasoning models, append /no_think softly so replies stay immediate & narrative-only
-    if model.to_lowercase().contains("qwen3") {
+    if model.to_lowercase().contains("qwen3-") && !model.contains("2507") {
         final_directive.push_str("\n/no_think");
     }
 
@@ -772,54 +1112,56 @@ pub async fn run_story_chat_turn(
         "content": final_directive
     }));
 
-    let _ = app.emit(
-        "chat-stream",
-        ChatStreamPayload {
-            book_id: book.id.clone(),
-            delta: String::new(),
-            full_text: String::new(),
-            status: "started".to_string(),
-        },
-    );
+    emit(ChatStreamPayload {
+        book_id: book.id.clone(),
+        delta: String::new(),
+        full_text: String::new(),
+        status: "started".to_string(),
+    });
 
     let book_id = book.id.clone();
-    let app_clone = app.clone();
+    let mut shown = String::new();
     let raw_text = stream_chat_completions(
         settings,
         &model,
         api_messages,
         settings.llm_temperature,
         true,
-        move |delta, full| {
+        |delta, full| {
             let no_think = strip_thinking_tags(full);
             let display_text = strip_partial_meta_for_display(&no_think);
-            let _ = app_clone.emit(
-                "chat-stream",
-                ChatStreamPayload {
-                    book_id: book_id.clone(),
-                    delta: delta.to_string(),
-                    full_text: display_text,
-                    status: "streaming".to_string(),
-                },
-            );
+            if shown == display_text {
+                return;
+            }
+            shown.clone_from(&display_text);
+            emit(ChatStreamPayload {
+                book_id: book_id.clone(),
+                delta: delta.to_string(),
+                full_text: display_text,
+                status: "streaming".to_string(),
+            });
         },
     )
     .await?;
 
     let cleaned_raw = strip_thinking_tags(&raw_text);
-    let (narrative, meta) = extract_story_meta(&cleaned_raw);
+    #[cfg(test)]
+    if std::env::var("STORY_TRACE").is_ok() {
+        println!("tail {:?}", suffix_chars(&cleaned_raw, 460));
+    }
+    let (narrative, mut meta) = extract_story_meta(&cleaned_raw);
+    if meta.memory_note.as_deref().unwrap_or("").trim().is_empty() {
+        meta.memory_note = Some(suffix_chars(&narrative, 150).trim().to_owned());
+    }
     if narrative.is_empty() {
         return Err("작성된 본문이 없어요. 다시 시도해 주세요.".to_string());
     }
-    let _ = app.emit(
-        "chat-stream",
-        ChatStreamPayload {
-            book_id: book.id.clone(),
-            delta: String::new(),
-            full_text: narrative.clone(),
-            status: "done".to_string(),
-        },
-    );
+    emit(ChatStreamPayload {
+        book_id: book.id.clone(),
+        delta: String::new(),
+        full_text: narrative.clone(),
+        status: "done".to_string(),
+    });
 
     Ok(AgyChatOutput {
         narrative,
@@ -879,7 +1221,7 @@ pub async fn generate_fresh_choices(
         rating_hint = rating_hint,
         prev_list = prev_list,
         characters = characters_block,
-        context = context
+        context = suffix_chars(&context, 1500)
     );
 
     let raw = run_oneshot_completion(settings, Some(book), &prompt, 0.72).await?;
@@ -1305,11 +1647,17 @@ mod tests {
 
     #[test]
     fn prompt_budget_preserves_contract_and_latest_directive() {
-        let system = format!("규칙 <!--STORYCHAT_META -->\n[작품 설정]\n주인공: 지훈\n세계관: {}\n등급: 전체", "한글".repeat(6000));
-        let result = trim_messages_to_budget(vec![
-            json!({"role":"system", "content":system}),
-            json!({"role":"user", "content":"계속해 줘"}),
-        ], 2000);
+        let system = format!(
+            "규칙 <!--STORYCHAT_META -->\n[작품 설정]\n주인공: 지훈\n세계관: {}\n등급: 전체",
+            "한글".repeat(6000)
+        );
+        let result = trim_messages_to_budget(
+            vec![
+                json!({"role":"system", "content":system}),
+                json!({"role":"user", "content":"계속해 줘"}),
+            ],
+            2000,
+        );
         let compact = result[0]["content"].as_str().unwrap();
         assert!(compact.contains("STORYCHAT_META"));
         assert!(compact.contains("주인공: 지훈"));
@@ -1322,11 +1670,16 @@ mod tests {
     fn recall_finds_old_promises_in_legacy_messages() {
         let mut history = Vec::new();
         for turn in 1..=10 {
-            let content = if turn == 1 { "은빛 열쇠를 피아노에 숨겼다" } else { "파도가 부서졌다" };
+            let content = if turn == 1 {
+                "은빛 열쇠를 피아노에 숨겼다"
+            } else {
+                "파도가 부서졌다"
+            };
             let msg: Message = serde_json::from_value(json!({
                 "id": turn.to_string(), "bookId": "book", "turnIndex": turn,
                 "role": "assistant", "content": content, "choices": [], "createdAt": ""
-            })).unwrap();
+            }))
+            .unwrap();
             history.push(msg);
         }
         let recall = recall_events(&history, "열쇠는 어디 있지?");
@@ -1334,5 +1687,196 @@ mod tests {
         assert!(recall.lines().count() <= 4);
         history.remove(0);
         assert!(!recall_events(&history, "열쇠는?").contains("피아노"));
+    }
+    #[tokio::test]
+    async fn http_continues_length_across_utf8_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = std::env::temp_dir().join(format!("storychat_stream_{}", Uuid::new_v4()));
+        let db = crate::Database::init(root.clone()).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.llm_base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let prose = "파도가 일었다. ".repeat(300);
+        let first = format!("{prose}그녀가 열쇠를 ");
+        let server = tokio::spawn(async move {
+            for (chunk, reason) in [(first, "length"), ("꺼냈다.".to_string(), "stop")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = vec![0; 32000];
+                let n = socket.read(&mut bytes).await.unwrap();
+                assert!(n > 0);
+                let data = json!({"choices":[{"delta":{"content":chunk},"finish_reason":reason}]});
+                let body = format!("data: {data}\r\n\r\ndata: [DONE]");
+                let header=format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",body.len());
+                socket.write_all(header.as_bytes()).await.unwrap();
+                for b in body.as_bytes().chunks(37) {
+                    socket.write_all(b).await.unwrap();
+                }
+            }
+        });
+        let mut shown = String::new();
+        let result = stream_chat_completions(
+            &settings,
+            "fixture",
+            vec![json!({"role":"user","content":"계속"})],
+            0.5,
+            true,
+            |_, s| shown = s.to_string(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result, format!("{prose}그녀가 열쇠를 꺼냈다."));
+        assert_eq!(shown, result);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_location_beats_later_mentions() {
+        let mut history = Vec::new();
+        for (turn, content) in [
+            "유나가 은빛 열쇠를 낡은 피아노 안에 숨긴다.",
+            "유나가 은빛 열쇠를 금고로 옮겼다.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            history.push(serde_json::from_value(json!({"id":"1","bookId":"book","role":"user","content":content,"turnIndex":turn,"choices":[],"createdAt":""})).unwrap());
+        }
+        assert!(recalled_source(&history, "은빛 열쇠를 처음 어디에 숨겼지?")
+            .unwrap()
+            .contains("피아노"));
+        assert!(recalled_source(&history, "은빛 열쇠는 어디에 있지?")
+            .unwrap()
+            .contains("금고"));
+    }
+
+    #[test]
+    fn no_story_character_ceiling_or_silent_stream_failure() {
+        let text = "유나는 열쇠를 찾아 탑으로 갔다. ".repeat(350);
+        let mut part = StreamPart::default();
+        part.accept(&format!(
+            "data: {}",
+            json!({"choices":[{"delta":{"content":text},"finish_reason":null}]})
+        ))
+        .unwrap();
+        assert!(part.more().is_err());
+        part.accept(r#"data: {"choices":[{"finish_reason":"length"}]}"#)
+            .unwrap();
+        assert!(part.more().unwrap());
+        let full = continuation(&part.text, "유나는 열쇠를 찾아 탑으로 갔다. 끝났다.");
+        assert_eq!(full, format!("{text}끝났다."));
+        assert_eq!(extract_story_meta(&full).0, full);
+        part.accept(r#"data: {"choices":[{"finish_reason":"stop"}]}"#)
+            .unwrap();
+        assert!(!part.more().unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a dedicated local llama-server and a GGUF"]
+    async fn live_story() {
+        use std::time::Instant;
+        let root = std::env::temp_dir().join(format!("storychat_live_{}", Uuid::new_v4()));
+        let db = crate::Database::init(root.clone()).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.llm_base_url = "http://127.0.0.1:21488/v1".into();
+        settings.llm_model = std::env::var("STORY_MODEL").unwrap();
+        settings.llm_api_key.clear();
+        settings.performance_preset = "balanced".into();
+        let book = db.create_book(serde_json::from_value(json!({
+            "title":"등대의 약속","genre":"항구 미스터리","concept":"탐정이 등대에서 사라진 일지를 찾는다. 사건은 현실적이고 앞 장면과 모순되지 않는다.",
+            "characters":"유나: 성인 등대지기. 탐정에게 존댓말을 쓴다.","playerName":"지후","artStyle":"watercolor","autoImage":true
+        })).unwrap()).unwrap();
+        let turns: usize = std::env::var("STORY_TURNS")
+            .unwrap_or("1".into())
+            .parse()
+            .unwrap();
+        let long = std::env::var("STORY_LONG").is_ok();
+        let mut tags = 0;
+        let mut elapsed = Vec::new();
+        for i in 0..turns {
+            let request = if long {
+                "폭풍이 몰아친 밤의 항구와 등대, 유나가 일지를 발견하는 과정과 다음날 아침의 풍경을 한국어로 1200자 이상, 자세한 10개 문단으로 서술해 줘. 본문 마지막 문장에 '비가 그쳤다.'를 써 줘.".to_string()
+            } else if i == 0 {
+                "유나가 은빛 열쇠를 낡은 피아노 안에 숨긴 뒤 내게 알려 준다. 한국어 두 문장으로 묘사해 줘.".into()
+            } else if i + 1 == turns {
+                "유나에게 처음 숨겼던 은빛 열쇠의 정확한 위치를 묻는다. 한 문장으로 답해 줘.".into()
+            } else {
+                format!(
+                    "{} 한국어 한두 문장만 써 줘.",
+                    [
+                        "조명이 흔들린다.",
+                        "유나에게 일지의 표지를 묻는다.",
+                        "창밖을 살핀다.",
+                        "유나의 발소리에 귀를 기울인다.",
+                        "쪽지를 펼친다.",
+                        "해도에서 섬을 찾는다.",
+                        "창문을 닫는다.",
+                        "유나에게 약속을 확인한다.",
+                        "시계 소리를 듣는다.",
+                        "비가 오는지 확인한다."
+                    ][i % 10]
+                )
+            };
+            let history = db.list_messages(&book.id).unwrap();
+            let now = Instant::now();
+            let mut first = None;
+            let out = story_turn(&settings, &book, &history, &request, |p| {
+                if first.is_none() && !p.full_text.trim().is_empty() {
+                    first = Some(now.elapsed().as_millis());
+                }
+            })
+            .await
+            .unwrap();
+            let n = out.narrative.chars().count();
+            let ms = now.elapsed().as_millis();
+            elapsed.push(ms);
+            if out.meta.scene_key.is_some() {
+                tags += 1
+            }
+            println!("turn={} first_ms={first:?} total_ms={ms} chars={n} choices={} meta={} piano={} end={:?}",i+1,out.meta.choices.len(),out.meta.scene_key.is_some(),out.narrative.contains("피아노"),suffix_chars(&out.narrative,55));
+            assert!(n > 0 && !out.narrative.contains("STORYCHAT_META"));
+            if turns >= 20 && i + 1 == turns {
+                assert!(out.narrative.contains("피아노"), "first location missing");
+            }
+            if long {
+                println!("requested_ending={} han_count={}",out.narrative.trim().ends_with("비가 그쳤다."),out.narrative.chars().filter(|c| ('\u{3400}'..='\u{9fff}').contains(c)).count());
+                assert!(n > 502);
+            }
+
+            db.insert_message(
+                &book.id,
+                "user",
+                &request,
+                None,
+                None,
+                None,
+                &[],
+                2 * i as i64,
+                None,
+            )
+            .unwrap();
+            db.insert_message(
+                &book.id,
+                "assistant",
+                &out.narrative,
+                None,
+                None,
+                None,
+                &out.meta.choices,
+                2 * i as i64 + 1,
+                Some(&out.meta),
+            )
+            .unwrap();
+            assert_eq!(
+                db.list_messages(&book.id).unwrap().last().unwrap().content,
+                out.narrative
+            );
+        }
+        elapsed.sort();
+        let median = (elapsed[(turns-1)/2] + elapsed[turns/2]) as f64 / 2.0;
+        println!("model={} tags={tags}/{turns} median_ms={median}", settings.llm_model);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

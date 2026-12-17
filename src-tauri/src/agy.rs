@@ -103,7 +103,8 @@ fn parse_story_meta_resilient(json_str: &str) -> StoryMeta {
     // Regex field-level fallback so image_prompt / scene_title are never lost on malformed JSON
     let mut meta = StoryMeta {
         should_generate_image: Regex::new(r#""should_generate_image"\s*:\s*true\b"#)
-            .unwrap().is_match(&flattened),
+            .unwrap()
+            .is_match(&flattened),
         ..StoryMeta::default()
     };
     let extract_str = |key: &str| -> Option<String> {
@@ -126,17 +127,15 @@ fn parse_story_meta_resilient(json_str: &str) -> StoryMeta {
     meta.memory_note = extract_str("memory_note");
     meta.scene_key = extract_str("scene_key");
     meta.image_prompt = extract_str("image_prompt");
+    if let Some(list) = flattened
+        .split_once("\"choices\"")
+        .and_then(|(_, t)| t.split_once('['))
+    {
+        if let Some((body, _)) = list.1.split_once(']') {
+            meta.choices = serde_json::from_str(&format!("[{body}]")).unwrap_or_default();
+        }
+    }
     meta
-}
-
-fn meta_html_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)<!--\s*STORYCHAT_META\s*(\{.*?\})\s*-->").unwrap())
-}
-
-fn meta_fence_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)```storychat-meta\s*(\{.*?\})\s*```").unwrap())
 }
 
 fn json_array_re() -> &'static Regex {
@@ -216,38 +215,52 @@ fn clean_narrative_and_rescue_choices(text: &str, existing_choices: &mut Vec<Str
     cleaned.trim().to_string()
 }
 
+// Models sometimes omit the HTML wrapper. Recognize only reserved story keys.
+pub fn story_suffix(text: &str) -> Option<usize> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"(?ims)<!--\s*STORYCHAT_META|```storychat-meta|^[ \t]*(?:```(?:json)?\s*)?\{\s*"(?:scene_title|scene_key|memory_note|should_generate_image|image_prompt|choices)"\s*:"#).unwrap());
+    re.find(text).map(|m| m.start())
+}
+
 pub fn extract_story_meta(raw: &str) -> (String, StoryMeta) {
-    // Look for <!--STORYCHAT_META ... --> block
-    let re = meta_html_re();
-    if let Some(caps) = re.captures(raw) {
-        let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
-        let mut meta = parse_story_meta_resilient(json_str);
-        let stripped = re.replace_all(raw, "").trim().to_string();
-        let cleaned = clean_narrative_and_rescue_choices(&stripped, &mut meta.choices);
-        return (cleaned, meta);
+    if let Some(i) = story_suffix(raw) {
+        let tail = &raw[i..];
+        if let Some((_, object)) = tail.split_once('{') {
+            let object = format!("{{{object}");
+            let json = object
+                .rfind('}')
+                .map_or(object.as_str(), |end| &object[..=end]);
+            let mut meta = parse_story_meta_resilient(json);
+            if meta.choices.is_empty() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+                    meta.choices = ["행동1", "행동2", "행동3"]
+                        .into_iter()
+                        .filter_map(|key| v[key].as_str().map(str::to_owned))
+                        .collect();
+                }
+            }
+            let body = raw[..i]
+                .trim_end()
+                .trim_end_matches("---")
+                .trim_end()
+                .trim_end_matches("STORYCHAT_META")
+                .trim_end()
+                .trim_end_matches("다음 JSON")
+                .trim_end();
+            return (
+                clean_narrative_and_rescue_choices(body, &mut meta.choices),
+                meta,
+            );
+        }
     }
-
-    // Fallback: look for fenced ```storychat-meta ... ``` block
-    let fence_re = meta_fence_re();
-    if let Some(caps) = fence_re.captures(raw) {
-        let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("{}");
-        let mut meta = parse_story_meta_resilient(json_str);
-        let stripped = fence_re.replace_all(raw, "").trim().to_string();
-        let cleaned = clean_narrative_and_rescue_choices(&stripped, &mut meta.choices);
-        return (cleaned, meta);
-    }
-
-    // A response cut off at the token limit can still contain a complete narrative.
-    let (body, mut meta) = match raw.split_once("<!--STORYCHAT_META") {
-        Some((body, partial)) => (body, parse_story_meta_resilient(partial)),
-        None => (raw, StoryMeta::default()),
-    };
+    let mut meta = StoryMeta::default();
+    let body = &raw[..story_suffix(raw).unwrap_or(raw.len())];
     let cleaned = clean_narrative_and_rescue_choices(body, &mut meta.choices);
     (cleaned, meta)
 }
 
 pub fn strip_partial_meta_for_display(text: &str) -> String {
-    let mut s = text;
+    let mut s = &text[..story_suffix(text).unwrap_or(text.len())];
     for marker in [
         "<!--STORYCHAT_META",
         "<!-- STORYCHAT_META",
@@ -1681,4 +1694,26 @@ pub async fn transform_book_via_agy(
     );
 
     Ok(final_md)
+}
+
+
+#[cfg(test)]
+mod recovered_metadata {
+    use super::*;
+    #[test]
+    fn preserves_narrative_and_unwrapped_choices() {
+        let body = "시계가 멎었다. 편지에는 {\"choices\":1}이라고 쓰여 있었다.".repeat(43);
+        let text = format!(
+            "{body}\n---\n{{\"scene_title\":\"시계\",\"행동1\":\"열기\",\"행동2\":\"기다리기\"}}"
+        );
+        let (saved, meta) = extract_story_meta(&text);
+        assert_eq!(saved, body);
+        assert_eq!(meta.choices.len(), 2);
+        assert_eq!(meta.scene_title.as_deref(), Some("시계"));
+        assert!(!strip_partial_meta_for_display(&text).contains("scene_title"));
+        assert_eq!(
+            extract_story_meta(&format!("{body}\n<!-- STORYCHAT_META")).0,
+            body
+        );
+    }
 }

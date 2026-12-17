@@ -4,6 +4,13 @@ Tauri v2 + React + TypeScript + SQLite 기반 인터랙티브 AI 스토리 채�
 
 컨셉과 세계관을 정해 AI와 대화하듯 이야기를 전개하고, 매 장면에 어울리는 일러스트를 생성해 보관한 뒤, 플레이한 기록을 소설·웹소설·시나리오·동화·웹툰 콘티 등 하나의 완성된 작품으로 엮어낼 수 있습니다.
 
+## v0.5.0 로컬 대화
+
+- 본문의 502자 제한을 제거했습니다. 내장 엔진의 2,048토큰은 한 번에 생성하는 분량입니다. 길이 제한으로 중단되면 마지막 부분을 이어 씁니다. 반복이나 통신 오류, 연속 8회 한도 초과로 완료하지 못하면 미완성 답변을 저장하지 않고 오류를 표시합니다. 이미 잘려 저장된 과거 답변은 자동으로 바뀌지 않습니다.
+- 설정의 내장 모델 목록에서 6GB GPU용 추천 모델인 Qwen3.5 4B Amadeus Q6를 선택할 수 있습니다. 기존 모델은 유지됩니다. 모델은 별도로 다운로드하며 거절 빈도와 한국어 품질은 작품마다 달라질 수 있습니다.
+- 과거 사건을 물으면 대화 원문과 장면 요약을 함께 검색합니다. 소지품, 약속, 관계, 이동에 관한 최근 문장을 참고하며 첫 사건과 현재 상태를 구분합니다. 짧은 대화에서는 더 많은 기록을 넣고 긴 장면에서는 직전 본문 끝을 남깁니다.
+- ComfyUI에서 SDXL 계열 체크포인트를 사용하는 경우 장면 아래 **부분 보정**에서 손, 관절, 얼굴을 선택하고 이미지에서 위치와 범위를 지정하세요. 설정한 ComfyUI 서버가 원본을 받아 지정한 부위만 다시 그립니다. 보정본은 새 이미지로 저장됩니다. 저사양 모드에서는 프로필을 수동 생성합니다.
+
 ## 주요 기능
 
 - **서재 & Book 프로젝트 관리**: 제목, 장르, 세계관, 등장인물, 일러스트 화풍, 문체를 설정해 여러 Book 프로젝트를 관리합니다.
@@ -38,6 +45,18 @@ pnpm tauri dev
 ### 로컬 프로덕션 빌드
 ```bash
 pnpm tauri build
+```
+
+### 테스트
+
+기본 테스트는 `cargo test --manifest-path src-tauri/Cargo.toml --lib`로 실행합니다. 실제 엔진 테스트는 별도 임시 DB에서 수행합니다.
+
+- `live_story`는 로컬 21488 포트에서 실행 중인 llama-server가 필요합니다. STORY_MODEL에 GGUF 파일명을 지정하고 STORY_TURNS=20으로 설정하면 첫 사건 회상을 검사합니다. 장문은 STORY_TURNS=1, STORY_LONG=1로 검사하고, STORY_FORCE_LENGTH=1을 추가하면 첫 요청에만 128토큰을 적용해 이어쓰기를 검증합니다.
+- `live_scene_and_repair`는 8188 포트에서 실행 중인 ComfyUI와 hassakuSDXLV0_4b.safetensors를 사용합니다. 원본과 보정본을 임시 폴더에 저장하고 얼굴과 손의 보정 범위 밖 픽셀이 모두 같은지 비교합니다.
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_story -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_scene_and_repair -- --ignored --nocapture
 ```
 
 ## 로컬 데이터 저장 구조

@@ -394,34 +394,45 @@ async fn embedded_session(
     Ok((embedded, guard))
 }
 
-/// Background Gemini Director & Memory Keeper when chatting via a local model:
-/// 1) Upgrades suggested choices with creative, non-repetitive Korean hooks from Gemini.
-/// 2) Every 2 assistant turns, distills accumulated plot & relationship state into `books.story_memory`
-///    so the local 8B~9B model never loses long-term memory.
-/// Never blocks the chat response and silently skips on any failure/refusal.
-fn spawn_gemini_support_after_turn(
+/// Fill missing local choices after saving the narrative. External assistance and
+/// external summaries stay opt-in, even when a local model omits its metadata.
+fn spawn_support_after_turn(
     app: AppHandle,
     settings: AppSettings,
     book: Book,
     assistant_message_id: String,
     initial_choices: Vec<String>,
 ) {
-    if !settings.gemini_support_enabled {
+    let local = !settings.gemini_support_enabled;
+    if local
+        && (!initial_choices.is_empty()
+            || resolve_chat_provider(Some(&book), &settings) != "embedded")
+    {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        let messages = {
+        let (messages, data_dir) = {
             let state = app.state::<AppState>();
             let Ok(db) = state.db.lock() else {
                 return;
             };
-            db.list_messages(&book.id).unwrap_or_default()
+            (
+                db.list_messages(&book.id).unwrap_or_default(),
+                db.data_dir.clone(),
+            )
         };
-
-        // 1) Upgrade choices with Gemini Director
-        if let Ok(fresh_choices) =
+        if messages.last().map(|m| &m.id) != Some(&assistant_message_id) {
+            return;
+        }
+        let choices = if local {
+            let Ok((embedded, _guard)) = embedded_session(&data_dir, &settings, false).await else {
+                return;
+            };
+            llm::generate_fresh_choices(&embedded, &book, &messages, &initial_choices).await
+        } else {
             agy::generate_fresh_choices(&settings, &book, &messages, &initial_choices).await
-        {
+        };
+        if let Ok(fresh_choices) = choices {
             if !fresh_choices.is_empty() {
                 let saved_ok = {
                     let state = app.state::<AppState>();
@@ -444,6 +455,9 @@ fn spawn_gemini_support_after_turn(
             }
         }
 
+        if local {
+            return;
+        }
         // 2) Update long-term story memory every 2 assistant turns
         let ai_turns = messages.iter().filter(|m| m.role == "assistant").count();
         if ai_turns >= 2 && (ai_turns % 2 == 0 || book.story_memory.trim().is_empty()) {
@@ -456,6 +470,7 @@ fn spawn_gemini_support_after_turn(
         }
     });
 }
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -876,7 +891,7 @@ async fn start_book_opening(
     };
 
     if provider == "embedded" || provider == "openai_compat" {
-        spawn_gemini_support_after_turn(
+        spawn_support_after_turn(
             app.clone(),
             settings.clone(),
             book.clone(),
@@ -994,7 +1009,7 @@ async fn send_chat_message(
     };
 
     if provider == "embedded" || provider == "openai_compat" {
-        spawn_gemini_support_after_turn(
+        spawn_support_after_turn(
             app.clone(),
             settings.clone(),
             book.clone(),
@@ -1129,6 +1144,9 @@ async fn regenerate_last_turn(
         )?
     };
 
+    if provider == "embedded" || provider == "openai_compat" {
+        spawn_support_after_turn(app.clone(),settings.clone(),book.clone(),assistant_message.id.clone(),assistant_message.choices.clone());
+    }
     Ok(ChatTurnResult {
         user_message: assistant_message.clone(),
         assistant_message,
@@ -1418,6 +1436,58 @@ async fn generate_scene_image(
 }
 
 #[tauri::command]
+async fn repair_scene_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repair: comfyui::DetailRepair,
+) -> Result<LibraryImage, String> {
+    let (img, book, settings, dir) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned")?;
+        let img = db.get_image(&repair.image_id)?;
+        let book = db.get_book(&img.book_id)?;
+        let dir = db.book_images_dir(&book.id)?;
+        (img, book, db.get_settings()?, dir)
+    };
+    let source = PathBuf::from(&img.file_path)
+        .canonicalize()
+        .map_err(|_| "원본 이미지를 찾지 못했어요.")?;
+    if !source.starts_with(
+        dir.canonicalize()
+            .map_err(|_| "작품 폴더를 찾지 못했어요.")?,
+    ) || !matches!(
+        source.extension().and_then(|s| s.to_str()),
+        Some("png" | "jpg" | "jpeg")
+    ) {
+        return Err("이 작품에 저장된 PNG 또는 JPEG 장면만 보정할 수 있어요.".into());
+    }
+    let (id, path) = comfyui::generate_image_via_comfyui_with_options(
+        Some(&app),
+        &settings,
+        &book,
+        img.message_id.as_deref(),
+        &img.prompt,
+        &dir,
+        None,
+        None,
+        Some("선택한 부분을 확대해 다시 그리고 있어요…"),
+        Some((&source, &repair)),
+    )
+    .await?;
+    let db = state.db.lock().map_err(|_| "DB lock poisoned")?;
+    db.insert_image(
+        &id,
+        &book.id,
+        img.message_id.as_deref(),
+        &path.to_string_lossy(),
+        &format!("{} · 부분 보정", img.scene_title),
+        &img.scene_title,
+        &img.prompt,
+        &img.art_style,
+        img.turn_index,
+    )
+}
+
+#[tauri::command]
 fn delete_image(state: State<'_, AppState>, image_id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.delete_image(&image_id)
@@ -1570,7 +1640,7 @@ async fn generate_character_avatar(
             768
         };
         comfyui::generate_image_via_comfyui_with_options(
-            &app,
+            Some(&app),
             &settings,
             &book,
             Some(&format!("char:{}", character.id)),
@@ -1579,6 +1649,7 @@ async fn generate_character_avatar(
             Some(next_seed as u64),
             Some((size, size)),
             Some(&format!("{}의 프로필 이미지를 그리는 중이에요...", character.name)),
+            None,
         )
         .await?
     } else {
@@ -2138,6 +2209,7 @@ pub fn run() {
             regenerate_last_turn,
             list_images,
             generate_scene_image,
+            repair_scene_image,
             delete_image,
             list_characters,
             upsert_character,

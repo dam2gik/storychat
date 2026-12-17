@@ -36,6 +36,7 @@ import {
   type UpsertCharacterInput,
 } from "../types";
 import { toAssetUrl } from "../api";
+import { RepairDialog } from "./RepairDialog";
 import { ThumbImg } from "./ThumbImg";
 import { parseStorySegments, speakerPalette } from "../utils/storyParser";
 import { CharacterSheetDialog } from "./CharacterSheetDialog";
@@ -81,6 +82,7 @@ interface ChatStageProps {
   onRefreshChoices: (messageId: string) => Promise<void>;
   onRegenerateLastTurn: () => Promise<void>;
   onGenerateImageForMessage: (message: Message, customPrompt?: string) => Promise<void>;
+  onRepairImage?: (img: LibraryImage, repair: import("../types").DetailRepair) => Promise<void>;
   onAnimateLibraryImage: (img: LibraryImage) => void;
   onResetChat: () => Promise<void>;
   onToggleAutoImage: (next: boolean) => Promise<void>;
@@ -398,6 +400,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   onRefreshChoices,
   onRegenerateLastTurn,
   onGenerateImageForMessage,
+  onRepairImage,
   onAnimateLibraryImage,
   onResetChat,
   onToggleAutoImage,
@@ -493,8 +496,12 @@ export const ChatStage: React.FC<ChatStageProps> = ({
     await onGenerateImageForMessage(msg, p);
   };
 
+  const [repairImage, setRepairImage] = useState<LibraryImage | null>(null);
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden bg-[#0F0F11]">
+      {repairImage && repairImage.bookId === book.id && onRepairImage && (
+        <RepairDialog image={repairImage} onClose={() => setRepairImage(null)} onApply={onRepairImage} />
+      )}
       {/* Main Story Stage Column */}
       <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden">
         {/* Optional Full-Bleed Scene Background Image */}
@@ -824,6 +831,16 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                                 {img.caption || img.sceneTitle}
                               </span>
                               <div className="flex items-center gap-1.5 shrink-0">
+                                {!isAnimated && onRepairImage && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(imgStatus)}
+                                    className="px-2 py-0.5 rounded bg-teal-400/15 hover:bg-teal-400/25 text-teal-200 disabled:opacity-50"
+                                    onClick={e => { e.stopPropagation(); setRepairImage(img); }}
+                                  >
+                                    부분 보정
+                                  </button>
+                                )}
                                 {!isAnimated && (
                                   <button
                                     type="button"

@@ -1045,6 +1045,101 @@ pub async fn check_comfyui_status(url: &str) -> ComfyUiStatus {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailRepair {
+    pub image_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub target: String,
+}
+
+// Zoom a square with surrounding context, denoise only the selected area and composite
+// the feathered result back onto the original. No third-party ComfyUI nodes are needed.
+fn apply_repair(
+    wf: &mut Value,
+    r: &DetailRepair,
+    uploaded: &str,
+    w: u32,
+    h: u32,
+) -> Result<(), String> {
+    let focus = match r.target.as_str() {
+        "hand" => "anatomically correct hand, five distinct natural fingers, natural wrist",
+        "face" => "natural face, symmetrical eyes, consistent features, detailed expression",
+        "joint" => "natural human anatomy, correct joint alignment, believable limb proportions",
+        _ => return Err("보정 종류를 확인해 주세요.".into()),
+    };
+    if w.min(h) < 64
+        || !(0.0..=1.0).contains(&r.x)
+        || !(0.0..=1.0).contains(&r.y)
+        || !(0.12..=0.5).contains(&r.size)
+    {
+        return Err("보정 범위를 확인해 주세요.".into());
+    }
+    let dim = w.min(h);
+    let size = (r.size * dim as f64).round() as u32;
+    let side = (size * 2).min(dim);
+    let axis = |p: f64, n: u32| {
+        let start = ((p * n as f64).round() as u32)
+            .saturating_sub(size / 2)
+            .min(n - size);
+        let crop = start.saturating_sub((side - size) / 2).min(n - side);
+        (crop, start - crop)
+    };
+    let (cx, x) = axis(r.x, w);
+    let (cy, y) = axis(r.y, h);
+    let feather = (size / 9).max(2);
+    let scale = |v: u32| (v * 640 + side / 2) / side;
+    let node = |name: &str, inputs: Value| json!({"class_type":name,"inputs":inputs});
+    wf["11"] = node("LoadImage", json!({"image":uploaded}));
+    wf["12"] = node(
+        "ImageCrop",
+        json!({"image":["11",0],"x":cx,"y":cy,"width":side,"height":side}),
+    );
+    wf["13"] = node(
+        "ImageScale",
+        json!({"image":["12",0],"upscale_method":"bicubic","width":640,"height":640,"crop":"disabled"}),
+    );
+    wf["14"] = node("VAEEncode", json!({"pixels":["13",0],"vae":["4",2]}));
+    wf["15"] = node("SolidMask", json!({"value":0.0,"width":640,"height":640}));
+    wf["16"] = node(
+        "SolidMask",
+        json!({"value":1.0,"width":scale(size),"height":scale(size)}),
+    );
+    wf["17"] = node(
+        "MaskComposite",
+        json!({"destination":["15",0],"source":["16",0],"x":scale(x),"y":scale(y),"operation":"add"}),
+    );
+    wf["5"] = node(
+        "SetLatentNoiseMask",
+        json!({"samples":["14",0],"mask":["17",0]}),
+    );
+    wf["3"]["inputs"]["denoise"] = json!(if r.target == "face" { 0.38 } else { 0.56 });
+    wf["3"]["inputs"]["steps"] = json!(16);
+    let prompt = wf["6"]["inputs"]["text"].as_str().unwrap_or_default();
+    wf["6"]["inputs"]["text"] = json!(format!("close-up, {focus}, {prompt}"));
+    wf["18"] = node(
+        "ImageScale",
+        json!({"image":["8",0],"upscale_method":"lanczos","width":side,"height":side,"crop":"disabled"}),
+    );
+    wf["19"] = node(
+        "ImageCrop",
+        json!({"image":["18",0],"x":x,"y":y,"width":size,"height":size}),
+    );
+    wf["20"] = node("SolidMask", json!({"value":1.0,"width":size,"height":size}));
+    wf["21"] = node(
+        "FeatherMask",
+        json!({"mask":["20",0],"left":feather,"right":feather,"top":feather,"bottom":feather}),
+    );
+    wf["22"] = node(
+        "ImageCompositeMasked",
+        json!({"destination":["11",0],"source":["19",0],"mask":["21",0],"x":cx+x,"y":cy+y,"resize_source":false}),
+    );
+    wf["9"]["inputs"]["images"] = json!(["22", 0]);
+    Ok(())
+}
+
 pub async fn generate_image_via_comfyui(
     app: &AppHandle,
     settings: &AppSettings,
@@ -1054,7 +1149,7 @@ pub async fn generate_image_via_comfyui(
     dest_images_dir: &Path,
 ) -> Result<(String, PathBuf), String> {
     generate_image_via_comfyui_with_options(
-        app,
+        Some(app),
         settings,
         book,
         message_id,
@@ -1063,12 +1158,13 @@ pub async fn generate_image_via_comfyui(
         None,
         None,
         None,
+        None,
     )
     .await
 }
 
 pub async fn generate_image_via_comfyui_with_options(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     settings: &AppSettings,
     book: &Book,
     message_id: Option<&str>,
@@ -1077,13 +1173,17 @@ pub async fn generate_image_via_comfyui_with_options(
     seed_override: Option<u64>,
     size_override: Option<(i64, i64)>,
     progress_detail: Option<&str>,
+    repair: Option<(&Path, &DetailRepair)>,
 ) -> Result<(String, PathBuf), String> {
     let _device = crate::local_llm::reserve_for_comfyui().await;
-    let base =
-        ensure_local_art_engine_running(app, &settings.comfyui_url, &book.id, message_id).await?;
+    let base = if let Some(handle) = app {
+        ensure_local_art_engine_running(handle, &settings.comfyui_url, &book.id, message_id).await?
+    } else {
+        probe_comfyui_alive(&settings.comfyui_url).await.ok_or("ComfyUI 연결 실패")?
+    };
     let client = comfy_api_client();
 
-    let _ = app.emit(
+    let _ = app.map(|app| app.emit(
         "image-progress",
         ImageProgressPayload {
             book_id: book.id.clone(),
@@ -1093,7 +1193,7 @@ pub async fn generate_image_via_comfyui_with_options(
                 .unwrap_or("장면에 어울리는 이미지를 그리는 중이에요...")
                 .to_string(),
         },
-    );
+    ));
 
     let checkpoint = if let Some(book_model) = book
         .image_model
@@ -1128,6 +1228,8 @@ pub async fn generate_image_via_comfyui_with_options(
     } else {
         settings.comfyui_negative_prompt.trim().to_string()
     };
+
+    let negative_prompt = format!("{negative_prompt}, fused fingers, extra digits, missing fingers, extra limbs, dislocated joints, twisted wrists, malformed hands, distorted face");
 
     let (raw_w, raw_h) = size_override.unwrap_or((settings.comfyui_width, settings.comfyui_height));
     let width = raw_w.clamp(512, 1536);
@@ -1170,9 +1272,12 @@ pub async fn generate_image_via_comfyui_with_options(
             .join(&checkpoint)
             .exists();
 
-    let workflow = if is_diffusion_model {
+    if repair.is_some() && is_diffusion_model {
+        return Err("부분 보정은 SDXL 체크포인트에서 사용할 수 있어요.".into());
+    }
+    let mut workflow = if is_diffusion_model {
         let (clip_name, vae_name) =
-            ensure_krea2_companions(app, &client, &base, &book.id, message_id).await?;
+            ensure_krea2_companions(app.ok_or("Krea 2 준비가 필요해요.")?, &client, &base, &book.id, message_id).await?;
 
         // Krea 2 Turbo excels with natural language, 8 steps (or user's low step count), and CFG 1.0
         let krea_prompt = if book.art_style.trim().is_empty() {
@@ -1364,6 +1469,11 @@ pub async fn generate_image_via_comfyui_with_options(
         wf
     };
 
+    if let Some((source, region)) = repair {
+        let (w,h) = image::image_dimensions(source).map_err(|_|"원본 해상도를 읽지 못했어요.")?;
+        let uploaded = upload_image_to_comfyui(client, &base, source).await?;
+        apply_repair(&mut workflow, region, &uploaded, w, h)?;
+    }
     let client_id = Uuid::new_v4().to_string();
     let queue_resp = client
         .post(format!("{base}/prompt"))
@@ -1391,7 +1501,7 @@ pub async fn generate_image_via_comfyui_with_options(
         .ok_or_else(|| "이미지 생성을 시작하지 못했어요. 다시 시도해 주세요.".to_string())?
         .to_string();
 
-    let _ = app.emit(
+    let _ = app.map(|app| app.emit(
         "image-progress",
         ImageProgressPayload {
             book_id: book.id.clone(),
@@ -1399,7 +1509,7 @@ pub async fn generate_image_via_comfyui_with_options(
             status: "generating".to_string(),
             detail: "장면 일러스트를 정성스럽게 완성하고 있어요...".to_string(),
         },
-    );
+    ));
 
     // Poll /history/{prompt_id} until output image is ready (up to 6 minutes to handle queued jobs safely)
     let mut image_meta: Option<(String, String, String)> = None;
@@ -1423,7 +1533,7 @@ pub async fn generate_image_via_comfyui_with_options(
                             .map(|a| a.len())
                             .unwrap_or(0);
                         if pending_len > 0 {
-                            let _ = app.emit(
+                            let _ = app.map(|app| app.emit(
                                 "image-progress",
                                 ImageProgressPayload {
                                     book_id: book.id.clone(),
@@ -1432,7 +1542,7 @@ pub async fn generate_image_via_comfyui_with_options(
                                     detail: "앞선 그림이 끝나는 대로 순서대로 그리고 있어요..."
                                         .to_string(),
                                 },
-                            );
+                            ));
                         }
                     }
                 }
@@ -1541,7 +1651,7 @@ pub async fn generate_image_via_comfyui_with_options(
     fs::write(&dest_path, &bytes)
         .map_err(|_| "보관함에 이미지를 저장하지 못했어요.".to_string())?;
 
-    let _ = app.emit(
+    let _ = app.map(|app| app.emit(
         "image-progress",
         ImageProgressPayload {
             book_id: book.id.clone(),
@@ -1549,7 +1659,7 @@ pub async fn generate_image_via_comfyui_with_options(
             status: "done".to_string(),
             detail: "이미지가 보관함에 저장되었어요.".to_string(),
         },
-    );
+    ));
 
     Ok((image_id, dest_path))
 }
@@ -2280,4 +2390,144 @@ pub async fn animate_image_via_comfyui(
     );
 
     Ok((new_id, dest_path, width, height))
+}
+
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+
+    #[test]
+    fn repair_clips_to_canvas_and_rejects_invalid_selection() {
+        let mut region = DetailRepair {
+            image_id: "sample".into(),
+            x: 1.,
+            y: 0.,
+            size: 0.25,
+            target: "joint".into(),
+        };
+        let mut wf = json!({});
+        apply_repair(&mut wf, &region, "test.png", 896, 640).unwrap();
+        assert_eq!(wf["22"]["inputs"]["x"], 736);
+        assert_eq!(wf["22"]["inputs"]["y"], 0);
+        assert_eq!(wf["9"]["inputs"]["images"], json!(["22", 0]));
+        region.size = 1.1;
+        assert!(apply_repair(&mut wf, &region, "test.png", 896, 640).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local ComfyUI and Hassaku SDXL"]
+    async fn live_scene_and_repair() {
+        let root = std::env::temp_dir().join(format!("storychat_render_{}", Uuid::new_v4()));
+        let db = crate::Database::init(root.clone()).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.comfyui_url = "http://127.0.0.1:8188".into();
+        settings.comfyui_checkpoint = "hassakuSDXLV0_4b.safetensors".into();
+        settings.comfyui_steps = 16;
+        settings.comfyui_cfg = 6.5;
+        let book=db.create_book(serde_json::from_value(json!({
+            "title":"등대지기","genre":"미스터리","concept":"등대의 편지","artStyle":"watercolor illustration"
+        })).unwrap()).unwrap();
+        let dir = db.book_images_dir(&book.id).unwrap();
+        let prompt="one adult lighthouse keeper in a navy coat and cap, close up portrait centered, smiling face, raising one hand in greeting, distant lighthouse, sunrise, blue ocean";
+        let timer = std::time::Instant::now();
+        let (id, original) = generate_image_via_comfyui_with_options(
+            None,
+            &settings,
+            &book,
+            None,
+            prompt,
+            &dir,
+            Some(42),
+            Some((896, 640)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        println!(
+            "scene_ms={} original={}",
+            timer.elapsed().as_millis(),
+            original.display()
+        );
+        let region = DetailRepair {
+            image_id: id,
+            x: 0.5,
+            y: 0.4,
+            size: 0.4,
+            target: "face".into(),
+        };
+        let timer = std::time::Instant::now();
+        let (_, output) = generate_image_via_comfyui_with_options(
+            None,
+            &settings,
+            &book,
+            None,
+            prompt,
+            &dir,
+            Some(44),
+            None,
+            None,
+            Some((&original, &region)),
+        )
+        .await
+        .unwrap();
+        let before = image::open(original).unwrap().to_rgb8();
+        let after = image::open(&output).unwrap().to_rgb8();
+        assert_eq!(before.dimensions(), (896, 640));
+        assert_eq!(before.dimensions(), after.dimensions());
+        let mut inside = 0;
+        let mut outside = 0;
+        for (x, y, p) in before.enumerate_pixels() {
+            if p != after.get_pixel(x, y) {
+                if (320..576).contains(&x) && (128..384).contains(&y) {
+                    inside += 1
+                } else {
+                    outside += 1
+                }
+            }
+        }
+        println!(
+            "repair_ms={} changed_inside={inside} changed_outside={outside} output={}",
+            timer.elapsed().as_millis(),
+            output.display()
+        );
+        assert!(inside > 0);
+        assert_eq!(outside, 0);
+        let hand = DetailRepair {
+            target: "hand".into(),
+            x: 0.12,
+            y: 0.75,
+            size: 0.4,
+            ..region
+        };
+        let (_, output) = generate_image_via_comfyui_with_options(
+            None,
+            &settings,
+            &book,
+            None,
+            prompt,
+            &dir,
+            Some(45),
+            None,
+            None,
+            Some((&output, &hand)),
+        )
+        .await
+        .unwrap();
+        let fixed = image::open(&output).unwrap().to_rgb8();
+        assert_eq!(fixed.dimensions(), after.dimensions());
+        let count = fixed
+            .enumerate_pixels()
+            .filter(|(x, y, p)| {
+                let changed = after.get_pixel(*x, *y) != *p;
+                if changed {
+                    assert!(*x < 256 && (352..608).contains(y));
+                }
+                changed
+            })
+            .count();
+        assert!(count > 0);
+        println!("hand_pixels={count} output={}", output.display());
+    }
 }

@@ -123,6 +123,8 @@ export const api = {
     invoke<ChatTurnResult>("regenerate_last_turn", { bookId }),
 
   listImages: (bookId: string) => invoke<LibraryImage[]>("list_images", { bookId }),
+  repairSceneImage: (repair: import("./types").DetailRepair) =>
+    invoke<LibraryImage>("repair_scene_image", { repair }),
   generateSceneImage: (params: {
     bookId: string;
     messageId?: string | null;
