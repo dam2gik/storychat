@@ -118,6 +118,8 @@ pub struct LibraryImage {
     pub prompt: String,
     pub art_style: String,
     pub turn_index: i64,
+    #[serde(default)]
+    pub is_favorite: bool,
     pub created_at: String,
 }
 
@@ -506,6 +508,8 @@ pub struct StudioImage {
     pub model_name: String,
     pub width: i64,
     pub height: i64,
+    #[serde(default)]
+    pub is_favorite: bool,
     pub created_at: String,
 }
 
@@ -582,4 +586,27 @@ pub struct AnimateImageResult {
     pub source_type: String,
     pub library_image: Option<LibraryImage>,
     pub studio_image: Option<StudioImage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDiagnostics {
+    pub gpu_name: String,
+    pub vram_used_mb: u64,
+    pub vram_total_mb: u64,
+    pub ram_gb: u64,
+    pub comfyui_installed: bool,
+    pub comfyui_running: bool,
+    pub comfyui_active_url: String,
+    pub comfyui_dir: String,
+    pub comfyui_model_count: usize,
+    pub llm_installed: bool,
+    pub llm_running: bool,
+    pub llm_active_model: String,
+    pub llm_gpu_layers: i32,
+    pub llm_preset: String,
+    pub llm_port: u16,
+    pub llm_model_count: usize,
+    pub agy_available: bool,
+    pub logs: Vec<String>,
 }

@@ -533,10 +533,18 @@ pub async fn start_local_art_engine(url: &str) -> Result<LocalArtEngineStatus, S
             .stderr(Stdio::null());
         configure_cmd(&mut cmd);
 
+        crate::local_llm::push_engine_log(
+            "ComfyUI",
+            format!("독립 엔진 시작: {} ({})", standalone_dir.display(), args.join(" ")),
+        );
         cmd.spawn()
             .map_err(|_| "로컬 화풍 도우미를 시작하지 못했어요.".to_string())?;
     } else if is_comfyui_desktop_ready() {
         if let Some(desktop_exe) = comfyui_desktop_exe() {
+            crate::local_llm::push_engine_log(
+                "ComfyUI",
+                format!("ComfyUI Desktop 실행: {}", desktop_exe.display()),
+            );
             std::process::Command::new(&desktop_exe)
                 .spawn()
                 .map_err(|_| "ComfyUI 데스크톱 앱을 실행하지 못했어요.".to_string())?;
@@ -565,6 +573,7 @@ pub async fn ensure_local_art_engine_running(
     message_id: Option<&str>,
 ) -> Result<String, String> {
     if let Some(active) = probe_comfyui_alive(url).await {
+        crate::local_llm::push_engine_log("ComfyUI", format!("API 연결 완료: {active}"));
         return Ok(active);
     }
 
@@ -593,6 +602,7 @@ pub async fn ensure_local_art_engine_running(
     let _ = app.emit("local-art-engine-status", &st);
 
     if let Some(active) = probe_comfyui_alive(url).await {
+        crate::local_llm::push_engine_log("ComfyUI", format!("API 연결 완료: {active}"));
         return Ok(active);
     }
 

@@ -190,6 +190,14 @@ impl Database {
             "ALTER TABLE book_characters ADD COLUMN is_protagonist INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE images ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE studio_images ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         for column in ["memory_note", "scene_key"] {
             let exists: bool = conn.query_row(
@@ -1154,6 +1162,80 @@ impl Database {
             .map_err(|e| format!("Failed to fetch updated message: {e}"))
     }
 
+    pub fn update_message_content(
+        &self,
+        message_id: &str,
+        content: &str,
+    ) -> Result<Message, String> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err("메시지 내용이 비어 있어요.".to_string());
+        }
+        self.conn
+            .execute(
+                "UPDATE messages SET content = ?1 WHERE id = ?2",
+                params![trimmed, message_id],
+            )
+            .map_err(|e| format!("Failed to update message content: {e}"))?;
+
+        let msg = self
+            .conn
+            .query_row(
+                "SELECT id, book_id, role, content, scene_title, mood, image_prompt, choices_json, turn_index, created_at, memory_note, scene_key
+                 FROM messages WHERE id = ?1",
+                [message_id],
+                |row| {
+                    let cs: String = row.get(7)?;
+                    let parsed: Vec<String> = serde_json::from_str(&cs).unwrap_or_default();
+                    Ok(Message {
+                        id: row.get(0)?,
+                        book_id: row.get(1)?,
+                        role: row.get(2)?,
+                        content: row.get(3)?,
+                        scene_title: row.get(4)?,
+                        mood: row.get(5)?,
+                        image_prompt: row.get(6)?,
+                        choices: parsed,
+                        turn_index: row.get(8)?,
+                        created_at: row.get(9)?,
+                        memory_note: row.get(10)?,
+                        scene_key: row.get(11)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("Failed to fetch updated message: {e}"))?;
+        let _ = self.touch_book(&msg.book_id);
+        Ok(msg)
+    }
+
+    pub fn rewind_chat_to_message(
+        &self,
+        book_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<Message>, String> {
+        let (target_turn, target_created): (i64, String) = self
+            .conn
+            .query_row(
+                "SELECT turn_index, created_at FROM messages WHERE id = ?1 AND book_id = ?2",
+                params![message_id, book_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| "되돌릴 메시지를 찾지 못했어요.".to_string())?;
+
+        self.conn
+            .execute(
+                "DELETE FROM messages
+                 WHERE book_id = ?1
+                   AND (turn_index > ?2 OR (turn_index = ?2 AND created_at > ?3))",
+                params![book_id, target_turn, target_created],
+            )
+            .map_err(|e| format!("Failed to rewind chat: {e}"))?;
+
+        // Reset remote CLI conversation id so next turn re-syncs cleanly with the rewound history
+        let _ = self.set_book_conversation_id(book_id, None);
+        self.list_messages(book_id)
+    }
+
     pub fn delete_message(&self, message_id: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM messages WHERE id = ?1", [message_id])
@@ -1165,7 +1247,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, book_id, message_id, file_path, caption, scene_title, prompt, art_style, turn_index, created_at
+                "SELECT id, book_id, message_id, file_path, caption, scene_title, prompt, art_style, turn_index, COALESCE(is_favorite, 0), created_at
                  FROM images WHERE book_id = ?1
                  ORDER BY created_at DESC",
             )
@@ -1183,7 +1265,8 @@ impl Database {
                     prompt: row.get(6)?,
                     art_style: row.get(7)?,
                     turn_index: row.get(8)?,
-                    created_at: row.get(9)?,
+                    is_favorite: row.get::<_, i64>(9)? != 0,
+                    created_at: row.get(10)?,
                 })
             })
             .map_err(|e| format!("Failed to query images: {e}"))?;
@@ -1211,8 +1294,8 @@ impl Database {
         self.conn
             .execute(
                 "INSERT INTO images (
-                    id, book_id, message_id, file_path, caption, scene_title, prompt, art_style, turn_index, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    id, book_id, message_id, file_path, caption, scene_title, prompt, art_style, turn_index, is_favorite, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
                 params![
                     id,
                     book_id,
@@ -1246,6 +1329,7 @@ impl Database {
             prompt: prompt.to_string(),
             art_style: art_style.to_string(),
             turn_index,
+            is_favorite: false,
             created_at: now,
         })
     }
@@ -1253,7 +1337,7 @@ impl Database {
     pub fn get_image(&self, image_id: &str) -> Result<LibraryImage, String> {
         self.conn
             .query_row(
-                "SELECT id, book_id, message_id, file_path, caption, scene_title, prompt, art_style, turn_index, created_at
+                "SELECT id, book_id, message_id, file_path, caption, scene_title, prompt, art_style, turn_index, COALESCE(is_favorite, 0), created_at
                  FROM images WHERE id = ?1",
                 [image_id],
                 |row| {
@@ -1267,11 +1351,31 @@ impl Database {
                         prompt: row.get(6)?,
                         art_style: row.get(7)?,
                         turn_index: row.get(8)?,
-                        created_at: row.get(9)?,
+                        is_favorite: row.get::<_, i64>(9)? != 0,
+                        created_at: row.get(10)?,
                     })
                 },
             )
             .map_err(|_| "원본 이미지를 찾지 못했어요.".to_string())
+    }
+
+    pub fn toggle_image_favorite(&self, image_id: &str) -> Result<bool, String> {
+        let current: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(is_favorite, 0) FROM images WHERE id = ?1",
+                [image_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "이미지를 찾지 못했어요.".to_string())?;
+        let next = if current == 0 { 1 } else { 0 };
+        self.conn
+            .execute(
+                "UPDATE images SET is_favorite = ?1 WHERE id = ?2",
+                params![next, image_id],
+            )
+            .map_err(|e| format!("즐겨찾기 저장에 실패했어요: {e}"))?;
+        Ok(next != 0)
     }
 
     fn remove_image_and_thumb(&self, file_path: &str) {
@@ -1483,7 +1587,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, created_at
+                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, COALESCE(is_favorite, 0), created_at
                  FROM studio_images
                  ORDER BY created_at DESC",
             )
@@ -1500,7 +1604,8 @@ impl Database {
                     model_name: row.get(5)?,
                     width: row.get(6)?,
                     height: row.get(7)?,
-                    created_at: row.get(8)?,
+                    is_favorite: row.get::<_, i64>(8)? != 0,
+                    created_at: row.get(9)?,
                 })
             })
             .map_err(|e| format!("Failed to query studio_images: {e}"))?;
@@ -1527,8 +1632,8 @@ impl Database {
         self.conn
             .execute(
                 "INSERT INTO studio_images (
-                    id, file_path, prompt, negative_prompt, provider, model_name, width, height, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    id, file_path, prompt, negative_prompt, provider, model_name, width, height, is_favorite, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
                 params![
                     id,
                     file_path,
@@ -1552,6 +1657,7 @@ impl Database {
             model_name: model_name.to_string(),
             width,
             height,
+            is_favorite: false,
             created_at: now,
         })
     }
@@ -1559,7 +1665,7 @@ impl Database {
     pub fn get_studio_image(&self, image_id: &str) -> Result<StudioImage, String> {
         self.conn
             .query_row(
-                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, created_at
+                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, COALESCE(is_favorite, 0), created_at
                  FROM studio_images WHERE id = ?1",
                 [image_id],
                 |row| {
@@ -1572,11 +1678,31 @@ impl Database {
                         model_name: row.get(5)?,
                         width: row.get(6)?,
                         height: row.get(7)?,
-                        created_at: row.get(8)?,
+                        is_favorite: row.get::<_, i64>(8)? != 0,
+                        created_at: row.get(9)?,
                     })
                 },
             )
             .map_err(|_| "원본 스튜디오 이미지를 찾지 못했어요.".to_string())
+    }
+
+    pub fn toggle_studio_image_favorite(&self, image_id: &str) -> Result<bool, String> {
+        let current: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(is_favorite, 0) FROM studio_images WHERE id = ?1",
+                [image_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "스튜디오 이미지를 찾지 못했어요.".to_string())?;
+        let next = if current == 0 { 1 } else { 0 };
+        self.conn
+            .execute(
+                "UPDATE studio_images SET is_favorite = ?1 WHERE id = ?2",
+                params![next, image_id],
+            )
+            .map_err(|e| format!("즐겨찾기 저장에 실패했어요: {e}"))?;
+        Ok(next != 0)
     }
 
     pub fn delete_studio_image(&self, image_id: &str) -> Result<(), String> {
@@ -2311,6 +2437,66 @@ mod tests {
         assert_eq!(db.delete_all_studio_images().unwrap(), 1);
         assert!(!s2.exists());
         assert!(db.list_studio_images().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_edit_rewind_and_image_favorites_work() {
+        let dir = std::env::temp_dir().join(format!("storychat_edit_rewind_{}", Uuid::new_v4()));
+        let db = Database::init(dir.clone()).expect("init db");
+
+        let book = db
+            .create_book(CreateBookInput {
+                title: "분기 테스트".to_string(),
+                subtitle: None,
+                genre: "판타지".to_string(),
+                concept: "테스트".to_string(),
+                characters: None,
+                art_style: "".to_string(),
+                narrator_tone: None,
+                auto_image: Some(true),
+                is_adult: Some(true),
+                adult_intensity: Some("explicit".to_string()),
+                player_gender: None,
+                player_name: None,
+                player_persona: None,
+                image_provider: None,
+                image_model: None,
+                lora_name: None,
+                lora_strength: None,
+                chat_provider: None,
+                chat_model: None,
+                agy_model: None,
+            })
+            .expect("create book");
+
+        let m1 = db
+            .insert_message(&book.id, "assistant", "첫 장면", None, None, None, &[], 1, None)
+            .unwrap();
+        let m2 = db
+            .insert_message(&book.id, "user", "안녕", None, None, None, &[], 2, None)
+            .unwrap();
+        let _m3 = db
+            .insert_message(&book.id, "assistant", "둘째 장면", None, None, None, &[], 3, None)
+            .unwrap();
+
+        let edited = db.update_message_content(&m2.id, "반가워요").unwrap();
+        assert_eq!(edited.content, "반가워요");
+
+        let rewound = db.rewind_chat_to_message(&book.id, &m1.id).unwrap();
+        assert_eq!(rewound.len(), 1);
+        assert_eq!(rewound[0].id, m1.id);
+
+        let img_dir = db.book_images_dir(&book.id).unwrap();
+        let p = img_dir.join("fav.png");
+        fs::write(&p, b"png").unwrap();
+        db.insert_image("fav1", &book.id, None, &p.to_string_lossy(), "c", "s", "p", "", 1)
+            .unwrap();
+        assert!(db.toggle_image_favorite("fav1").unwrap());
+        assert!(db.get_image("fav1").unwrap().is_favorite);
+        assert!(!db.toggle_image_favorite("fav1").unwrap());
+        assert!(!db.get_image("fav1").unwrap().is_favorite);
 
         let _ = fs::remove_dir_all(&dir);
     }

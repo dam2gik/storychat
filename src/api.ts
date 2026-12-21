@@ -12,6 +12,7 @@ import type {
   ComfyUiStatus,
   CreateBookInput,
   EmbeddedPromptEngineStatus,
+  EngineDiagnostics,
   EngineInstallProgressPayload,
   ExportImagesResult,
   ExportResult,
@@ -54,6 +55,7 @@ export const api = {
   startLocalArtEngine: () => invoke<LocalArtEngineStatus>("start_local_art_engine"),
   installLocalArtEngine: () => invoke<LocalArtEngineStatus>("install_local_art_engine"),
   getHardwareProfile: () => invoke<HardwareProfile>("get_hardware_profile"),
+  getEngineDiagnostics: () => invoke<EngineDiagnostics>("get_engine_diagnostics"),
   getEmbeddedPromptEngineStatus: () =>
     invoke<EmbeddedPromptEngineStatus>("get_embedded_prompt_engine_status"),
   installEmbeddedPromptEngine: () =>
@@ -108,6 +110,8 @@ export const api = {
   getBook: (bookId: string) => invoke<Book>("get_book", { bookId }),
   createBook: (input: CreateBookInput) => invoke<Book>("create_book", { input }),
   updateBook: (input: UpdateBookInput) => invoke<Book>("update_book", { input }),
+  updateBookStoryMemory: (bookId: string, memory: string) =>
+    invoke<Book>("update_book_story_memory", { bookId, memory }),
   deleteBook: (bookId: string) => invoke<void>("delete_book", { bookId }),
   setBookCover: (bookId: string, imageId: string) =>
     invoke<Book>("set_book_cover", { bookId, imageId }),
@@ -122,6 +126,10 @@ export const api = {
     invoke<Message>("refresh_choices", { bookId, messageId }),
   regenerateLastTurn: (bookId: string) =>
     invoke<ChatTurnResult>("regenerate_last_turn", { bookId }),
+  updateMessageContent: (messageId: string, content: string) =>
+    invoke<Message>("update_message_content", { messageId, content }),
+  rewindChatToMessage: (bookId: string, messageId: string) =>
+    invoke<Message[]>("rewind_chat_to_message", { bookId, messageId }),
 
   listImages: (bookId: string) => invoke<LibraryImage[]>("list_images", { bookId }),
   repairSceneImage: (repair: import("./types").DetailRepair) =>
@@ -146,6 +154,8 @@ export const api = {
       useCustomPrompt: params.useCustomPrompt ?? false,
       automatic: params.automatic ?? false,
     }),
+  toggleImageFavorite: (imageId: string) =>
+    invoke<boolean>("toggle_image_favorite", { imageId }),
   deleteImage: (imageId: string) => invoke<void>("delete_image", { imageId }),
   deleteImages: (imageIds: string[]) =>
     invoke<number>("delete_images", { imageIds }),
@@ -176,6 +186,20 @@ export const api = {
   listStudioImages: () => invoke<StudioImage[]>("list_studio_images"),
   generateStudioImage: (input: GenerateStudioImageInput) =>
     invoke<StudioImage>("generate_studio_image", { input }),
+  toggleStudioImageFavorite: (imageId: string) =>
+    invoke<boolean>("toggle_studio_image_favorite", { imageId }),
+  sendStudioImageToBook: (
+    studioImageId: string,
+    bookId: string,
+    target: "library" | "cover" | "character",
+    characterId?: string
+  ) =>
+    invoke<string>("send_studio_image_to_book", {
+      studioImageId,
+      bookId,
+      target,
+      characterId: characterId || null,
+    }),
   deleteStudioImage: (imageId: string) =>
     invoke<void>("delete_studio_image", { imageId }),
   deleteStudioImages: (imageIds: string[]) =>

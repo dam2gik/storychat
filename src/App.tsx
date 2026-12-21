@@ -42,6 +42,7 @@ const WorkStudio = lazy(() =>
   import("./components/WorkStudio").then((m) => ({ default: m.WorkStudio }))
 );
 import type {
+  AdultIntensity,
   AgyStatus,
   AnimateImageInput,
   AppSettings,
@@ -1176,6 +1177,46 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleUpdateMessageContent = async (messageId: string, content: string) => {
+    if (!selectedBook) return;
+    try {
+      const updated = await api.updateMessageContent(messageId, content);
+      setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleRewindToMessage = async (messageId: string) => {
+    if (!selectedBook || isStreamingChat) return;
+    stopAutoPlay();
+    const ok = await askConfirm({
+      title: "이 장면으로 되감기",
+      description:
+        "선택한 장면 이후의 대화를 모두 지우고 여기부터 다시 이어갈까요? (보관함 이미지는 유지돼요)",
+      confirmLabel: "되감기",
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      const remaining = await api.rewindChatToMessage(selectedBook.id, messageId);
+      setMessages(remaining);
+      await refreshBooks();
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleUpdateStoryMemory = async (memory: string) => {
+    if (!selectedBook) return;
+    try {
+      const updated = await api.updateBookStoryMemory(selectedBook.id, memory);
+      setBooks((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   const handleGenerateStandaloneImage = async (sceneTitle: string, prompt: string) => {
     if (!selectedBook) return;
     setIsGeneratingStandaloneImg(true);
@@ -1225,6 +1266,20 @@ export const App: React.FC = () => {
     try {
       await api.setBookCover(selectedBook.id, imageId);
       await refreshBooks();
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleToggleImageFavorite = async (imageId: string) => {
+    try {
+      const nextFav = await api.toggleImageFavorite(imageId);
+      setImages((prev) =>
+        prev.map((img) => (img.id === imageId ? { ...img, isFavorite: nextFav } : img))
+      );
+      setPreviewImage((prev) =>
+        prev && prev.id === imageId ? { ...prev, isFavorite: nextFav } : prev
+      );
     } catch (e) {
       reportError(e);
     }
@@ -1326,6 +1381,36 @@ export const App: React.FC = () => {
     } finally {
       setIsGeneratingStudioImg(false);
       setStudioImgProgress("");
+    }
+  };
+
+  const handleToggleStudioImageFavorite = async (imageId: string) => {
+    try {
+      const nextFav = await api.toggleStudioImageFavorite(imageId);
+      setStudioImages((prev) =>
+        prev.map((img) => (img.id === imageId ? { ...img, isFavorite: nextFav } : img))
+      );
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleSendStudioImageToBook = async (
+    studioImageId: string,
+    bookId: string,
+    target: "library" | "cover" | "character",
+    characterId?: string
+  ): Promise<string | null> => {
+    try {
+      const msg = await api.sendStudioImageToBook(studioImageId, bookId, target, characterId);
+      await refreshBooks();
+      if (selectedBookIdRef.current === bookId) {
+        await refreshBookData(bookId);
+      }
+      return msg;
+    } catch (e) {
+      reportError(e);
+      return null;
     }
   };
 
@@ -1680,14 +1765,17 @@ export const App: React.FC = () => {
             <Suspense fallback={<div className="flex-1 bg-[#0F0F11]" />}>
               <ImageStudio
                 settings={settings}
-              images={studioImages}
-              isGenerating={isGeneratingStudioImg}
-              progressText={studioImgProgress}
-              blurMedia={blurMedia}
-              onToggleBlurMedia={handleToggleBlurMedia}
-              onGenerate={handleGenerateStudioImage}
-              onAnimateImage={handleOpenAnimateStudio}
-              onDelete={handleDeleteStudioImage}
+                books={books}
+                images={studioImages}
+                isGenerating={isGeneratingStudioImg}
+                progressText={studioImgProgress}
+                blurMedia={blurMedia}
+                onToggleBlurMedia={handleToggleBlurMedia}
+                onGenerate={handleGenerateStudioImage}
+                onAnimateImage={handleOpenAnimateStudio}
+                onToggleFavorite={handleToggleStudioImageFavorite}
+                onSendToBook={handleSendStudioImageToBook}
+                onDelete={handleDeleteStudioImage}
               onDeleteSelected={handleDeleteStudioImages}
               onDeleteAll={handleDeleteAllStudioImages}
               onExportSelected={handleExportStudioImages}
@@ -1727,6 +1815,9 @@ export const App: React.FC = () => {
                   onChangeAutoPlayMode={setAutoPlayMode}
                   onRefreshChoices={handleRefreshChoices}
                   onRegenerateLastTurn={handleRegenerateLastTurn}
+                  onUpdateMessageContent={handleUpdateMessageContent}
+                  onRewindToMessage={handleRewindToMessage}
+                  onUpdateStoryMemory={handleUpdateStoryMemory}
                   onGenerateImageForMessage={(msg, customPrompt) =>
                     triggerImageGeneration(
                       selectedBook.id,
@@ -1765,6 +1856,9 @@ export const App: React.FC = () => {
                   onToggleIsAdult={async (next) =>
                     handleUpdateBook({ id: selectedBook.id, isAdult: next })
                   }
+                  onChangeAdultIntensity={async (next: AdultIntensity) =>
+                    handleUpdateBook({ id: selectedBook.id, adultIntensity: next })
+                  }
                   onEditBook={() => {
                     setEditingBook(selectedBook);
                     setBookModalOpen(true);
@@ -1802,6 +1896,7 @@ export const App: React.FC = () => {
                       setActiveTab("chat");
                     }}
                     onAnimateImage={handleOpenAnimateLibrary}
+                    onToggleFavorite={handleToggleImageFavorite}
                     onDeleteImage={handleDeleteImage}
                     onDeleteImages={handleDeleteImages}
                     onDeleteAllImages={handleDeleteAllBookImages}

@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from "react";
 import {
+  Activity,
   ArrowDownCircle,
   Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FileDown,
@@ -39,6 +41,7 @@ import {
   type AppSettings,
   type CharacterGender,
   type EmbeddedPromptEngineStatus,
+  type EngineDiagnostics,
   type HardwareProfile,
   type LlmStatus,
   type PerformancePreset,
@@ -152,6 +155,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [embeddedStatus, setEmbeddedStatus] = useState<EmbeddedPromptEngineStatus | null>(null);
   const [hwProfile, setHwProfile] = useState<HardwareProfile | null>(null);
+  const [diagnostics, setDiagnostics] = useState<EngineDiagnostics | null>(null);
+  const [loadingDiag, setLoadingDiag] = useState(false);
+  const [copiedDiag, setCopiedDiag] = useState(false);
   const [performancePreset, setPerformancePreset] = useState<PerformancePreset>("auto");
   const [embeddedChatModel, setEmbeddedChatModel] = useState("");
   const [embeddedLlmGpu, setEmbeddedLlmGpu] = useState(true);
@@ -221,6 +227,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       void api
         .getHardwareProfile()
         .then(setHwProfile)
+        .catch(() => {});
+      void api
+        .getEngineDiagnostics()
+        .then(setDiagnostics)
         .catch(() => {});
       setLlmStatus(null);
       setImagePromptProvider(
@@ -680,7 +690,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
                       <span>StoryChat 버전</span>
                       <Badge variant="default">
-                        v{updateInfo?.currentVersion || "0.5.3"}
+                        v{updateInfo?.currentVersion || "0.6.0"}
                       </Badge>
                     </div>
                     <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
@@ -871,6 +881,182 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       {settingsIoNote.text}
                     </div>
+                  )}
+                </div>
+
+                {/* Live Engine Diagnostics & Logs */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-zinc-100">
+                      <Activity className="w-3.5 h-3.5 text-emerald-300" />
+                      <span>로컬 엔진 상태 진단 · 실시간 로그</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="secondary"
+                        disabled={loadingDiag}
+                        onClick={async () => {
+                          setLoadingDiag(true);
+                          try {
+                            const d = await api.getEngineDiagnostics();
+                            setDiagnostics(d);
+                          } finally {
+                            setLoadingDiag(false);
+                          }
+                        }}
+                        className="h-7 px-2.5"
+                      >
+                        <RefreshCw className={cn("w-3 h-3", loadingDiag && "animate-spin")} />
+                        <span>새로고침</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!diagnostics}
+                        onClick={() => {
+                          if (!diagnostics) return;
+                          const text = [
+                            `GPU: ${diagnostics.gpuName} (VRAM ${diagnostics.vramUsedMb}/${diagnostics.vramTotalMb} MB, RAM ${diagnostics.ramGb} GB)`,
+                            `ComfyUI: installed=${diagnostics.comfyuiInstalled} running=${diagnostics.comfyuiRunning} url=${diagnostics.comfyuiActiveUrl} dir=${diagnostics.comfyuiDir} models=${diagnostics.comfyuiModelCount}`,
+                            `Embedded LLM: installed=${diagnostics.llmInstalled} running=${diagnostics.llmRunning} model=${diagnostics.llmActiveModel} ngl=${diagnostics.llmGpuLayers} preset=${diagnostics.llmPreset} port=${diagnostics.llmPort}`,
+                            `agy CLI: available=${diagnostics.agyAvailable}`,
+                            "--- Logs ---",
+                            ...(diagnostics.logs.length > 0 ? diagnostics.logs : ["(로그 없음)"]),
+                          ].join("\n");
+                          void navigator.clipboard?.writeText(text);
+                          setCopiedDiag(true);
+                          window.setTimeout(() => setCopiedDiag(false), 1800);
+                        }}
+                        className="h-7 px-2.5"
+                      >
+                        {copiedDiag ? (
+                          <Check className="w-3 h-3 text-emerald-300" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedDiag ? "복사됨" : "진단 복사"}</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  {diagnostics ? (
+                    <div className="space-y-2.5 text-[11.5px]">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="p-2.5 rounded-lg bg-[#17171B] border border-white/[0.06] space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-zinc-400">그래픽카드 / VRAM</span>
+                            <span className="text-zinc-200 font-medium truncate">
+                              {diagnostics.gpuName}
+                            </span>
+                          </div>
+                          {diagnostics.vramTotalMb > 0 ? (
+                            <div className="space-y-1">
+                              <div className="flex justify-between text-[10.5px] text-zinc-400">
+                                <span>
+                                  사용 중 {(diagnostics.vramUsedMb / 1024).toFixed(2)} GB /{" "}
+                                  {(diagnostics.vramTotalMb / 1024).toFixed(1)} GB
+                                </span>
+                                <span>RAM {diagnostics.ramGb} GB</span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                <div
+                                  className="h-full bg-emerald-400 transition-all"
+                                  style={{
+                                    width: `${Math.min(
+                                      100,
+                                      Math.round(
+                                        (diagnostics.vramUsedMb / diagnostics.vramTotalMb) * 100
+                                      )
+                                    )}%`,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-[10.5px] text-zinc-500">
+                              시스템 RAM {diagnostics.ramGb} GB
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="p-2.5 rounded-lg bg-[#17171B] border border-white/[0.06] space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-zinc-400">화풍 엔진 (ComfyUI)</span>
+                            <Badge
+                              variant="outline"
+                              className={cn(
+                                "text-[10px] px-1.5 py-0",
+                                diagnostics.comfyuiRunning
+                                  ? "border-emerald-400/40 text-emerald-300 bg-emerald-500/10"
+                                  : diagnostics.comfyuiInstalled
+                                  ? "border-amber-400/40 text-amber-200 bg-amber-500/10"
+                                  : "border-white/15 text-zinc-400"
+                              )}
+                            >
+                              {diagnostics.comfyuiRunning
+                                ? "실행 중"
+                                : diagnostics.comfyuiInstalled
+                                ? "대기"
+                                : "미설치"}
+                            </Badge>
+                          </div>
+                          <div className="text-[10.5px] text-zinc-400 truncate">
+                            주소: {diagnostics.comfyuiActiveUrl} · 화풍 {diagnostics.comfyuiModelCount}개
+                          </div>
+                          <div className="text-[10px] text-zinc-500 truncate" title={diagnostics.comfyuiDir}>
+                            경로: {diagnostics.comfyuiDir}
+                          </div>
+                        </div>
+
+                        <div className="p-2.5 rounded-lg bg-[#17171B] border border-white/[0.06] space-y-1 sm:col-span-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-zinc-400">내장 로컬 대화 모델 (포트 {diagnostics.llmPort})</span>
+                            <div className="flex items-center gap-1.5">
+                              <Badge
+                                variant="outline"
+                                className={cn(
+                                  "text-[10px] px-1.5 py-0",
+                                  diagnostics.llmRunning
+                                    ? "border-emerald-400/40 text-emerald-300 bg-emerald-500/10"
+                                    : diagnostics.llmInstalled
+                                    ? "border-amber-400/40 text-amber-200 bg-amber-500/10"
+                                    : "border-white/15 text-zinc-400"
+                                )}
+                              >
+                                {diagnostics.llmRunning
+                                  ? "실행 중"
+                                  : diagnostics.llmInstalled
+                                  ? "대기"
+                                  : "미설치"}
+                              </Badge>
+                              <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-white/15 text-zinc-300">
+                                agy CLI: {diagnostics.agyAvailable ? "연결됨" : "미설치"}
+                              </Badge>
+                            </div>
+                          </div>
+                          <div className="text-[10.5px] text-zinc-400 truncate">
+                            모델: {diagnostics.llmActiveModel || "없음"} · 프리셋: {diagnostics.llmPreset} · GPU 레이어: {diagnostics.llmGpuLayers} · 설치됨 {diagnostics.llmModelCount}개
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg bg-black/45 border border-white/[0.07] p-2.5 max-h-32 overflow-y-auto font-mono text-[10.5px] text-zinc-400 space-y-0.5">
+                        {diagnostics.logs.length === 0 ? (
+                          <div className="text-zinc-600">아직 기록된 엔진 이벤트 로그가 없어요.</div>
+                        ) : (
+                          diagnostics.logs.slice().reverse().map((line, i) => (
+                            <div key={i} className="leading-snug break-all">
+                              {line}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-[11.5px] text-zinc-500">엔진 진단 정보를 불러오는 중이에요...</div>
                   )}
                 </div>
               </TabsContent>

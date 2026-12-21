@@ -4,9 +4,12 @@ import remarkGfm from "remark-gfm";
 import {
   ArrowUp,
   BookOpen,
+  Brain,
+  Check,
   Compass,
   EyeOff,
   Film,
+  History,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
@@ -28,7 +31,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  ADULT_INTENSITY_OPTIONS,
   isAnimatedImagePath,
+  type AdultIntensity,
   type Book,
   type CharacterProfile,
   type LibraryImage,
@@ -81,12 +86,16 @@ interface ChatStageProps {
   onChangeAutoPlayMode: (mode: "choices" | "continue") => void;
   onRefreshChoices: (messageId: string) => Promise<void>;
   onRegenerateLastTurn: () => Promise<void>;
+  onUpdateMessageContent: (messageId: string, content: string) => Promise<void>;
+  onRewindToMessage: (messageId: string) => Promise<void>;
+  onUpdateStoryMemory: (memory: string) => Promise<void>;
   onGenerateImageForMessage: (message: Message, customPrompt?: string) => Promise<void>;
   onRepairImage?: (img: LibraryImage, repair: import("../types").DetailRepair) => Promise<void>;
   onAnimateLibraryImage: (img: LibraryImage) => void;
   onResetChat: () => Promise<void>;
   onToggleAutoImage: (next: boolean) => Promise<void>;
   onToggleIsAdult: (next: boolean) => Promise<void>;
+  onChangeAdultIntensity: (next: AdultIntensity) => Promise<void>;
   onEditBook: () => void;
   onSelectImagePreview: (img: LibraryImage) => void;
   onGoToStudio: () => void;
@@ -407,12 +416,16 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   onChangeAutoPlayMode,
   onRefreshChoices,
   onRegenerateLastTurn,
+  onUpdateMessageContent,
+  onRewindToMessage,
+  onUpdateStoryMemory,
   onGenerateImageForMessage,
   onRepairImage,
   onAnimateLibraryImage,
   onResetChat,
   onToggleAutoImage,
   onToggleIsAdult,
+  onChangeAdultIntensity,
   onEditBook,
   onSelectImagePreview,
   onGoToStudio,
@@ -425,7 +438,46 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   const [showInfoPanel, setShowInfoPanel] = useState(true);
   const [promptEditMsgId, setPromptEditMsgId] = useState<string | null>(null);
   const [customPromptDraft, setCustomPromptDraft] = useState("");
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgDraft, setEditingMsgDraft] = useState("");
+  const [savingMsgEdit, setSavingMsgEdit] = useState(false);
+  const [memoryDraft, setMemoryDraft] = useState(book.storyMemory || "");
+  const [savingMemory, setSavingMemory] = useState(false);
+  const [memorySavedFlash, setMemorySavedFlash] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+
+  useEffect(() => {
+    setMemoryDraft(book.storyMemory || "");
+  }, [book.id, book.storyMemory]);
+
+  useEffect(() => {
+    setEditingMsgId(null);
+    setEditingMsgDraft("");
+  }, [book.id]);
+
+  const handleSaveMsgEdit = async (msgId: string) => {
+    if (!editingMsgDraft.trim() || savingMsgEdit) return;
+    setSavingMsgEdit(true);
+    try {
+      await onUpdateMessageContent(msgId, editingMsgDraft.trim());
+      setEditingMsgId(null);
+      setEditingMsgDraft("");
+    } finally {
+      setSavingMsgEdit(false);
+    }
+  };
+
+  const handleSaveMemory = async () => {
+    if (savingMemory) return;
+    setSavingMemory(true);
+    try {
+      await onUpdateStoryMemory(memoryDraft);
+      setMemorySavedFlash(true);
+      window.setTimeout(() => setMemorySavedFlash(false), 1800);
+    } finally {
+      setSavingMemory(false);
+    }
+  };
   const [activeCharId, setActiveCharId] = useState<string | null>(null);
   const [newCharInitialName, setNewCharInitialName] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -663,27 +715,86 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 const protag = characters.find((c) => c.isProtagonist) || null;
                 const protagAvatarUrl = toAssetUrl(protag?.avatarImagePath);
                 const protagGenerating = protag ? Boolean(generatingCharIds[protag.id]) : false;
+                const isEditingThisUser = editingMsgId === msg.id;
+                const isLastMsg = messages[messages.length - 1]?.id === msg.id;
                 return (
-                  <div key={msg.id} className="chat-scene-item flex items-start justify-end gap-2.5">
-                    <div className="flex flex-col items-end min-w-0 max-w-[78%]">
-                      <span
-                        className={cn(
-                          "text-[10px] mb-1 mr-1",
-                          hasActiveBg ? "text-zinc-200 drop-shadow" : "text-zinc-500"
+                  <div key={msg.id} className="group/umsg chat-scene-item flex items-start justify-end gap-2.5">
+                    <div className="flex flex-col items-end min-w-0 max-w-[78%] w-full">
+                      <div className="flex items-center gap-1.5 mb-1 mr-1">
+                        {!isStreamingChat && !isEditingThisUser && (
+                          <div className="opacity-0 group-hover/umsg:opacity-100 transition flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsgId(msg.id);
+                                setEditingMsgDraft(msg.content);
+                              }}
+                              title="내 대사/행동 수정"
+                              className="p-1 rounded hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            {!isLastMsg && (
+                              <button
+                                type="button"
+                                onClick={() => void onRewindToMessage(msg.id)}
+                                title="이 시점으로 되감기"
+                                className="p-1 rounded hover:bg-rose-500/15 text-zinc-400 hover:text-rose-300 cursor-pointer"
+                              >
+                                <History className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
                         )}
-                      >
-                        {protag?.name || "나"}
-                      </span>
-                      <div
-                        className={cn(
-                          "px-4 py-2.5 rounded-2xl rounded-tr-[4px] border text-[13.5px] leading-relaxed whitespace-pre-wrap shadow-md",
-                          hasActiveBg
-                            ? "bg-black/80 border-amber-400/35 text-amber-50"
-                            : "bg-[#2B2620] border-amber-400/20 text-[#F7F1E8]"
-                        )}
-                      >
-                        {msg.content}
+                        <span
+                          className={cn(
+                            "text-[10px]",
+                            hasActiveBg ? "text-zinc-200 drop-shadow" : "text-zinc-500"
+                          )}
+                        >
+                          {protag?.name || "나"}
+                        </span>
                       </div>
+                      {isEditingThisUser ? (
+                        <div className="w-full p-2.5 rounded-2xl bg-[#18181D] border border-amber-400/40 space-y-2 shadow-lg">
+                          <Textarea
+                            rows={3}
+                            value={editingMsgDraft}
+                            onChange={(e) => setEditingMsgDraft(e.target.value)}
+                            className="text-[13px] bg-black/35"
+                          />
+                          <div className="flex justify-end gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => {
+                                setEditingMsgId(null);
+                                setEditingMsgDraft("");
+                              }}
+                            >
+                              취소
+                            </Button>
+                            <Button
+                              size="xs"
+                              disabled={savingMsgEdit || !editingMsgDraft.trim()}
+                              onClick={() => void handleSaveMsgEdit(msg.id)}
+                            >
+                              {savingMsgEdit ? "저장 중..." : "저장"}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          className={cn(
+                            "px-4 py-2.5 rounded-2xl rounded-tr-[4px] border text-[13.5px] leading-relaxed whitespace-pre-wrap shadow-md",
+                            hasActiveBg
+                              ? "bg-black/80 border-amber-400/35 text-amber-50"
+                              : "bg-[#2B2620] border-amber-400/20 text-[#F7F1E8]"
+                          )}
+                        >
+                          {msg.content}
+                        </div>
+                      )}
                     </div>
                     {protag && (
                       <button
@@ -756,14 +867,49 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                       </div>
                     </div>
 
-                    <StorySceneContent
-                      content={msg.content}
-                      playerName={book.playerName}
-                      overBackground={hasActiveBg}
-                      characters={characters}
-                      generatingCharIds={generatingCharIds}
-                      onClickSpeakerAvatar={openCharacterSheet}
-                    />
+                    {editingMsgId === msg.id ? (
+                      <div className="p-3 rounded-xl bg-[#16161B] border border-amber-400/40 space-y-2">
+                        <Textarea
+                          rows={7}
+                          value={editingMsgDraft}
+                          onChange={(e) => setEditingMsgDraft(e.target.value)}
+                          className="text-[13px] leading-relaxed bg-black/35"
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] text-zinc-500">
+                            수정된 내용은 다음 턴의 이야기 전개에도 그대로 반영돼요.
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => {
+                                setEditingMsgId(null);
+                                setEditingMsgDraft("");
+                              }}
+                            >
+                              취소
+                            </Button>
+                            <Button
+                              size="xs"
+                              disabled={savingMsgEdit || !editingMsgDraft.trim()}
+                              onClick={() => void handleSaveMsgEdit(msg.id)}
+                            >
+                              {savingMsgEdit ? "저장 중..." : "수정 저장"}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <StorySceneContent
+                        content={msg.content}
+                        playerName={book.playerName}
+                        overBackground={hasActiveBg}
+                        characters={characters}
+                        generatingCharIds={generatingCharIds}
+                        onClickSpeakerAvatar={openCharacterSheet}
+                      />
+                    )}
 
                     {/* Action Toolbar below the story text */}
                     <div
@@ -790,6 +936,32 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                       >
                         설명 수정
                       </Button>
+                      {!isStreamingChat && editingMsgId !== msg.id && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => {
+                            setEditingMsgId(msg.id);
+                            setEditingMsgDraft(msg.content);
+                          }}
+                          title="이 장면의 서술/대사 직접 수정"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>내용 편집</span>
+                        </Button>
+                      )}
+                      {!isLatest && !isStreamingChat && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void onRewindToMessage(msg.id)}
+                          title="이 장면 이후의 대화를 지우고 여기부터 다시 진행"
+                          className="text-zinc-400 hover:text-rose-300"
+                        >
+                          <History className="w-3 h-3" />
+                          <span>여기서 되감기</span>
+                        </Button>
+                      )}
                       {isLatest && !isStreamingChat && (
                         <Button
                           size="xs"
@@ -1321,6 +1493,51 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 </AccordionContent>
               </AccordionItem>
 
+              <AccordionItem value="memory">
+                <AccordionTrigger>
+                  <Brain className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  <span>기억 노트</span>
+                  {book.storyMemory.trim() && (
+                    <Badge variant="secondary" className="ml-auto mr-1 text-[9.5px]">
+                      기록됨
+                    </Badge>
+                  )}
+                </AccordionTrigger>
+                <AccordionContent>
+                  <div className="pt-2 space-y-2">
+                    <p className="text-[10.5px] text-zinc-500 leading-relaxed">
+                      AI가 대화가 길어져도 잊지 않고 기억하는 핵심 줄거리·관계 메모예요. 직접 고쳐 고정할 수 있어요.
+                    </p>
+                    <Textarea
+                      rows={4}
+                      value={memoryDraft}
+                      onChange={(e) => setMemoryDraft(e.target.value)}
+                      placeholder="예: 강채연과 카페에서 비밀 약속을 함. 주인공에게 호감이 커진 상태."
+                      className="text-[11.5px] leading-relaxed bg-[#101012]"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] text-emerald-300">
+                        {memorySavedFlash ? "✓ 저장됨" : ""}
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={savingMemory || memoryDraft.trim() === (book.storyMemory || "").trim()}
+                        onClick={() => void handleSaveMemory()}
+                        className="h-6.5 px-2.5 text-[11px]"
+                      >
+                        {savingMemory ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Check className="w-3 h-3 text-emerald-300" />
+                        )}
+                        <span>기억 저장</span>
+                      </Button>
+                    </div>
+                  </div>
+                </AccordionContent>
+              </AccordionItem>
+
               {(book.narratorTone || book.artStyle) && (
                 <AccordionItem value="style">
                   <AccordionTrigger>
@@ -1454,33 +1671,61 @@ export const ChatStage: React.FC<ChatStageProps> = ({
 
               <div
                 className={cn(
-                  "flex items-center justify-between gap-2.5 p-2.5 rounded-lg border transition-colors",
+                  "p-2.5 rounded-lg border transition-colors space-y-2",
                   book.isAdult
                     ? "bg-rose-950/35 border-rose-500/35"
                     : "bg-[#17171B] border-white/[0.06]"
                 )}
               >
-                <div className="flex items-center gap-2 min-w-0">
-                  <Badge
-                    variant="rose-solid"
-                    className="w-4 h-4 p-0 rounded-full justify-center text-[9px] shrink-0"
-                  >
-                    19
-                  </Badge>
-                  <div className="min-w-0">
-                    <div className="text-[12px] font-medium text-zinc-200">
-                      19+ 성인 콘텐츠
-                    </div>
-                    <div className="text-[10px] text-zinc-500">
-                      선정적·자극적인 서사와 과감한 일러스트
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Badge
+                      variant="rose-solid"
+                      className="w-4 h-4 p-0 rounded-full justify-center text-[9px] shrink-0"
+                    >
+                      19
+                    </Badge>
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium text-zinc-200">
+                        19+ 성인 콘텐츠
+                      </div>
+                      <div className="text-[10px] text-zinc-500">
+                        선정적·자극적인 서사와 과감한 일러스트
+                      </div>
                     </div>
                   </div>
+                  <Switch
+                    tone="rose"
+                    checked={book.isAdult}
+                    onCheckedChange={(checked) => void onToggleIsAdult(checked)}
+                  />
                 </div>
-                <Switch
-                  tone="rose"
-                  checked={book.isAdult}
-                  onCheckedChange={(checked) => void onToggleIsAdult(checked)}
-                />
+                {book.isAdult && (
+                  <div className="space-y-1 pt-1 border-t border-rose-500/20">
+                    <div className="text-[10px] text-rose-200/80">묘사 수위</div>
+                    <div className="flex items-center gap-1">
+                      {ADULT_INTENSITY_OPTIONS.map((opt) => {
+                        const active = (book.adultIntensity || "explicit") === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            title={opt.desc}
+                            onClick={() => void onChangeAdultIntensity(opt.id)}
+                            className={cn(
+                              "flex-1 py-1 rounded text-[10.5px] border transition cursor-pointer",
+                              active
+                                ? "bg-rose-500/30 border-rose-400/60 text-rose-50 font-semibold"
+                                : "bg-black/25 border-white/[0.06] text-zinc-400 hover:text-zinc-200"
+                            )}
+                          >
+                            {opt.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div

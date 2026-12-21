@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import {
+  BookUp,
   Check,
   CheckSquare,
   Copy,
@@ -14,9 +15,11 @@ import {
   Loader2,
   Palette,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Sparkles,
   Square,
+  Star,
   Trash2,
   Wand2,
   X,
@@ -29,6 +32,8 @@ import { LoraPicker } from "./LoraPicker";
 import {
   isAnimatedImagePath,
   type AppSettings,
+  type Book,
+  type CharacterProfile,
   type ExportImagesResult,
   type GenerateStudioImageInput,
   type StudioImage,
@@ -56,6 +61,7 @@ import {
 
 interface ImageStudioProps {
   settings: AppSettings | null;
+  books: Book[];
   images: StudioImage[];
   isGenerating: boolean;
   progressText: string;
@@ -63,6 +69,13 @@ interface ImageStudioProps {
   onToggleBlurMedia: (next: boolean) => void;
   onGenerate: (input: GenerateStudioImageInput) => Promise<void>;
   onAnimateImage: (img: StudioImage) => void;
+  onToggleFavorite: (imageId: string) => Promise<void>;
+  onSendToBook: (
+    studioImageId: string,
+    bookId: string,
+    target: "library" | "cover" | "character",
+    characterId?: string
+  ) => Promise<string | null>;
   onDelete: (imageId: string) => Promise<void>;
   onDeleteSelected: (imageIds: string[]) => Promise<boolean>;
   onDeleteAll: () => Promise<boolean>;
@@ -107,6 +120,7 @@ const QUICK_TAG_CHIPS = [
 
 export const ImageStudio: React.FC<ImageStudioProps> = ({
   settings,
+  books,
   images,
   isGenerating,
   progressText,
@@ -114,6 +128,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   onToggleBlurMedia,
   onGenerate,
   onAnimateImage,
+  onToggleFavorite,
+  onSendToBook,
   onDelete,
   onDeleteSelected,
   onDeleteAll,
@@ -150,6 +166,85 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [deletingBulk, setDeletingBulk] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<"folder" | "zip" | null>(null);
   const [exportNotice, setExportNotice] = useState<ExportImagesResult | null>(null);
+  const [filterMode, setFilterMode] = useState<"all" | "favorites" | "motion">("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [sendTargetImg, setSendTargetImg] = useState<StudioImage | null>(null);
+  const [sendBookId, setSendBookId] = useState("");
+  const [sendKind, setSendKind] = useState<"library" | "cover" | "character">("cover");
+  const [sendCharId, setSendCharId] = useState("");
+  const [sendBookChars, setSendBookChars] = useState<CharacterProfile[]>([]);
+  const [sendingToBook, setSendingToBook] = useState(false);
+  const [sendToast, setSendToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!sendTargetImg) return;
+    if (!sendBookId && books.length > 0) {
+      setSendBookId(books[0].id);
+    }
+  }, [sendTargetImg, sendBookId, books]);
+
+  useEffect(() => {
+    if (!sendTargetImg || !sendBookId) {
+      setSendBookChars([]);
+      setSendCharId("");
+      return;
+    }
+    let active = true;
+    void api
+      .listCharacters(sendBookId)
+      .then((list) => {
+        if (!active) return;
+        setSendBookChars(list);
+        setSendCharId((prev) =>
+          list.some((c) => c.id === prev) ? prev : list[0]?.id || ""
+        );
+      })
+      .catch(() => {
+        if (active) setSendBookChars([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sendTargetImg, sendBookId]);
+
+  const handleConfirmSendToBook = async () => {
+    if (!sendTargetImg || !sendBookId || sendingToBook) return;
+    if (sendKind === "character" && !sendCharId) return;
+    setSendingToBook(true);
+    try {
+      const msg = await onSendToBook(
+        sendTargetImg.id,
+        sendBookId,
+        sendKind,
+        sendKind === "character" ? sendCharId : undefined
+      );
+      if (msg) {
+        setSendToast(msg);
+        setSendTargetImg(null);
+      }
+    } finally {
+      setSendingToBook(false);
+    }
+  };
+
+  const filteredImages = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return images.filter((img) => {
+      if (filterMode === "favorites" && !img.isFavorite) return false;
+      if (filterMode === "motion" && !isAnimatedImagePath(img.filePath)) return false;
+      if (!q) return true;
+      return (
+        img.prompt.toLowerCase().includes(q) ||
+        img.modelName.toLowerCase().includes(q)
+      );
+    });
+  }, [images, filterMode, searchQuery]);
+
+  const favCount = useMemo(() => images.filter((i) => i.isFavorite).length, [images]);
+  const motionCount = useMemo(
+    () => images.filter((i) => isAnimatedImagePath(i.filePath)).length,
+    [images]
+  );
 
   useEffect(() => {
     if (images.length === 0) {
@@ -163,15 +258,16 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   }, [images]);
 
   const selectedSet = new Set(selectedIds);
-  const allSelected = images.length > 0 && selectedIds.length === images.length;
+  const allSelected =
+    filteredImages.length > 0 && filteredImages.every((i) => selectedSet.has(i.id));
 
   const toggleSelectAt = (idx: number, shiftKey: boolean) => {
-    const target = images[idx];
+    const target = filteredImages[idx];
     if (!target) return;
     if (shiftKey && lastAnchorIdx !== null) {
       const start = Math.min(lastAnchorIdx, idx);
       const end = Math.max(lastAnchorIdx, idx);
-      const rangeIds = images.slice(start, end + 1).map((i) => i.id);
+      const rangeIds = filteredImages.slice(start, end + 1).map((i) => i.id);
       setSelectedIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
     } else {
       setSelectedIds((prev) =>
@@ -187,7 +283,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     if (allSelected) {
       setSelectedIds([]);
     } else {
-      setSelectedIds(images.map((i) => i.id));
+      setSelectedIds(filteredImages.map((i) => i.id));
     }
   };
 
@@ -762,6 +858,67 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
             </div>
           )}
 
+          {sendToast && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-400/30 text-[11.5px] text-amber-100">
+              <span>{sendToast}</span>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                onClick={() => setSendToast(null)}
+                className="h-6 w-6 text-amber-200/70 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </Button>
+            </div>
+          )}
+
+          {images.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: "all", label: `전체 ${images.length}` },
+                    { id: "favorites", label: `★ 즐겨찾기 ${favCount}` },
+                    { id: "motion", label: `모션 ${motionCount}` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setFilterMode(f.id)}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer",
+                      filterMode === f.id
+                        ? "bg-amber-400/15 border-amber-300/45 text-amber-100 font-medium"
+                        : "bg-[#151518] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                    )}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              <div className="relative w-full sm:w-56">
+                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="설명 · 모델명 검색..."
+                  className="h-7.5 pl-8 pr-7 text-[11.5px] bg-[#151518]"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Live Generating Placeholder */}
           {isGenerating && (
             <div className="p-5 rounded-xl border border-amber-400/25 atelier-shimmer flex items-center gap-3">
@@ -788,9 +945,13 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                 <strong className="text-zinc-300"> 이미지 만들기</strong>를 눌러 보세요.
               </p>
             </div>
+          ) : filteredImages.length === 0 && !isGenerating ? (
+            <div className="my-12 p-8 rounded-2xl border border-dashed border-white/[0.08] bg-[#141417] text-center text-[12.5px] text-zinc-400">
+              조건에 맞는 이미지가 없어요. 필터나 검색어를 지워 보세요.
+            </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {images.map((img, idx) => {
+              {filteredImages.map((img, idx) => {
                 const url = toAssetUrl(img.filePath);
                 const shortModel = img.modelName
                   ? img.modelName.replace(/\.(safetensors|ckpt)$/i, "")
@@ -853,6 +1014,38 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                         {img.prompt}
                       </p>
                       <div className="flex items-center gap-0.5 shrink-0">
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onToggleFavorite(img.id);
+                          }}
+                          title={img.isFavorite ? "즐겨찾기 해제" : "즐겨찾기"}
+                          className={cn(
+                            img.isFavorite
+                              ? "text-amber-300 hover:text-amber-200"
+                              : "text-zinc-500 hover:text-amber-300"
+                          )}
+                        >
+                          <Star
+                            className={cn("w-3.5 h-3.5", img.isFavorite && "fill-current")}
+                          />
+                        </Button>
+                        {books.length > 0 && (
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSendTargetImg(img);
+                            }}
+                            title="책 표지 · 보관함 · 캐릭터 프로필로 보내기"
+                            className="text-sky-300 hover:text-sky-200"
+                          >
+                            <BookUp className="w-3.5 h-3.5" />
+                          </Button>
+                        )}
                         {!isAnimatedImagePath(img.filePath) && (
                           <Button
                             size="icon-sm"
@@ -961,6 +1154,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>다시 그리기</span>
                 </Button>
+                {books.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      const target = preview;
+                      setPreview(null);
+                      setSendTargetImg(target);
+                    }}
+                  >
+                    <BookUp className="w-3.5 h-3.5 text-sky-300" />
+                    <span>책으로 보내기</span>
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="secondary"
@@ -981,6 +1188,123 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>삭제</span>
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
+
+      {/* Send Studio Image to Book Dialog */}
+      <Dialog
+        open={Boolean(sendTargetImg)}
+        onOpenChange={(open) => !open && setSendTargetImg(null)}
+      >
+        {sendTargetImg && (
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <BookUp className="w-4 h-4 text-sky-300" />
+                <span>책으로 이미지 보내기</span>
+              </DialogTitle>
+            </DialogHeader>
+            <div className="p-5 space-y-4">
+              <div className="flex items-center gap-3 p-2.5 rounded-xl bg-[#111114] border border-white/[0.07]">
+                <ThumbImg
+                  filePath={sendTargetImg.filePath}
+                  alt={sendTargetImg.prompt}
+                  className="w-14 h-16 rounded-lg object-cover shrink-0"
+                />
+                <p className="text-[11.5px] text-zinc-400 line-clamp-3 leading-relaxed">
+                  {sendTargetImg.prompt}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11.5px] font-medium text-zinc-300">대상 책</label>
+                <select
+                  value={sendBookId}
+                  onChange={(e) => setSendBookId(e.target.value)}
+                  className={selectClass}
+                >
+                  {books.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.title} ({b.genre})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11.5px] font-medium text-zinc-300">어디에 적용할까요?</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: "cover", label: "책 표지" },
+                      { id: "library", label: "이미지 보관함" },
+                      { id: "character", label: "캐릭터 프로필" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSendKind(opt.id)}
+                      className={cn(
+                        "py-2 px-2 rounded-lg text-[11.5px] border transition cursor-pointer",
+                        sendKind === opt.id
+                          ? "bg-amber-400/15 border-amber-300/50 text-amber-100 font-medium"
+                          : "bg-[#151518] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {sendKind === "character" && (
+                <div className="space-y-1.5">
+                  <label className="text-[11.5px] font-medium text-zinc-300">등장인물 선택</label>
+                  {sendBookChars.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500">
+                      이 책에 등록된 등장인물이 아직 없어요.
+                    </p>
+                  ) : (
+                    <select
+                      value={sendCharId}
+                      onChange={(e) => setSendCharId(e.target.value)}
+                      className={selectClass}
+                    >
+                      {sendBookChars.map((ch) => (
+                        <option key={ch.id} value={ch.id}>
+                          {ch.name} {ch.isProtagonist ? "(주인공)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+            </div>
+            <DialogFooter>
+              <Button variant="ghost" size="sm" onClick={() => setSendTargetImg(null)}>
+                취소
+              </Button>
+              <Button
+                size="sm"
+                disabled={
+                  sendingToBook ||
+                  !sendBookId ||
+                  (sendKind === "character" && !sendCharId)
+                }
+                onClick={() => void handleConfirmSendToBook()}
+              >
+                {sendingToBook ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>전송 중...</span>
+                  </>
+                ) : (
+                  <span>보내기</span>
+                )}
               </Button>
             </DialogFooter>
           </DialogContent>

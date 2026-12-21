@@ -34,6 +34,69 @@ static CHILD_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 static ACTIVE_MODEL: OnceLock<Mutex<String>> = OnceLock::new();
 static ACTIVE_GPU_LAYERS: OnceLock<Mutex<i32>> = OnceLock::new();
 static ACTIVE_PRESET: OnceLock<Mutex<String>> = OnceLock::new();
+static ENGINE_LOGS: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
+
+pub fn push_engine_log(source: &str, message: impl AsRef<str>) {
+    let slot = ENGINE_LOGS.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(128)));
+    if let Ok(mut buf) = slot.lock() {
+        let ts = chrono::Local::now().format("%H:%M:%S");
+        if buf.len() >= 120 {
+            buf.pop_front();
+        }
+        buf.push_back(format!("[{ts}] [{source}] {}", message.as_ref().trim()));
+    }
+}
+
+pub fn get_engine_logs() -> Vec<String> {
+    let slot = ENGINE_LOGS.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(128)));
+    slot.lock()
+        .map(|buf| buf.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn active_runtime_snapshot() -> (String, i32, String) {
+    let model = active_model_slot()
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let layers = active_gpu_slot().lock().ok().map(|v| *v).unwrap_or(0);
+    let preset = active_preset_slot()
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    (model, layers, preset)
+}
+
+/// Live NVIDIA VRAM usage (used_mb, total_mb). Returns (0, total) if nvidia-smi is unavailable.
+pub fn query_live_vram_usage(fallback_total_mb: u64) -> (u64, u64) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
+                    let parts: Vec<&str> = first.split(',').collect();
+                    if parts.len() >= 2 {
+                        let used = parts[0].trim().parse::<u64>().unwrap_or(0);
+                        let total = parts[1].trim().parse::<u64>().unwrap_or(fallback_total_mb);
+                        return (used, total);
+                    }
+                }
+            }
+        }
+    }
+    (0, fallback_total_mb)
+}
 
 fn inference_lock() -> &'static AsyncMutex<()> {
     INFERENCE_LOCK.get_or_init(|| AsyncMutex::new(()))
@@ -766,6 +829,10 @@ async fn ensure_running_model(
     }
 
     if started {
+        push_engine_log(
+            "LLM",
+            format!("모델 준비 완료: {model_file} (GPU 레이어: {actual_ngl}, 프리셋: {eff_preset})"),
+        );
         if let Ok(mut m) = active_model_slot().lock() {
             *m = model_file.to_string();
         }
@@ -783,6 +850,9 @@ async fn ensure_running_model(
 
 pub fn shutdown_embedded_llm() {
     let pid_opt = child_pid_slot().lock().ok().and_then(|mut s| s.take());
+    if pid_opt.is_some() {
+        push_engine_log("LLM", "내장 로컬 모델 프로세스를 종료했어요 (VRAM 해제)");
+    }
     if let Ok(mut m) = active_model_slot().lock() {
         m.clear();
     }

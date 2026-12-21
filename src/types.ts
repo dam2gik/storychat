@@ -137,6 +137,7 @@ export interface LibraryImage {
   prompt: string;
   artStyle: string;
   turnIndex: number;
+  isFavorite?: boolean;
   createdAt: string;
 }
 
@@ -592,6 +593,7 @@ export interface StudioImage {
   modelName: string;
   width: number;
   height: number;
+  isFavorite?: boolean;
   createdAt: string;
 }
 
@@ -889,6 +891,27 @@ export interface ExportImagesResult {
   count: number;
   path: string;
   format: "folder" | "zip" | string;
+}
+
+export interface EngineDiagnostics {
+  gpuName: string;
+  vramUsedMb: number;
+  vramTotalMb: number;
+  ramGb: number;
+  comfyuiInstalled: boolean;
+  comfyuiRunning: boolean;
+  comfyuiActiveUrl: string;
+  comfyuiDir: string;
+  comfyuiModelCount: number;
+  llmInstalled: boolean;
+  llmRunning: boolean;
+  llmActiveModel: string;
+  llmGpuLayers: number;
+  llmPreset: string;
+  llmPort: number;
+  llmModelCount: number;
+  agyAvailable: boolean;
+  logs: string[];
 }
 
 export type WorkspaceTab = "chat" | "library" | "studio";

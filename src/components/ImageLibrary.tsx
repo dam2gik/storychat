@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   BookmarkCheck,
   Check,
@@ -10,8 +10,10 @@ import {
   Image as ImageIcon,
   Loader2,
   RefreshCw,
+  Search,
   Sparkles,
   Square,
+  Star,
   Trash2,
   Wallpaper,
   X,
@@ -50,6 +52,7 @@ interface ImageLibraryProps {
   onSetBookCover: (imageId: string) => Promise<void>;
   onUseAsBackground: (imageId: string) => void;
   onAnimateImage: (img: LibraryImage) => void;
+  onToggleFavorite: (imageId: string) => Promise<void>;
   onDeleteImage: (imageId: string) => Promise<void>;
   onDeleteImages: (imageIds: string[]) => Promise<boolean>;
   onDeleteAllImages: () => Promise<boolean>;
@@ -73,6 +76,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   onSetBookCover,
   onUseAsBackground,
   onAnimateImage,
+  onToggleFavorite,
   onDeleteImage,
   onDeleteImages,
   onDeleteAllImages,
@@ -87,6 +91,8 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   const [deletingBulk, setDeletingBulk] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<"folder" | "zip" | null>(null);
   const [exportNotice, setExportNotice] = useState<ExportImagesResult | null>(null);
+  const [filterMode, setFilterMode] = useState<"all" | "favorites" | "motion">("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   // Prune stale selection IDs or exit select mode when book/images change
   useEffect(() => {
@@ -94,7 +100,29 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     setSelectedIds([]);
     setLastAnchorIdx(null);
     setExportNotice(null);
+    setFilterMode("all");
+    setSearchQuery("");
   }, [book.id]);
+
+  const filteredImages = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return images.filter((img) => {
+      if (filterMode === "favorites" && !img.isFavorite) return false;
+      if (filterMode === "motion" && !isAnimatedImagePath(img.filePath)) return false;
+      if (!q) return true;
+      return (
+        img.sceneTitle.toLowerCase().includes(q) ||
+        img.caption.toLowerCase().includes(q) ||
+        img.prompt.toLowerCase().includes(q)
+      );
+    });
+  }, [images, filterMode, searchQuery]);
+
+  const favCount = useMemo(() => images.filter((i) => i.isFavorite).length, [images]);
+  const motionCount = useMemo(
+    () => images.filter((i) => isAnimatedImagePath(i.filePath)).length,
+    [images]
+  );
 
   useEffect(() => {
     if (images.length === 0) {
@@ -108,15 +136,16 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   }, [images]);
 
   const selectedSet = new Set(selectedIds);
-  const allSelected = images.length > 0 && selectedIds.length === images.length;
+  const allSelected =
+    filteredImages.length > 0 && filteredImages.every((i) => selectedSet.has(i.id));
 
   const toggleSelectAt = (idx: number, shiftKey: boolean) => {
-    const target = images[idx];
+    const target = filteredImages[idx];
     if (!target) return;
     if (shiftKey && lastAnchorIdx !== null) {
       const start = Math.min(lastAnchorIdx, idx);
       const end = Math.max(lastAnchorIdx, idx);
-      const rangeIds = images.slice(start, end + 1).map((i) => i.id);
+      const rangeIds = filteredImages.slice(start, end + 1).map((i) => i.id);
       setSelectedIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
     } else {
       setSelectedIds((prev) =>
@@ -132,7 +161,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     if (allSelected) {
       setSelectedIds([]);
     } else {
-      setSelectedIds(images.map((i) => i.id));
+      setSelectedIds(filteredImages.map((i) => i.id));
     }
   };
 
@@ -415,6 +444,53 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
             </div>
           )}
 
+          {images.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: "all", label: `전체 ${images.length}` },
+                    { id: "favorites", label: `★ 즐겨찾기 ${favCount}` },
+                    { id: "motion", label: `모션 ${motionCount}` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setFilterMode(f.id)}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer",
+                      filterMode === f.id
+                        ? "bg-amber-400/15 border-amber-300/45 text-amber-100 font-medium"
+                        : "bg-[#151518] border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                    )}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              <div className="relative w-full sm:w-56">
+                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="제목 · 그림 설명 검색..."
+                  className="h-7.5 pl-8 pr-7 text-[11.5px] bg-[#151518]"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {images.length === 0 ? (
             <div className="my-14 p-10 rounded-2xl border border-dashed border-white/[0.08] bg-[#141417] text-center">
               <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto mb-3" />
@@ -426,9 +502,13 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                 위 입력창에서 표지나 캐릭터 그림을 직접 만들어 볼 수도 있어요.
               </p>
             </div>
+          ) : filteredImages.length === 0 ? (
+            <div className="my-12 p-8 rounded-2xl border border-dashed border-white/[0.08] bg-[#141417] text-center text-[12.5px] text-zinc-400">
+              조건에 맞는 이미지가 없어요. 필터나 검색어를 지워 보세요.
+            </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {images.map((img, idx) => {
+              {filteredImages.map((img, idx) => {
                 const url = toAssetUrl(img.filePath);
                 const isCover = book.coverImageId === img.id;
                 const isSelected = selectedSet.has(img.id);
@@ -525,6 +605,24 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                           {isCover ? "현재 표지" : "표지로 지정"}
                         </button>
                         <div className="flex items-center gap-0.5">
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onToggleFavorite(img.id);
+                            }}
+                            title={img.isFavorite ? "즐겨찾기 해제" : "즐겨찾기"}
+                            className={cn(
+                              img.isFavorite
+                                ? "text-amber-300 hover:text-amber-200"
+                                : "text-zinc-500 hover:text-amber-300"
+                            )}
+                          >
+                            <Star
+                              className={cn("w-3.5 h-3.5", img.isFavorite && "fill-current")}
+                            />
+                          </Button>
                           {!isAnimatedImagePath(img.filePath) && (
                             <Button
                               size="icon-sm"

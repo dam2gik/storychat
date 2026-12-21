@@ -10,7 +10,7 @@ mod updater;
 use db::Database;
 use models::{
     AgyStatus, AnimateImageInput, AnimateImageResult, AppSettings, Book, CharacterProfile,
-    ChatTurnResult, ComfyUiStatus, CreateBookInput, EmbeddedPromptEngineStatus,
+    ChatTurnResult, ComfyUiStatus, CreateBookInput, EmbeddedPromptEngineStatus, EngineDiagnostics,
     ExportImagesResult, ExportResult,
     GenerateStudioImageInput, LibraryImage, LlmStatus, LocalArtEngineStatus, Message,
     SaveSettingsInput, StoryIdea, StudioImage, ThemeSuggestion, UpdateBookInput, UpdateInfo,
@@ -880,6 +880,37 @@ fn list_messages(state: State<'_, AppState>, book_id: String) -> Result<Vec<Mess
 }
 
 #[tauri::command]
+fn update_book_story_memory(
+    state: State<'_, AppState>,
+    book_id: String,
+    memory: String,
+) -> Result<Book, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.update_book_story_memory(&book_id, &memory)?;
+    db.get_book(&book_id)
+}
+
+#[tauri::command]
+fn update_message_content(
+    state: State<'_, AppState>,
+    message_id: String,
+    content: String,
+) -> Result<Message, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.update_message_content(&message_id, &content)
+}
+
+#[tauri::command]
+fn rewind_chat_to_message(
+    state: State<'_, AppState>,
+    book_id: String,
+    message_id: String,
+) -> Result<Vec<Message>, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.rewind_chat_to_message(&book_id, &message_id)
+}
+
+#[tauri::command]
 fn reset_book_chat(state: State<'_, AppState>, book_id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.reset_book_chat(&book_id)
@@ -1563,6 +1594,12 @@ async fn repair_scene_image(
 }
 
 #[tauri::command]
+fn toggle_image_favorite(state: State<'_, AppState>, image_id: String) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.toggle_image_favorite(&image_id)
+}
+
+#[tauri::command]
 fn delete_image(state: State<'_, AppState>, image_id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.delete_image(&image_id)
@@ -1977,6 +2014,131 @@ async fn generate_studio_image(
         width,
         height,
     )
+}
+
+#[tauri::command]
+fn toggle_studio_image_favorite(
+    state: State<'_, AppState>,
+    image_id: String,
+) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.toggle_studio_image_favorite(&image_id)
+}
+
+#[tauri::command]
+fn send_studio_image_to_book(
+    state: State<'_, AppState>,
+    studio_image_id: String,
+    book_id: String,
+    target: String,
+    character_id: Option<String>,
+) -> Result<String, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let studio_img = db.get_studio_image(&studio_image_id)?;
+    let book = db.get_book(&book_id)?;
+    let src = std::path::Path::new(&studio_img.file_path);
+    if !src.is_file() {
+        return Err("원본 스튜디오 이미지 파일을 찾지 못했어요.".to_string());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_lowercase();
+
+    match target.trim() {
+        "character" => {
+            let cid = character_id
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "프로필을 적용할 등장인물을 선택해 주세요.".to_string())?;
+            let ch = db.get_character(cid)?;
+            let chars_dir = db.book_characters_dir(&book_id)?;
+            let dest = chars_dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+            std::fs::copy(src, &dest)
+                .map_err(|_| "캐릭터 프로필 폴더로 이미지를 복사하지 못했어요.".to_string())?;
+            db.set_character_avatar(cid, &dest.to_string_lossy(), None, None)?;
+            Ok(format!("「{}」의 {} 프로필로 적용했어요!", book.title, ch.name))
+        }
+        "cover" | "library" => {
+            let images_dir = db.book_images_dir(&book_id)?;
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let dest = images_dir.join(format!("{new_id}.{ext}"));
+            std::fs::copy(src, &dest)
+                .map_err(|_| "책 보관함으로 이미지를 복사하지 못했어요.".to_string())?;
+            let label = if target.trim() == "cover" {
+                format!("{} 표지", book.title)
+            } else {
+                "스튜디오에서 가져온 이미지".to_string()
+            };
+            db.insert_image(
+                &new_id,
+                &book_id,
+                None,
+                &dest.to_string_lossy(),
+                &label,
+                &label,
+                &studio_img.prompt,
+                &book.art_style,
+                0,
+            )?;
+            if target.trim() == "cover" {
+                db.set_book_cover(&book_id, &new_id)?;
+                Ok(format!("「{}」 책 표지로 지정했어요!", book.title))
+            } else {
+                Ok(format!("「{}」 이미지 보관함에 추가했어요!", book.title))
+            }
+        }
+        _ => Err("지원하지 않는 전송 대상이에요.".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn get_engine_diagnostics(state: State<'_, AppState>) -> Result<EngineDiagnostics, String> {
+    let (settings, data_dir) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        (db.get_settings()?, db.data_dir.clone())
+    };
+    let hw = local_llm::detect_hardware_profile(&data_dir);
+    let (vram_used_mb, vram_total_mb) = local_llm::query_live_vram_usage(hw.vram_mb);
+    let (art_st, comfy_api, llm_st, agy_st) = tokio::join!(
+        comfyui::get_local_art_engine_status(&settings.comfyui_url),
+        comfyui::check_comfyui_status(&settings.comfyui_url),
+        local_llm::get_status(&data_dir, Some(&settings.llm_models_dir)),
+        agy::check_agy_status(&settings.agy_path),
+    );
+    let (active_model, gpu_layers, active_preset) = local_llm::active_runtime_snapshot();
+    let eff_preset = if active_preset.is_empty() {
+        local_llm::resolve_effective_preset(&settings.performance_preset, &data_dir)
+    } else {
+        active_preset
+    };
+
+    Ok(EngineDiagnostics {
+        gpu_name: hw.gpu_name,
+        vram_used_mb,
+        vram_total_mb,
+        ram_gb: hw.ram_gb,
+        comfyui_installed: art_st.installed,
+        comfyui_running: art_st.running,
+        comfyui_active_url: comfy_api.url,
+        comfyui_dir: art_st.install_dir,
+        comfyui_model_count: art_st.installed_models.len(),
+        llm_installed: llm_st.installed,
+        llm_running: llm_st.running,
+        llm_active_model: if !active_model.is_empty() {
+            active_model
+        } else {
+            llm_st.active_model_file
+        },
+        llm_gpu_layers: gpu_layers,
+        llm_preset: eff_preset,
+        llm_port: local_llm::EMBEDDED_LLM_PORT,
+        llm_model_count: llm_st.installed_models.len(),
+        agy_available: agy_st.available,
+        logs: local_llm::get_engine_logs(),
+    })
 }
 
 #[tauri::command]
@@ -2410,10 +2572,13 @@ pub fn run() {
             get_book,
             create_book,
             update_book,
+            update_book_story_memory,
             delete_book,
             set_book_cover,
             list_messages,
             reset_book_chat,
+            update_message_content,
+            rewind_chat_to_message,
             start_book_opening,
             send_chat_message,
             refresh_choices,
@@ -2421,6 +2586,7 @@ pub fn run() {
             list_images,
             generate_scene_image,
             repair_scene_image,
+            toggle_image_favorite,
             delete_image,
             delete_images,
             delete_all_book_images,
@@ -2432,6 +2598,9 @@ pub fn run() {
             generate_character_avatar,
             list_studio_images,
             generate_studio_image,
+            toggle_studio_image_favorite,
+            send_studio_image_to_book,
+            get_engine_diagnostics,
             delete_studio_image,
             delete_studio_images,
             delete_all_studio_images,
