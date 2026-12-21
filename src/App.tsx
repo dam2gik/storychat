@@ -1241,9 +1241,61 @@ export const App: React.FC = () => {
     try {
       await api.deleteImage(imageId);
       setImages((prev) => prev.filter((i) => i.id !== imageId));
+      setPreviewImage((prev) => (prev?.id === imageId ? null : prev));
+      if (pinnedBgByBook[selectedBook.id] === imageId) {
+        handlePinBackgroundImage(selectedBook.id, null);
+      }
       await refreshBooks();
     } catch (e) {
       reportError(e);
+    }
+  };
+
+  const handleDeleteImages = async (imageIds: string[]): Promise<boolean> => {
+    if (!selectedBook || imageIds.length === 0) return false;
+    const ok = await askConfirm({
+      title: "선택한 이미지 삭제",
+      description: `선택한 이미지 ${imageIds.length}장을 보관함에서 삭제할까요? (복구할 수 없어요)`,
+      confirmLabel: `${imageIds.length}장 삭제`,
+      destructive: true,
+    });
+    if (!ok) return false;
+    try {
+      await api.deleteImages(imageIds);
+      const idSet = new Set(imageIds);
+      setImages((prev) => prev.filter((i) => !idSet.has(i.id)));
+      setPreviewImage((prev) => (prev && idSet.has(prev.id) ? null : prev));
+      const pinned = pinnedBgByBook[selectedBook.id];
+      if (pinned && idSet.has(pinned)) {
+        handlePinBackgroundImage(selectedBook.id, null);
+      }
+      await refreshBooks();
+      return true;
+    } catch (e) {
+      reportError(e);
+      return false;
+    }
+  };
+
+  const handleDeleteAllBookImages = async (): Promise<boolean> => {
+    if (!selectedBook || images.length === 0) return false;
+    const ok = await askConfirm({
+      title: "보관함 이미지 전체 삭제",
+      description: `「${selectedBook.title}」 보관함의 이미지 ${images.length}장을 모두 삭제할까요? (복구할 수 없어요)`,
+      confirmLabel: "전체 삭제",
+      destructive: true,
+    });
+    if (!ok) return false;
+    try {
+      await api.deleteAllBookImages(selectedBook.id);
+      setImages([]);
+      setPreviewImage(null);
+      handlePinBackgroundImage(selectedBook.id, null);
+      await refreshBooks();
+      return true;
+    } catch (e) {
+      reportError(e);
+      return false;
     }
   };
 
@@ -1276,6 +1328,45 @@ export const App: React.FC = () => {
       setStudioImages((prev) => prev.filter((i) => i.id !== imageId));
     } catch (e) {
       reportError(e);
+    }
+  };
+
+  const handleDeleteStudioImages = async (imageIds: string[]): Promise<boolean> => {
+    if (imageIds.length === 0) return false;
+    const ok = await askConfirm({
+      title: "선택한 이미지 삭제",
+      description: `선택한 스튜디오 이미지 ${imageIds.length}장을 삭제할까요? (복구할 수 없어요)`,
+      confirmLabel: `${imageIds.length}장 삭제`,
+      destructive: true,
+    });
+    if (!ok) return false;
+    try {
+      await api.deleteStudioImages(imageIds);
+      const idSet = new Set(imageIds);
+      setStudioImages((prev) => prev.filter((i) => !idSet.has(i.id)));
+      return true;
+    } catch (e) {
+      reportError(e);
+      return false;
+    }
+  };
+
+  const handleDeleteAllStudioImages = async (): Promise<boolean> => {
+    if (studioImages.length === 0) return false;
+    const ok = await askConfirm({
+      title: "스튜디오 이미지 전체 삭제",
+      description: `이미지 스튜디오에 저장된 이미지 ${studioImages.length}장을 모두 삭제할까요? (복구할 수 없어요)`,
+      confirmLabel: "전체 삭제",
+      destructive: true,
+    });
+    if (!ok) return false;
+    try {
+      await api.deleteAllStudioImages();
+      setStudioImages([]);
+      return true;
+    } catch (e) {
+      reportError(e);
+      return false;
     }
   };
 
@@ -1570,7 +1661,9 @@ export const App: React.FC = () => {
               onGenerate={handleGenerateStudioImage}
               onAnimateImage={handleOpenAnimateStudio}
               onDelete={handleDeleteStudioImage}
-                onOpenInExplorer={handleOpenInExplorer}
+              onDeleteSelected={handleDeleteStudioImages}
+              onDeleteAll={handleDeleteAllStudioImages}
+              onOpenInExplorer={handleOpenInExplorer}
               />
             </Suspense>
           ) : selectedBook ? (
@@ -1682,6 +1775,8 @@ export const App: React.FC = () => {
                     }}
                     onAnimateImage={handleOpenAnimateLibrary}
                     onDeleteImage={handleDeleteImage}
+                    onDeleteImages={handleDeleteImages}
+                    onDeleteAllImages={handleDeleteAllBookImages}
                     onOpenInExplorer={handleOpenInExplorer}
                   />
                 </Suspense>

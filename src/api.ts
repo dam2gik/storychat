@@ -146,6 +146,10 @@ export const api = {
       automatic: params.automatic ?? false,
     }),
   deleteImage: (imageId: string) => invoke<void>("delete_image", { imageId }),
+  deleteImages: (imageIds: string[]) =>
+    invoke<number>("delete_images", { imageIds }),
+  deleteAllBookImages: (bookId: string) =>
+    invoke<number>("delete_all_book_images", { bookId }),
 
   listCharacters: (bookId: string) =>
     invoke<CharacterProfile[]>("list_characters", { bookId }),
@@ -171,6 +175,10 @@ export const api = {
     invoke<StudioImage>("generate_studio_image", { input }),
   deleteStudioImage: (imageId: string) =>
     invoke<void>("delete_studio_image", { imageId }),
+  deleteStudioImages: (imageIds: string[]) =>
+    invoke<number>("delete_studio_images", { imageIds }),
+  deleteAllStudioImages: () =>
+    invoke<number>("delete_all_studio_images"),
   animateImage: (input: AnimateImageInput) =>
     invoke<AnimateImageResult>("animate_image", { input }),
 

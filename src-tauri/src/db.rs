@@ -1274,6 +1274,33 @@ impl Database {
             .map_err(|_| "원본 이미지를 찾지 못했어요.".to_string())
     }
 
+    fn remove_image_and_thumb(&self, file_path: &str) {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let p = Path::new(trimmed);
+        if p.is_file() {
+            // Compute the same FNV-1a thumbnail cache key before deleting the source file
+            let mtime_secs = fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in trimmed.as_bytes().iter().chain(mtime_secs.to_le_bytes().iter()) {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let thumb_path = self.data_dir.join("thumbs").join(format!("{h:016x}.jpg"));
+            if thumb_path.is_file() {
+                let _ = fs::remove_file(&thumb_path);
+            }
+            let _ = fs::remove_file(p);
+        }
+    }
+
     pub fn delete_image(&self, image_id: &str) -> Result<(), String> {
         let info: Option<(String, String)> = self
             .conn
@@ -1296,12 +1323,51 @@ impl Database {
                 .execute("DELETE FROM images WHERE id = ?1", [image_id])
                 .map_err(|e| format!("Failed to delete image record: {e}"))?;
 
-            let p = Path::new(&file_path);
-            if p.exists() {
-                let _ = fs::remove_file(p);
-            }
+            self.remove_image_and_thumb(&file_path);
         }
         Ok(())
+    }
+
+    pub fn delete_images(&self, image_ids: &[String]) -> Result<usize, String> {
+        let mut deleted = 0usize;
+        for id in image_ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.delete_image(trimmed)?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    pub fn delete_all_book_images(&self, book_id: &str) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path FROM images WHERE book_id = ?1")
+            .map_err(|e| format!("Failed to list book images for delete: {e}"))?;
+        let paths: Vec<String> = stmt
+            .query_map([book_id], |r| r.get(0))
+            .map_err(|e| format!("Failed to query book image paths: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        self.conn
+            .execute(
+                "UPDATE books SET cover_image_id = NULL WHERE id = ?1",
+                [book_id],
+            )
+            .map_err(|e| format!("Failed to clear cover image: {e}"))?;
+        let count = self
+            .conn
+            .execute("DELETE FROM images WHERE book_id = ?1", [book_id])
+            .map_err(|e| format!("Failed to delete all book images: {e}"))?;
+
+        for fp in &paths {
+            self.remove_image_and_thumb(fp);
+        }
+        Ok(count)
     }
 
     pub fn list_works(&self, book_id: &str) -> Result<Vec<Work>, String> {
@@ -1529,12 +1595,45 @@ impl Database {
             .map_err(|e| format!("Failed to delete studio image: {e}"))?;
 
         if let Some(fp) = file_path {
-            let p = Path::new(&fp);
-            if p.exists() {
-                let _ = fs::remove_file(p);
-            }
+            self.remove_image_and_thumb(&fp);
         }
         Ok(())
+    }
+
+    pub fn delete_studio_images(&self, image_ids: &[String]) -> Result<usize, String> {
+        let mut deleted = 0usize;
+        for id in image_ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.delete_studio_image(trimmed)?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    pub fn delete_all_studio_images(&self) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path FROM studio_images")
+            .map_err(|e| format!("Failed to list studio images for delete: {e}"))?;
+        let paths: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| format!("Failed to query studio image paths: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let count = self
+            .conn
+            .execute("DELETE FROM studio_images", [])
+            .map_err(|e| format!("Failed to delete all studio images: {e}"))?;
+
+        for fp in &paths {
+            self.remove_image_and_thumb(fp);
+        }
+        Ok(count)
     }
 
     pub fn generate_random_seed() -> i64 {
@@ -2130,6 +2229,88 @@ mod tests {
         assert_eq!(imported.llm_api_key, "secret-llm-key");
         assert_eq!(imported.image_prompt_api_key, "secret-img-key");
         assert_eq!(imported.llm_models_dir, "D:\\StoryChatModels");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_and_all_image_deletes_remove_records_and_files() {
+        let dir = std::env::temp_dir().join(format!("storychat_img_del_{}", Uuid::new_v4()));
+        let db = Database::init(dir.clone()).expect("init db");
+
+        let book = db
+            .create_book(CreateBookInput {
+                title: "테스트 책".to_string(),
+                subtitle: None,
+                genre: "판타지".to_string(),
+                concept: "테스트".to_string(),
+                characters: None,
+                art_style: "".to_string(),
+                narrator_tone: None,
+                auto_image: Some(true),
+                is_adult: Some(false),
+                adult_intensity: None,
+                player_gender: None,
+                player_name: None,
+                player_persona: None,
+                image_provider: None,
+                image_model: None,
+                lora_name: None,
+                lora_strength: None,
+                chat_provider: None,
+                chat_model: None,
+                agy_model: None,
+            })
+            .expect("create book");
+
+        let img_dir = db.book_images_dir(&book.id).expect("img dir");
+        let p1 = img_dir.join("a.png");
+        let p2 = img_dir.join("b.png");
+        let p3 = img_dir.join("c.png");
+        fs::write(&p1, b"1").unwrap();
+        fs::write(&p2, b"2").unwrap();
+        fs::write(&p3, b"3").unwrap();
+
+        db.insert_image("img1", &book.id, None, &p1.to_string_lossy(), "c1", "s1", "p1", "", 1)
+            .unwrap();
+        db.insert_image("img2", &book.id, None, &p2.to_string_lossy(), "c2", "s2", "p2", "", 2)
+            .unwrap();
+        db.insert_image("img3", &book.id, None, &p3.to_string_lossy(), "c3", "s3", "p3", "", 3)
+            .unwrap();
+
+        // Selected delete
+        let deleted = db
+            .delete_images(&["img1".to_string(), "img2".to_string()])
+            .expect("delete selected");
+        assert_eq!(deleted, 2);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+        assert!(p3.exists());
+        assert_eq!(db.list_images(&book.id).unwrap().len(), 1);
+
+        // Delete all remaining book images
+        let deleted_all = db.delete_all_book_images(&book.id).expect("delete all");
+        assert_eq!(deleted_all, 1);
+        assert!(!p3.exists());
+        assert!(db.list_images(&book.id).unwrap().is_empty());
+
+        // Studio images selected + all delete
+        let studio_dir = db.studio_images_dir().unwrap();
+        let s1 = studio_dir.join("s1.png");
+        let s2 = studio_dir.join("s2.png");
+        fs::write(&s1, b"1").unwrap();
+        fs::write(&s2, b"2").unwrap();
+        db.insert_studio_image("st1", &s1.to_string_lossy(), "p1", "", "comfyui", "", 768, 1024)
+            .unwrap();
+        db.insert_studio_image("st2", &s2.to_string_lossy(), "p2", "", "comfyui", "", 768, 1024)
+            .unwrap();
+
+        assert_eq!(db.delete_studio_images(&["st1".to_string()]).unwrap(), 1);
+        assert!(!s1.exists());
+        assert!(s2.exists());
+        assert_eq!(db.delete_all_studio_images().unwrap(), 1);
+        assert!(!s2.exists());
+        assert!(db.list_studio_images().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

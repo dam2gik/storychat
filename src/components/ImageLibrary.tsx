@@ -1,14 +1,18 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   BookmarkCheck,
+  Check,
+  CheckSquare,
   Film,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
   RefreshCw,
   Sparkles,
+  Square,
   Trash2,
   Wallpaper,
+  X,
 } from "lucide-react";
 import { isAnimatedImagePath, type Book, type LibraryImage } from "../types";
 import { toAssetUrl } from "../api";
@@ -40,6 +44,8 @@ interface ImageLibraryProps {
   onUseAsBackground: (imageId: string) => void;
   onAnimateImage: (img: LibraryImage) => void;
   onDeleteImage: (imageId: string) => Promise<void>;
+  onDeleteImages: (imageIds: string[]) => Promise<boolean>;
+  onDeleteAllImages: () => Promise<boolean>;
   onOpenInExplorer: (path: string) => Promise<void>;
 }
 
@@ -57,10 +63,93 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   onUseAsBackground,
   onAnimateImage,
   onDeleteImage,
+  onDeleteImages,
+  onDeleteAllImages,
   onOpenInExplorer,
 }) => {
   const [sceneTitle, setSceneTitle] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [lastAnchorIdx, setLastAnchorIdx] = useState<number | null>(null);
+  const [deletingBulk, setDeletingBulk] = useState(false);
+
+  // Prune stale selection IDs or exit select mode when book/images change
+  useEffect(() => {
+    setSelectMode(false);
+    setSelectedIds([]);
+    setLastAnchorIdx(null);
+  }, [book.id]);
+
+  useEffect(() => {
+    if (images.length === 0) {
+      setSelectMode(false);
+      setSelectedIds([]);
+      setLastAnchorIdx(null);
+      return;
+    }
+    const valid = new Set(images.map((i) => i.id));
+    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [images]);
+
+  const selectedSet = new Set(selectedIds);
+  const allSelected = images.length > 0 && selectedIds.length === images.length;
+
+  const toggleSelectAt = (idx: number, shiftKey: boolean) => {
+    const target = images[idx];
+    if (!target) return;
+    if (shiftKey && lastAnchorIdx !== null) {
+      const start = Math.min(lastAnchorIdx, idx);
+      const end = Math.max(lastAnchorIdx, idx);
+      const rangeIds = images.slice(start, end + 1).map((i) => i.id);
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+    } else {
+      setSelectedIds((prev) =>
+        prev.includes(target.id)
+          ? prev.filter((id) => id !== target.id)
+          : [...prev, target.id]
+      );
+      setLastAnchorIdx(idx);
+    }
+  };
+
+  const handleToggleAll = () => {
+    if (allSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(images.map((i) => i.id));
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0 || deletingBulk) return;
+    setDeletingBulk(true);
+    try {
+      const ok = await onDeleteImages(selectedIds);
+      if (ok) {
+        setSelectedIds([]);
+        setSelectMode(false);
+        setLastAnchorIdx(null);
+      }
+    } finally {
+      setDeletingBulk(false);
+    }
+  };
+
+  const handleDeleteAll = async () => {
+    if (images.length === 0 || deletingBulk) return;
+    setDeletingBulk(true);
+    try {
+      const ok = await onDeleteAllImages();
+      if (ok) {
+        setSelectedIds([]);
+        setSelectMode(false);
+        setLastAnchorIdx(null);
+      }
+    } finally {
+      setDeletingBulk(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,7 +208,94 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
 
       {/* Gallery Grid */}
       <div className="flex-1 overflow-y-auto px-5 py-5">
-        <div className="max-w-5xl mx-auto">
+        <div className="max-w-5xl mx-auto space-y-4">
+          {images.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+              <div className="flex items-center gap-2 text-[12px] text-zinc-400">
+                <span>보관된 이미지</span>
+                <Badge variant="secondary">{images.length}장</Badge>
+                {selectMode && (
+                  <Badge variant="amber">
+                    {selectedIds.length}장 선택됨
+                  </Badge>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectMode ? (
+                  <>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={handleToggleAll}
+                      className="h-7 px-2.5"
+                    >
+                      {allSelected ? (
+                        <CheckSquare className="w-3.5 h-3.5 text-amber-300" />
+                      ) : (
+                        <Square className="w-3.5 h-3.5 text-zinc-400" />
+                      )}
+                      <span>{allSelected ? "선택 해제" : "전체 선택"}</span>
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="destructive"
+                      disabled={selectedIds.length === 0 || deletingBulk}
+                      onClick={() => void handleBulkDelete()}
+                      className="h-7 px-2.5"
+                    >
+                      {deletingBulk ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>선택 삭제 ({selectedIds.length})</span>
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        setSelectMode(false);
+                        setSelectedIds([]);
+                        setLastAnchorIdx(null);
+                      }}
+                      className="h-7 px-2 text-zinc-400 hover:text-zinc-100"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>취소</span>
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setSelectMode(true);
+                        setSelectedIds([]);
+                        setLastAnchorIdx(null);
+                      }}
+                      className="h-7 px-2.5"
+                    >
+                      <CheckSquare className="w-3.5 h-3.5 text-amber-300" />
+                      <span>선택 삭제</span>
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="destructive-ghost"
+                      disabled={deletingBulk}
+                      onClick={() => void handleDeleteAll()}
+                      className="h-7 px-2.5 border border-rose-500/25 bg-rose-950/20 hover:bg-rose-950/45"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>전체 삭제</span>
+                    </Button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
           {images.length === 0 ? (
             <div className="my-14 p-10 rounded-2xl border border-dashed border-white/[0.08] bg-[#141417] text-center">
               <ImageIcon className="w-8 h-8 text-zinc-600 mx-auto mb-3" />
@@ -133,14 +309,26 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {images.map((img) => {
+              {images.map((img, idx) => {
                 const url = toAssetUrl(img.filePath);
                 const isCover = book.coverImageId === img.id;
+                const isSelected = selectedSet.has(img.id);
                 return (
                   <div
                     key={img.id}
-                    onClick={() => onSetPreview(img)}
-                    className="group rounded-xl overflow-hidden bg-[#151518] border border-white/[0.07] hover:border-white/[0.18] transition cursor-pointer flex flex-col"
+                    onClick={(e) => {
+                      if (selectMode) {
+                        toggleSelectAt(idx, e.shiftKey);
+                      } else {
+                        onSetPreview(img);
+                      }
+                    }}
+                    className={cn(
+                      "group rounded-xl overflow-hidden bg-[#151518] border transition cursor-pointer flex flex-col",
+                      selectMode && isSelected
+                        ? "border-amber-400 ring-2 ring-amber-400/35"
+                        : "border-white/[0.07] hover:border-white/[0.18]"
+                    )}
                   >
                     <div className="relative aspect-[4/3] bg-[#0D0D0F] overflow-hidden">
                       {url ? (
@@ -149,7 +337,8 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                           alt={img.caption}
                           className={cn(
                             "w-full h-full object-cover group-hover:scale-[1.03] transition duration-300",
-                            blurMedia && "blur-lg group-hover:blur-none"
+                            blurMedia && "blur-lg group-hover:blur-none",
+                            selectMode && isSelected && "brightness-90"
                           )}
                         />
                       ) : (
@@ -157,7 +346,19 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                           이미지를 불러올 수 없어요
                         </div>
                       )}
-                      {isCover && (
+                      {selectMode && (
+                        <div
+                          className={cn(
+                            "absolute top-2 left-2 z-10 w-6 h-6 rounded-md border flex items-center justify-center shadow transition",
+                            isSelected
+                              ? "bg-amber-400 border-amber-300 text-zinc-950"
+                              : "bg-black/65 border-white/30 text-transparent hover:border-amber-300"
+                          )}
+                        >
+                          <Check className="w-4 h-4 stroke-[2.5]" />
+                        </div>
+                      )}
+                      {!selectMode && isCover && (
                         <Badge
                           variant="amber-solid"
                           className="absolute top-2 left-2 px-2 py-0.5"

@@ -1568,6 +1568,18 @@ fn delete_image(state: State<'_, AppState>, image_id: String) -> Result<(), Stri
 }
 
 #[tauri::command]
+fn delete_images(state: State<'_, AppState>, image_ids: Vec<String>) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_images(&image_ids)
+}
+
+#[tauri::command]
+fn delete_all_book_images(state: State<'_, AppState>, book_id: String) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_all_book_images(&book_id)
+}
+
+#[tauri::command]
 fn list_characters(
     state: State<'_, AppState>,
     book_id: String,
@@ -1936,6 +1948,21 @@ async fn generate_studio_image(
 fn delete_studio_image(state: State<'_, AppState>, image_id: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.delete_studio_image(&image_id)
+}
+
+#[tauri::command]
+fn delete_studio_images(
+    state: State<'_, AppState>,
+    image_ids: Vec<String>,
+) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_studio_images(&image_ids)
+}
+
+#[tauri::command]
+fn delete_all_studio_images(state: State<'_, AppState>) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_all_studio_images()
 }
 
 #[tauri::command]
@@ -2328,6 +2355,8 @@ pub fn run() {
             generate_scene_image,
             repair_scene_image,
             delete_image,
+            delete_images,
+            delete_all_book_images,
             list_characters,
             upsert_character,
             delete_character,
@@ -2336,6 +2365,8 @@ pub fn run() {
             list_studio_images,
             generate_studio_image,
             delete_studio_image,
+            delete_studio_images,
+            delete_all_studio_images,
             animate_image,
             list_works,
             transform_book_to_work,

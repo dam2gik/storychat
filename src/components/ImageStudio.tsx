@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import {
+  Check,
+  CheckSquare,
   Copy,
   Eye,
   EyeOff,
@@ -12,8 +14,10 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
   Wand2,
+  X,
 } from "lucide-react";
 import { api, toAssetUrl } from "../api";
 import { FieldHelp } from "./FieldHelp";
@@ -57,6 +61,8 @@ interface ImageStudioProps {
   onGenerate: (input: GenerateStudioImageInput) => Promise<void>;
   onAnimateImage: (img: StudioImage) => void;
   onDelete: (imageId: string) => Promise<void>;
+  onDeleteSelected: (imageIds: string[]) => Promise<boolean>;
+  onDeleteAll: () => Promise<boolean>;
   onOpenInExplorer: (path: string) => Promise<void>;
 }
 
@@ -102,6 +108,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   onGenerate,
   onAnimateImage,
   onDelete,
+  onDeleteSelected,
+  onDeleteAll,
   onOpenInExplorer,
 }) => {
   const [provider, setProvider] = useState<"agy" | "comfyui">("comfyui");
@@ -128,6 +136,80 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const activeRefiner = !isKrea && availableRefiners.includes(refiner) ? refiner : "";
 
   const [preview, setPreview] = useState<StudioImage | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [lastAnchorIdx, setLastAnchorIdx] = useState<number | null>(null);
+  const [deletingBulk, setDeletingBulk] = useState(false);
+
+  useEffect(() => {
+    if (images.length === 0) {
+      setSelectMode(false);
+      setSelectedIds([]);
+      setLastAnchorIdx(null);
+      return;
+    }
+    const valid = new Set(images.map((i) => i.id));
+    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [images]);
+
+  const selectedSet = new Set(selectedIds);
+  const allSelected = images.length > 0 && selectedIds.length === images.length;
+
+  const toggleSelectAt = (idx: number, shiftKey: boolean) => {
+    const target = images[idx];
+    if (!target) return;
+    if (shiftKey && lastAnchorIdx !== null) {
+      const start = Math.min(lastAnchorIdx, idx);
+      const end = Math.max(lastAnchorIdx, idx);
+      const rangeIds = images.slice(start, end + 1).map((i) => i.id);
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+    } else {
+      setSelectedIds((prev) =>
+        prev.includes(target.id)
+          ? prev.filter((id) => id !== target.id)
+          : [...prev, target.id]
+      );
+      setLastAnchorIdx(idx);
+    }
+  };
+
+  const handleToggleAll = () => {
+    if (allSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(images.map((i) => i.id));
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0 || deletingBulk) return;
+    setDeletingBulk(true);
+    try {
+      const ok = await onDeleteSelected(selectedIds);
+      if (ok) {
+        setSelectedIds([]);
+        setSelectMode(false);
+        setLastAnchorIdx(null);
+      }
+    } finally {
+      setDeletingBulk(false);
+    }
+  };
+
+  const handleDeleteAll = async () => {
+    if (images.length === 0 || deletingBulk) return;
+    setDeletingBulk(true);
+    try {
+      const ok = await onDeleteAll();
+      if (ok) {
+        setSelectedIds([]);
+        setSelectMode(false);
+        setLastAnchorIdx(null);
+      }
+    } finally {
+      setDeletingBulk(false);
+    }
+  };
 
   useEffect(() => {
     if (!settings) return;
@@ -502,19 +584,97 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       {/* Right Gallery Canvas */}
       <div className="flex-1 min-w-0 overflow-y-auto p-6">
         <div className="max-w-5xl mx-auto space-y-5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[12px] text-zinc-400">
               <span>만든 이미지</span>
               <Badge variant="secondary">{images.length}장</Badge>
+              {selectMode && <Badge variant="amber">{selectedIds.length}장 선택됨</Badge>}
             </div>
-            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#17171B] border border-white/[0.08] text-[11.5px] text-zinc-300 select-none">
-              {blurMedia ? (
-                <EyeOff className="w-3.5 h-3.5 text-amber-300" />
-              ) : (
-                <Eye className="w-3.5 h-3.5 text-zinc-400" />
+            <div className="flex flex-wrap items-center gap-2">
+              {images.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {selectMode ? (
+                    <>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        onClick={handleToggleAll}
+                        className="h-7 px-2.5"
+                      >
+                        {allSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-amber-300" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 text-zinc-400" />
+                        )}
+                        <span>{allSelected ? "선택 해제" : "전체 선택"}</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="destructive"
+                        disabled={selectedIds.length === 0 || deletingBulk}
+                        onClick={() => void handleBulkDelete()}
+                        className="h-7 px-2.5"
+                      >
+                        {deletingBulk ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>선택 삭제 ({selectedIds.length})</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => {
+                          setSelectMode(false);
+                          setSelectedIds([]);
+                          setLastAnchorIdx(null);
+                        }}
+                        className="h-7 px-2 text-zinc-400 hover:text-zinc-100"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>취소</span>
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          setSelectMode(true);
+                          setSelectedIds([]);
+                          setLastAnchorIdx(null);
+                        }}
+                        className="h-7 px-2.5"
+                      >
+                        <CheckSquare className="w-3.5 h-3.5 text-amber-300" />
+                        <span>선택 삭제</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="destructive-ghost"
+                        disabled={deletingBulk}
+                        onClick={() => void handleDeleteAll()}
+                        className="h-7 px-2.5 border border-rose-500/25 bg-rose-950/20 hover:bg-rose-950/45"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>전체 삭제</span>
+                      </Button>
+                    </>
+                  )}
+                </div>
               )}
-              <span>이미지 블러 처리</span>
-              <Switch checked={blurMedia} onCheckedChange={onToggleBlurMedia} />
+
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#17171B] border border-white/[0.08] text-[11.5px] text-zinc-300 select-none">
+                {blurMedia ? (
+                  <EyeOff className="w-3.5 h-3.5 text-amber-300" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 text-zinc-400" />
+                )}
+                <span>이미지 블러 처리</span>
+                <Switch checked={blurMedia} onCheckedChange={onToggleBlurMedia} />
+              </div>
             </div>
           </div>
 
@@ -546,16 +706,28 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {images.map((img) => {
+              {images.map((img, idx) => {
                 const url = toAssetUrl(img.filePath);
                 const shortModel = img.modelName
                   ? img.modelName.replace(/\.(safetensors|ckpt)$/i, "")
                   : "기본 일러스트";
+                const isSelected = selectedSet.has(img.id);
                 return (
                   <div
                     key={img.id}
-                    onClick={() => setPreview(img)}
-                    className="group rounded-xl overflow-hidden bg-[#151518] border border-white/[0.08] hover:border-white/[0.22] transition cursor-pointer flex flex-col"
+                    onClick={(e) => {
+                      if (selectMode) {
+                        toggleSelectAt(idx, e.shiftKey);
+                      } else {
+                        setPreview(img);
+                      }
+                    }}
+                    className={cn(
+                      "group rounded-xl overflow-hidden bg-[#151518] border transition cursor-pointer flex flex-col",
+                      selectMode && isSelected
+                        ? "border-amber-400 ring-2 ring-amber-400/35"
+                        : "border-white/[0.08] hover:border-white/[0.22]"
+                    )}
                   >
                     <div className="relative aspect-[3/4] bg-[#0C0C0E] overflow-hidden">
                       {url && (
@@ -564,13 +736,27 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                           alt={img.prompt}
                           className={cn(
                             "w-full h-full object-cover group-hover:scale-[1.02] transition duration-300",
-                            blurMedia && "blur-lg group-hover:blur-none"
+                            blurMedia && "blur-lg group-hover:blur-none",
+                            selectMode && isSelected && "brightness-90"
                           )}
                         />
                       )}
-                      <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/65 backdrop-blur-sm border border-white/[0.1] text-[10px] text-zinc-200 max-w-[80%] truncate">
-                        {shortModel}
-                      </span>
+                      {selectMode ? (
+                        <div
+                          className={cn(
+                            "absolute top-2 left-2 z-10 w-6 h-6 rounded-md border flex items-center justify-center shadow transition",
+                            isSelected
+                              ? "bg-amber-400 border-amber-300 text-zinc-950"
+                              : "bg-black/65 border-white/30 text-transparent hover:border-amber-300"
+                          )}
+                        >
+                          <Check className="w-4 h-4 stroke-[2.5]" />
+                        </div>
+                      ) : (
+                        <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/65 backdrop-blur-sm border border-white/[0.1] text-[10px] text-zinc-200 max-w-[80%] truncate">
+                          {shortModel}
+                        </span>
+                      )}
                       {isAnimatedImagePath(img.filePath) && (
                         <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-emerald-500/85 text-zinc-950 font-bold text-[10px] flex items-center gap-1 shadow">
                           <Film className="w-3 h-3" />
