@@ -956,9 +956,36 @@ impl Database {
     }
 
     pub fn delete_book(&self, book_id: &str) -> Result<(), String> {
+        // Collect all image and avatar paths first so their cached thumbnails in thumbs/ are also deleted
+        let mut media_paths: Vec<String> = Vec::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT file_path FROM images WHERE book_id = ?1")
+        {
+            if let Ok(rows) = stmt.query_map([book_id], |r| r.get::<_, String>(0)) {
+                for p in rows.flatten() {
+                    media_paths.push(p);
+                }
+            }
+        }
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT avatar_image_path FROM book_characters WHERE book_id = ?1 AND avatar_image_path IS NOT NULL")
+        {
+            if let Ok(rows) = stmt.query_map([book_id], |r| r.get::<_, String>(0)) {
+                for p in rows.flatten() {
+                    media_paths.push(p);
+                }
+            }
+        }
+
         self.conn
             .execute("DELETE FROM books WHERE id = ?1", [book_id])
             .map_err(|e| format!("Failed to delete book: {e}"))?;
+
+        for fp in &media_paths {
+            self.remove_image_and_thumb(fp);
+        }
 
         let dir = self.book_dir(book_id);
         if dir.exists() {
@@ -2272,10 +2299,7 @@ impl Database {
 
         if let Some((book_id, old_path, _)) = info {
             if let Some(fp) = old_path {
-                let p = Path::new(&fp);
-                if p.exists() {
-                    let _ = fs::remove_file(p);
-                }
+                self.remove_image_and_thumb(&fp);
             }
             if sync_book_text {
                 self.sync_book_characters_text(&book_id);

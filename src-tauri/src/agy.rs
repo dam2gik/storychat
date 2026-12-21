@@ -1389,6 +1389,13 @@ Important constraints:
     if src != dest_path {
         fs::copy(&src, &dest_path)
             .map_err(|e| format!("Failed to copy generated image into Book library: {e}"))?;
+        // Remove temporary copy inside ~/.gemini/antigravity-cli/brain so StoryChat is the single owner
+        if let Some(home) = dirs::home_dir() {
+            let brain_root = home.join(".gemini").join("antigravity-cli").join("brain");
+            if src.starts_with(&brain_root) {
+                let _ = fs::remove_file(&src);
+            }
+        }
     }
 
     let _ = app.emit(
