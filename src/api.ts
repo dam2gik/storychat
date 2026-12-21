@@ -13,6 +13,7 @@ import type {
   CreateBookInput,
   EmbeddedPromptEngineStatus,
   EngineInstallProgressPayload,
+  ExportImagesResult,
   ExportResult,
   GenerateStudioImageInput,
   HardwareProfile,
@@ -150,6 +151,8 @@ export const api = {
     invoke<number>("delete_images", { imageIds }),
   deleteAllBookImages: (bookId: string) =>
     invoke<number>("delete_all_book_images", { bookId }),
+  exportBookImages: (bookId: string, imageIds: string[], format: "folder" | "zip") =>
+    invoke<ExportImagesResult>("export_book_images", { bookId, imageIds, format }),
 
   listCharacters: (bookId: string) =>
     invoke<CharacterProfile[]>("list_characters", { bookId }),
@@ -179,6 +182,8 @@ export const api = {
     invoke<number>("delete_studio_images", { imageIds }),
   deleteAllStudioImages: () =>
     invoke<number>("delete_all_studio_images"),
+  exportStudioImages: (imageIds: string[], format: "folder" | "zip") =>
+    invoke<ExportImagesResult>("export_studio_images", { imageIds, format }),
   animateImage: (input: AnimateImageInput) =>
     invoke<AnimateImageResult>("animate_image", { input }),
 

@@ -10,7 +10,8 @@ mod updater;
 use db::Database;
 use models::{
     AgyStatus, AnimateImageInput, AnimateImageResult, AppSettings, Book, CharacterProfile,
-    ChatTurnResult, ComfyUiStatus, CreateBookInput, EmbeddedPromptEngineStatus, ExportResult,
+    ChatTurnResult, ComfyUiStatus, CreateBookInput, EmbeddedPromptEngineStatus,
+    ExportImagesResult, ExportResult,
     GenerateStudioImageInput, LibraryImage, LlmStatus, LocalArtEngineStatus, Message,
     SaveSettingsInput, StoryIdea, StudioImage, ThemeSuggestion, UpdateBookInput, UpdateInfo,
     UpsertCharacterInput, Work,
@@ -1580,6 +1581,40 @@ fn delete_all_book_images(state: State<'_, AppState>, book_id: String) -> Result
 }
 
 #[tauri::command]
+fn export_book_images(
+    state: State<'_, AppState>,
+    book_id: String,
+    image_ids: Vec<String>,
+    format: String,
+) -> Result<ExportImagesResult, String> {
+    let (book, images, data_dir) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        (
+            db.get_book(&book_id)?,
+            db.list_images(&book_id)?,
+            db.data_dir.clone(),
+        )
+    };
+    let id_set: std::collections::HashSet<String> = image_ids.into_iter().collect();
+    let selected: Vec<(String, String)> = images
+        .into_iter()
+        .filter(|img| id_set.contains(&img.id))
+        .map(|img| {
+            let label = if !img.scene_title.trim().is_empty() {
+                img.scene_title
+            } else {
+                img.caption
+            };
+            (img.file_path, label)
+        })
+        .collect();
+
+    let res = export::export_images_bundle(&selected, &book.title, &format, &data_dir)?;
+    let _ = export::open_path_in_explorer(&res.path);
+    Ok(res)
+}
+
+#[tauri::command]
 fn list_characters(
     state: State<'_, AppState>,
     book_id: String,
@@ -1963,6 +1998,38 @@ fn delete_studio_images(
 fn delete_all_studio_images(state: State<'_, AppState>) -> Result<usize, String> {
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
     db.delete_all_studio_images()
+}
+
+#[tauri::command]
+fn export_studio_images(
+    state: State<'_, AppState>,
+    image_ids: Vec<String>,
+    format: String,
+) -> Result<ExportImagesResult, String> {
+    let (images, data_dir) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        (db.list_studio_images()?, db.data_dir.clone())
+    };
+    let id_set: std::collections::HashSet<String> = image_ids.into_iter().collect();
+    let selected: Vec<(String, String)> = images
+        .into_iter()
+        .filter(|img| id_set.contains(&img.id))
+        .map(|img| {
+            let label = if !img.model_name.trim().is_empty() {
+                img.model_name
+                    .trim_end_matches(".safetensors")
+                    .trim_end_matches(".ckpt")
+                    .to_string()
+            } else {
+                "studio".to_string()
+            };
+            (img.file_path, label)
+        })
+        .collect();
+
+    let res = export::export_images_bundle(&selected, "Studio", &format, &data_dir)?;
+    let _ = export::open_path_in_explorer(&res.path);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2357,6 +2424,7 @@ pub fn run() {
             delete_image,
             delete_images,
             delete_all_book_images,
+            export_book_images,
             list_characters,
             upsert_character,
             delete_character,
@@ -2367,6 +2435,7 @@ pub fn run() {
             delete_studio_image,
             delete_studio_images,
             delete_all_studio_images,
+            export_studio_images,
             animate_image,
             list_works,
             transform_book_to_work,

@@ -885,6 +885,12 @@ export interface ExportResult {
   format: string;
 }
 
+export interface ExportImagesResult {
+  count: number;
+  path: string;
+  format: "folder" | "zip" | string;
+}
+
 export type WorkspaceTab = "chat" | "library" | "studio";
 
 export interface BookPreset {

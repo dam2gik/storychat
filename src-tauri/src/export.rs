@@ -1,5 +1,5 @@
 use crate::db::Database;
-use crate::models::{Book, ExportResult, LibraryImage, Work};
+use crate::models::{Book, ExportImagesResult, ExportResult, LibraryImage, Work};
 use base64::Engine;
 use chrono::Utc;
 use regex::Regex;
@@ -455,4 +455,147 @@ pub fn open_path_in_explorer(target_path: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+pub fn export_images_bundle(
+    items: &[(String, String)],
+    bundle_label: &str,
+    format: &str,
+    fallback_root: &Path,
+) -> Result<ExportImagesResult, String> {
+    if items.is_empty() {
+        return Err("추출할 이미지를 먼저 선택해 주세요.".to_string());
+    }
+
+    let base_out = dirs::download_dir()
+        .or_else(dirs::picture_dir)
+        .unwrap_or_else(|| fallback_root.join("exports"));
+    fs::create_dir_all(&base_out)
+        .map_err(|e| format!("내보내기 폴더를 준비하지 못했어요: {e}"))?;
+
+    let slug = sanitize_filename(bundle_label);
+    let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let bundle_name = format!("StoryChat_{slug}_{stamp}");
+    let is_zip = format.trim().eq_ignore_ascii_case("zip");
+
+    let staging_dir = if is_zip {
+        std::env::temp_dir().join(format!("{bundle_name}_stage"))
+    } else {
+        base_out.join(&bundle_name)
+    };
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("추출 폴더를 만들지 못했어요: {e}"))?;
+
+    let mut copied = 0usize;
+    for (idx, (src_str, label)) in items.iter().enumerate() {
+        let src = Path::new(src_str.trim());
+        if !src.is_file() {
+            continue;
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_lowercase();
+        let item_slug = sanitize_filename(label);
+        let short_slug: String = item_slug.chars().take(36).collect();
+        let file_name = if short_slug.is_empty() || short_slug == "storychat_work" {
+            format!("{:02}.{ext}", idx + 1)
+        } else {
+            format!("{:02}_{short_slug}.{ext}", idx + 1)
+        };
+        let dest = staging_dir.join(file_name);
+        if fs::copy(src, &dest).is_ok() {
+            copied += 1;
+        }
+    }
+
+    if copied == 0 {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err("추출할 수 있는 이미지 파일을 찾지 못했어요.".to_string());
+    }
+
+    if is_zip {
+        let zip_path = base_out.join(format!("{bundle_name}.zip"));
+        let mut tar_cmd = std::process::Command::new("tar");
+        tar_cmd
+            .current_dir(&staging_dir)
+            .args(["-a", "-cf", &zip_path.to_string_lossy(), "."]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            tar_cmd.creation_flags(0x08000000);
+        }
+        let mut packed = tar_cmd
+            .status()
+            .map(|s| s.success() && zip_path.is_file())
+            .unwrap_or(false);
+
+        #[cfg(target_os = "windows")]
+        if !packed {
+            use std::os::windows::process::CommandExt;
+            let ps_script = format!(
+                "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
+                staging_dir.join("*").to_string_lossy().replace('\'', "''"),
+                zip_path.to_string_lossy().replace('\'', "''"),
+            );
+            packed = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                .creation_flags(0x08000000)
+                .status()
+                .map(|s| s.success() && zip_path.is_file())
+                .unwrap_or(false);
+        }
+
+        let _ = fs::remove_dir_all(&staging_dir);
+        if !packed {
+            return Err("ZIP 압축 파일을 만들지 못했어요.".to_string());
+        }
+
+        let zip_str = zip_path.to_string_lossy().to_string();
+        return Ok(ExportImagesResult {
+            count: copied,
+            path: zip_str,
+            format: "zip".to_string(),
+        });
+    }
+
+    let folder_str = staging_dir.to_string_lossy().to_string();
+    Ok(ExportImagesResult {
+        count: copied,
+        path: folder_str,
+        format: "folder".to_string(),
+    })
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_images_bundle_copies_folder_and_packs_zip() {
+        let tmp = std::env::temp_dir().join(format!("storychat_exp_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.png");
+        let b = tmp.join("b.webp");
+        fs::write(&a, b"png-bytes").unwrap();
+        fs::write(&b, b"webp-bytes").unwrap();
+
+        let items = vec![
+            (a.to_string_lossy().to_string(), "첫 장면".to_string()),
+            (b.to_string_lossy().to_string(), "모션 장면".to_string()),
+        ];
+
+        let folder_res = export_images_bundle(&items, "TestBook", "folder", &tmp).unwrap();
+        assert_eq!(folder_res.count, 2);
+        assert!(Path::new(&folder_res.path).is_dir());
+        let _ = fs::remove_dir_all(&folder_res.path);
+
+        let zip_res = export_images_bundle(&items, "TestBook", "zip", &tmp).unwrap();
+        assert_eq!(zip_res.count, 2);
+        assert!(Path::new(&zip_res.path).is_file());
+        let _ = fs::remove_file(&zip_res.path);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

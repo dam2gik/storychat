@@ -1,6 +1,6 @@
 [package]
 name = "storychat"
-version = "0.5.2"
+version = "0.5.3"
 description = "Interactive AI Story Chat & Book Creation Studio powered by agy CLI"
 authors = ["StoryChat"]
 edition = "2021"

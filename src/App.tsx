@@ -48,6 +48,7 @@ import type {
   Book,
   CharacterProfile,
   CreateBookInput,
+  ExportImagesResult,
   GenerateStudioImageInput,
   LibraryImage,
   Message,
@@ -1299,6 +1300,19 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleExportBookImages = async (
+    imageIds: string[],
+    format: "folder" | "zip"
+  ): Promise<ExportImagesResult | null> => {
+    if (!selectedBook || imageIds.length === 0) return null;
+    try {
+      return await api.exportBookImages(selectedBook.id, imageIds, format);
+    } catch (e) {
+      reportError(e);
+      return null;
+    }
+  };
+
   const handleGenerateStudioImage = async (input: GenerateStudioImageInput) => {
     if (isGeneratingStudioImg) return;
     setIsGeneratingStudioImg(true);
@@ -1367,6 +1381,19 @@ export const App: React.FC = () => {
     } catch (e) {
       reportError(e);
       return false;
+    }
+  };
+
+  const handleExportStudioImages = async (
+    imageIds: string[],
+    format: "folder" | "zip"
+  ): Promise<ExportImagesResult | null> => {
+    if (imageIds.length === 0) return null;
+    try {
+      return await api.exportStudioImages(imageIds, format);
+    } catch (e) {
+      reportError(e);
+      return null;
     }
   };
 
@@ -1663,6 +1690,7 @@ export const App: React.FC = () => {
               onDelete={handleDeleteStudioImage}
               onDeleteSelected={handleDeleteStudioImages}
               onDeleteAll={handleDeleteAllStudioImages}
+              onExportSelected={handleExportStudioImages}
               onOpenInExplorer={handleOpenInExplorer}
               />
             </Suspense>
@@ -1777,6 +1805,7 @@ export const App: React.FC = () => {
                     onDeleteImage={handleDeleteImage}
                     onDeleteImages={handleDeleteImages}
                     onDeleteAllImages={handleDeleteAllBookImages}
+                    onExportImages={handleExportBookImages}
                     onOpenInExplorer={handleOpenInExplorer}
                   />
                 </Suspense>

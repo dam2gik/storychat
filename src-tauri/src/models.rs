@@ -391,6 +391,14 @@ pub struct ExportResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportImagesResult {
+    pub count: usize,
+    pub path: String,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThemeSuggestion {
     pub name: String,
     pub tagline: String,

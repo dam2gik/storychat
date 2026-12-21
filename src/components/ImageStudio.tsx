@@ -6,7 +6,9 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FileArchive,
   Film,
+  FolderDown,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
@@ -27,6 +29,7 @@ import { LoraPicker } from "./LoraPicker";
 import {
   isAnimatedImagePath,
   type AppSettings,
+  type ExportImagesResult,
   type GenerateStudioImageInput,
   type StudioImage,
 } from "../types";
@@ -63,6 +66,10 @@ interface ImageStudioProps {
   onDelete: (imageId: string) => Promise<void>;
   onDeleteSelected: (imageIds: string[]) => Promise<boolean>;
   onDeleteAll: () => Promise<boolean>;
+  onExportSelected: (
+    imageIds: string[],
+    format: "folder" | "zip"
+  ) => Promise<ExportImagesResult | null>;
   onOpenInExplorer: (path: string) => Promise<void>;
 }
 
@@ -110,6 +117,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   onDelete,
   onDeleteSelected,
   onDeleteAll,
+  onExportSelected,
   onOpenInExplorer,
 }) => {
   const [provider, setProvider] = useState<"agy" | "comfyui">("comfyui");
@@ -140,6 +148,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [lastAnchorIdx, setLastAnchorIdx] = useState<number | null>(null);
   const [deletingBulk, setDeletingBulk] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<"folder" | "zip" | null>(null);
+  const [exportNotice, setExportNotice] = useState<ExportImagesResult | null>(null);
 
   useEffect(() => {
     if (images.length === 0) {
@@ -208,6 +218,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       }
     } finally {
       setDeletingBulk(false);
+    }
+  };
+
+  const handleBulkExport = async (format: "folder" | "zip") => {
+    if (selectedIds.length === 0 || exportingFormat) return;
+    setExportingFormat(format);
+    setExportNotice(null);
+    try {
+      const res = await onExportSelected(selectedIds, format);
+      if (res) {
+        setExportNotice(res);
+      }
+    } finally {
+      setExportingFormat(null);
     }
   };
 
@@ -610,6 +634,36 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                       </Button>
                       <Button
                         size="xs"
+                        variant="secondary"
+                        disabled={selectedIds.length === 0 || Boolean(exportingFormat)}
+                        onClick={() => void handleBulkExport("folder")}
+                        title="선택한 이미지를 폴더로 추출"
+                        className="h-7 px-2.5"
+                      >
+                        {exportingFormat === "folder" ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                        ) : (
+                          <FolderDown className="w-3.5 h-3.5 text-amber-300" />
+                        )}
+                        <span>폴더 추출</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={selectedIds.length === 0 || Boolean(exportingFormat)}
+                        onClick={() => void handleBulkExport("zip")}
+                        title="선택한 이미지를 ZIP 파일로 압축 추출"
+                        className="h-7 px-2.5"
+                      >
+                        {exportingFormat === "zip" ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                        ) : (
+                          <FileArchive className="w-3.5 h-3.5 text-sky-300" />
+                        )}
+                        <span>ZIP 추출</span>
+                      </Button>
+                      <Button
+                        size="xs"
                         variant="destructive"
                         disabled={selectedIds.length === 0 || deletingBulk}
                         onClick={() => void handleBulkDelete()}
@@ -633,7 +687,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                         className="h-7 px-2 text-zinc-400 hover:text-zinc-100"
                       >
                         <X className="w-3.5 h-3.5" />
-                        <span>취소</span>
+                        <span>완료</span>
                       </Button>
                     </>
                   ) : (
@@ -649,7 +703,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                         className="h-7 px-2.5"
                       >
                         <CheckSquare className="w-3.5 h-3.5 text-amber-300" />
-                        <span>선택 삭제</span>
+                        <span>선택</span>
                       </Button>
                       <Button
                         size="xs"
@@ -677,6 +731,36 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
               </div>
             </div>
           </div>
+
+          {exportNotice && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-950/35 border border-emerald-500/30 text-[11.5px] text-emerald-100">
+              <div className="min-w-0 truncate">
+                <span className="font-medium">
+                  {exportNotice.count}장을 {exportNotice.format === "zip" ? "ZIP으로" : "폴더로"} 추출했어요 ·{" "}
+                </span>
+                <span className="text-emerald-200/80">{exportNotice.path}</span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => void onOpenInExplorer(exportNotice.path)}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  <span>폴더 열기</span>
+                </Button>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  onClick={() => setExportNotice(null)}
+                  className="h-6 w-6 text-emerald-200/70 hover:text-white"
+                >
+                  <X className="w-3 h-3" />
+                </Button>
+              </div>
+            </div>
+          )}
 
           {/* Live Generating Placeholder */}
           {isGenerating && (
