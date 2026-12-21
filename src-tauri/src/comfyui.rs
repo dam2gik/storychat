@@ -1,6 +1,6 @@
 use crate::models::{
     AppSettings, Book, ComfyUiStatus, EngineInstallProgressPayload, ImageProgressPayload,
-    LocalArtEngineStatus, ModelDownloadProgressPayload,
+    LocalArtEngineStatus, ModelDownloadProgressPayload, StudioSampling,
 };
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -43,20 +43,26 @@ fn comfy_api_client() -> &'static reqwest::Client {
     })
 }
 
+async fn check_comfyui_queue(client: &reqwest::Client, base: &str) -> Result<bool, reqwest::Error> {
+    let response = client.get(format!("{base}/queue")).send().await?;
+    if !response.status().is_success() {
+        return Ok(false);
+    }
+
+    let queue: Value = response.json().await?;
+    Ok(queue["queue_running"].is_array() && queue["queue_pending"].is_array())
+}
+
 async fn probe_comfyui_alive(url: &str) -> Option<String> {
     let base = normalize_base_url(url);
     let client = comfy_probe_client();
-    if let Ok(resp) = client.get(format!("{base}/system_stats")).send().await {
-        if resp.status().is_success() {
-            return Some(base);
-        }
+    if matches!(check_comfyui_queue(client, &base).await, Ok(true)) {
+        return Some(base);
     }
     if base.contains(":8188") {
         let alt = "http://127.0.0.1:8000";
-        if let Ok(resp) = client.get(format!("{alt}/system_stats")).send().await {
-            if resp.status().is_success() {
-                return Some(alt.to_string());
-            }
+        if matches!(check_comfyui_queue(client, alt).await, Ok(true)) {
+            return Some(alt.to_string());
         }
     }
     None
@@ -72,16 +78,65 @@ fn configure_cmd(cmd: &mut Command) {
     }
 }
 
+pub fn standalone_comfyui_dir() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    home.join("ComfyUI")
+}
+
+/// Read ComfyUI Desktop's configured `basePath` from `%APPDATA%\ComfyUI\config.json` (if installed).
+fn comfyui_desktop_base_path() -> Option<PathBuf> {
+    let config_dir = dirs::config_dir()?;
+    let cfg_path = config_dir.join("ComfyUI").join("config.json");
+    let raw = fs::read_to_string(&cfg_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let base = val.get("basePath").and_then(|v| v.as_str())?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(base);
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn is_standalone_comfyui_ready(dir: &Path) -> bool {
+    dir.join("main.py").exists()
+        && dir
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe")
+            .exists()
+}
+
 pub fn default_comfyui_dir() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let direct = home.join("ComfyUI");
-    if direct.join("main.py").exists() || direct.join("models").join("checkpoints").exists() {
+
+    // 1) Prefer StoryChat's own standalone ComfyUI install when present & complete
+    if is_standalone_comfyui_ready(&direct) {
         return direct;
     }
-    let docs = home.join("Documents").join("ComfyUI");
-    if docs.join("models").join("checkpoints").exists() {
-        return docs;
+
+    // 2) If ComfyUI Desktop is configured via %APPDATA%\ComfyUI\config.json, match its exact basePath
+    if let Some(desktop_base) = comfyui_desktop_base_path() {
+        return desktop_base;
     }
+
+    // 3) Check common ComfyUI Desktop default user folders (Documents & OneDrive\Documents)
+    for candidate in [
+        home.join("Documents").join("ComfyUI"),
+        home.join("OneDrive").join("Documents").join("ComfyUI"),
+    ] {
+        if candidate.join("models").join("checkpoints").exists()
+            || candidate.join("models").exists()
+        {
+            return candidate;
+        }
+    }
+
+    // 4) Fallback to %USERPROFILE%\ComfyUI
     direct
 }
 
@@ -95,6 +150,39 @@ fn comfyui_desktop_exe() -> Option<PathBuf> {
         local_app.join("Programs").join("ComfyUI").join("ComfyUI.exe"),
     ];
     candidates.into_iter().find(|p| p.exists())
+}
+
+fn is_comfyui_desktop_ready() -> bool {
+    if comfyui_desktop_exe().is_none() {
+        return false;
+    }
+    if let Some(base) = comfyui_desktop_base_path() {
+        if base.join("models").exists() || base.join(".venv").exists() {
+            return true;
+        }
+    }
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    for candidate in [
+        home.join("Documents").join("ComfyUI"),
+        home.join("OneDrive").join("Documents").join("ComfyUI"),
+    ] {
+        if candidate.join("models").exists() && candidate.join(".venv").exists() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn has_nvidia_gpu() -> bool {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=name", "--format=csv,noheader"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_cmd(&mut cmd);
+    match cmd.output().await {
+        Ok(out) => out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        Err(_) => false,
+    }
 }
 
 async fn has_command(bin: &str) -> bool {
@@ -335,10 +423,9 @@ pub async fn get_local_art_engine_status(url: &str) -> LocalArtEngineStatus {
     let checkpoints_dir = install_dir.join("models").join("checkpoints");
     let diffusion_dir = install_dir.join("models").join("diffusion_models");
     let loras_dir = install_dir.join("models").join("loras");
-    let main_py = install_dir.join("main.py");
-    let venv_py = install_dir.join(".venv").join("Scripts").join("python.exe");
-    let desktop_exe = comfyui_desktop_exe();
-    let installed = (main_py.exists() && venv_py.exists()) || desktop_exe.is_some();
+    let standalone_dir = standalone_comfyui_dir();
+    let standalone_ready = is_standalone_comfyui_ready(&standalone_dir);
+    let desktop_ready = is_comfyui_desktop_ready();
 
     let mut models = scan_local_checkpoints(&checkpoints_dir);
     for dm in scan_local_checkpoints(&diffusion_dir) {
@@ -357,6 +444,8 @@ pub async fn get_local_art_engine_status(url: &str) -> LocalArtEngineStatus {
             api_status = alt;
         }
     }
+
+    let installed = standalone_ready || desktop_ready || api_status.available;
 
     for ckpt in api_status.checkpoints {
         if !models.iter().any(|m| m.eq_ignore_ascii_case(&ckpt)) {
@@ -429,25 +518,33 @@ pub async fn start_local_art_engine(url: &str) -> Result<LocalArtEngineStatus, S
         return Err("로컬 화풍 도우미가 아직 설치되어 있지 않아요. 먼저 설치해 주세요.".to_string());
     }
 
-    let install_dir = default_comfyui_dir();
-    let python_exe = install_dir.join(".venv").join("Scripts").join("python.exe");
+    let standalone_dir = standalone_comfyui_dir();
+    let python_exe = standalone_dir.join(".venv").join("Scripts").join("python.exe");
 
-    if python_exe.exists() && install_dir.join("main.py").exists() {
+    if python_exe.exists() && standalone_dir.join("main.py").exists() {
+        let mut args = vec!["main.py", "--listen", "127.0.0.1", "--port", "8188"];
+        if !has_nvidia_gpu().await {
+            args.push("--cpu");
+        }
         let mut cmd = Command::new(&python_exe);
-        cmd.current_dir(&install_dir)
-            .args(["main.py", "--listen", "127.0.0.1", "--port", "8188"])
+        cmd.current_dir(&standalone_dir)
+            .args(&args)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         configure_cmd(&mut cmd);
 
         cmd.spawn()
             .map_err(|_| "로컬 화풍 도우미를 시작하지 못했어요.".to_string())?;
-    } else if let Some(desktop_exe) = comfyui_desktop_exe() {
-        std::process::Command::new(&desktop_exe)
-            .spawn()
-            .map_err(|_| "ComfyUI 데스크톱 앱을 실행하지 못했어요.".to_string())?;
+    } else if is_comfyui_desktop_ready() {
+        if let Some(desktop_exe) = comfyui_desktop_exe() {
+            std::process::Command::new(&desktop_exe)
+                .spawn()
+                .map_err(|_| "ComfyUI 데스크톱 앱을 실행하지 못했어요.".to_string())?;
+        } else {
+            return Err("로컬 화풍 도우미 실행 파일을 찾지 못했어요.".to_string());
+        }
     } else {
-        return Err("로컬 화풍 도우미 실행 파일을 찾지 못했어요.".to_string());
+        return Err("로컬 화풍 도우미가 아직 설치되지 않았어요. 설정에서 독립 엔진을 설치해 주세요.".to_string());
     }
 
     // Wait up to 45s for cold boot (PyTorch + ComfyUI init on Windows can take 20-35s)
@@ -471,14 +568,8 @@ pub async fn ensure_local_art_engine_running(
         return Ok(active);
     }
 
-    let install_dir = default_comfyui_dir();
-    let installed = (install_dir.join("main.py").exists()
-        && install_dir
-            .join(".venv")
-            .join("Scripts")
-            .join("python.exe")
-            .exists())
-        || comfyui_desktop_exe().is_some();
+    let standalone_dir = standalone_comfyui_dir();
+    let installed = is_standalone_comfyui_ready(&standalone_dir) || is_comfyui_desktop_ready();
 
     if !installed {
         return Err(
@@ -508,106 +599,204 @@ pub async fn ensure_local_art_engine_running(
     Err("로컬 화풍 도우미가 아직 준비 중이에요. 잠시 후 다시 시도해 주세요.".to_string())
 }
 
-async fn download_and_launch_comfyui_desktop(
+const COMFYUI_SOURCE_ZIP_URL: &str =
+    "https://github.com/comfyanonymous/ComfyUI/archive/refs/heads/master.zip";
+const UV_WINDOWS_ZIP_URL: &str =
+    "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
+
+async fn download_engine_archive(
     app: &AppHandle,
-) -> Result<LocalArtEngineStatus, String> {
-    let emit = |status: &str, step: &str, detail: &str| {
+    step: &str,
+    label: &str,
+    url: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|_| "설치 임시 폴더를 만들지 못했어요.".to_string())?;
+    }
+    let emit = |detail: String| {
         let _ = app.emit(
             "engine-install-progress",
             EngineInstallProgressPayload {
-                status: status.to_string(),
+                status: "installing".to_string(),
                 step: step.to_string(),
-                detail: detail.to_string(),
+                detail,
             },
         );
     };
-
-    emit(
-        "installing",
-        "1/2",
-        "공식 ComfyUI 설치 프로그램을 내려받는 중이에요...",
-    );
+    emit(format!("{label} 내려받는 중이에요..."));
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .user_agent("StoryChat/0.1")
+        .timeout(Duration::from_secs(900))
+        .user_agent("StoryChat/0.5")
         .build()
-        .map_err(|_| "설치 프로그램 다운로드를 준비하지 못했어요.".to_string())?;
+        .map_err(|_| "다운로드를 준비하지 못했어요.".to_string())?;
 
     let mut resp = client
-        .get("https://download.comfy.org/windows/nsis/x64")
+        .get(url)
         .send()
         .await
-        .map_err(|_| "공식 ComfyUI 설치 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.".to_string())?;
+        .map_err(|_| format!("{label} 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요."))?;
 
     if !resp.status().is_success() {
-        return Err("ComfyUI 설치 파일을 내려받지 못했어요. 잠시 후 다시 시도해 주세요.".to_string());
+        return Err(format!("{label} 파일을 받지 못했어요."));
     }
 
-    let installer_path = std::env::temp_dir().join("StoryChat_ComfyUI_Setup.exe");
     let total = resp.content_length().unwrap_or(0);
-    let mut file = File::create(&installer_path)
-        .map_err(|_| "설치 파일을 임시 폴더에 저장하지 못했어요.".to_string())?;
-
+    let tmp = dest.with_extension("part");
+    let mut file = File::create(&tmp).map_err(|_| "임시 파일을 만들지 못했어요.".to_string())?;
     let mut downloaded: u64 = 0;
     let mut last_pct: u8 = 0;
+
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|_| "설치 파일 다운로드 중 연결이 끊어졌어요.".to_string())?
+        .map_err(|_| format!("{label} 다운로드 중 연결이 끊어졌어요."))?
     {
         file.write_all(&chunk)
-            .map_err(|_| "설치 파일 저장 중 문제가 생겼어요.".to_string())?;
+            .map_err(|_| "설치 파일 저장 중 문제가 생겼어요. 디스크 용량을 확인해 주세요.".to_string())?;
         downloaded += chunk.len() as u64;
-        let pct = if total > 0 {
-            ((downloaded * 100) / total).min(100) as u8
-        } else {
-            0
-        };
-        if pct >= last_pct.saturating_add(3) || pct == 100 {
-            last_pct = pct;
-            emit(
-                "installing",
-                "1/2",
-                &format!("공식 ComfyUI 설치 파일을 내려받는 중이에요... ({pct}%)"),
-            );
+        if total > 0 {
+            let pct = ((downloaded * 100) / total).min(100) as u8;
+            if pct >= last_pct.saturating_add(4) || pct == 100 {
+                last_pct = pct;
+                emit(format!("{label} 내려받는 중이에요... ({pct}%)"));
+            }
         }
     }
     file.flush().ok();
     drop(file);
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&tmp, dest).map_err(|_| "다운로드한 파일을 정리하지 못했어요.".to_string())?;
+    Ok(())
+}
 
-    emit(
-        "installing",
-        "2/2",
-        "설치 마법사를 열었어요! 안내에 따라 설치를 마친 뒤 새로고침을 눌러 주세요.",
-    );
+async fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest_dir).map_err(|_| "압축 해제 폴더를 만들지 못했어요.".to_string())?;
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd
+        .args([
+            "-xf",
+            &zip_path.to_string_lossy(),
+            "-C",
+            &dest_dir.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_cmd(&mut tar_cmd);
 
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new(&installer_path)
-            .spawn()
-            .map_err(|_| "ComfyUI 설치 프로그램을 실행하지 못했어요.".to_string())?;
+    let ok = tar_cmd
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        return Ok(());
     }
 
-    emit(
-        "done",
-        "안내",
-        "ComfyUI 설치 창이 열렸어요. 설치가 끝나면 새로고침 버튼을 눌러 주세요!",
-    );
-    Ok(get_local_art_engine_status("http://127.0.0.1:8188").await)
+    // Fallback to PowerShell Expand-Archive if tar is unavailable
+    #[cfg(target_os = "windows")]
+    {
+        let mut ps = Command::new("powershell");
+        ps.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                zip_path.to_string_lossy().replace('\'', "''"),
+                dest_dir.to_string_lossy().replace('\'', "''")
+            ),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        configure_cmd(&mut ps);
+        if ps.status().await.map(|s| s.success()).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    Err("압축 해제에 실패했어요.".to_string())
+}
+
+fn merge_dir_preserving_existing(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|_| "설치 폴더를 만들지 못했어요.".to_string())?;
+    let entries = fs::read_dir(src).map_err(|_| "압축 해제된 파일을 읽지 못했어요.".to_string())?;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            if !to.exists() {
+                if fs::rename(&from, &to).is_err() {
+                    merge_dir_preserving_existing(&from, &to)?;
+                }
+            } else {
+                merge_dir_preserving_existing(&from, &to)?;
+            }
+        } else if !to.exists() || entry.file_name() == "main.py" || entry.file_name() == "requirements.txt" {
+            if to.exists() {
+                let _ = fs::remove_file(&to);
+            }
+            if fs::rename(&from, &to).is_err() {
+                fs::copy(&from, &to)
+                    .map_err(|_| "엔진 파일 복사에 실패했어요.".to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                return Some(p);
+            }
+        } else if p.is_dir() {
+            if let Some(found) = find_file_recursive(&p, target_name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+async fn ensure_uv_binary(app: &AppHandle, install_dir: &Path) -> Result<PathBuf, String> {
+    if has_command("uv").await {
+        return Ok(PathBuf::from("uv"));
+    }
+    let tools_dir = install_dir.join(".tools").join("uv");
+    if let Some(existing) = find_file_recursive(&tools_dir, "uv.exe") {
+        return Ok(existing);
+    }
+
+    let zip_path = tools_dir.join("uv-win64.zip");
+    download_engine_archive(
+        app,
+        "2/4",
+        "Python 자동 설치 도구(uv)",
+        UV_WINDOWS_ZIP_URL,
+        &zip_path,
+    )
+    .await?;
+
+    extract_zip_archive(&zip_path, &tools_dir).await?;
+    let _ = fs::remove_file(&zip_path);
+
+    find_file_recursive(&tools_dir, "uv.exe")
+        .ok_or_else(|| "Python 자동 설치 도구(uv.exe)를 찾지 못했어요.".to_string())
 }
 
 pub async fn install_local_art_engine(app: &AppHandle) -> Result<LocalArtEngineStatus, String> {
-    let has_git = has_command("git").await;
-    let has_py_or_uv = has_command("uv").await || has_command("python").await;
-
-    // On a regular Windows user's PC without git/Python, automatically download & launch
-    // the official all-in-one ComfyUI Desktop installer (zero prerequisites needed!).
-    if !has_git || !has_py_or_uv {
-        return download_and_launch_comfyui_desktop(app).await;
-    }
-
-    let install_dir = default_comfyui_dir();
+    // Always install StoryChat's self-contained standalone ComfyUI into `%USERPROFILE%\ComfyUI`
+    // (requires ZERO pre-installed git/Python/ComfyUI Desktop — works cleanly on any fresh Windows PC!)
+    let install_dir = standalone_comfyui_dir();
     let checkpoints_dir = install_dir.join("models").join("checkpoints");
 
     let emit = |status: &str, step: &str, detail: &str| {
@@ -621,38 +810,77 @@ pub async fn install_local_art_engine(app: &AppHandle) -> Result<LocalArtEngineS
         );
     };
 
-    emit("installing", "1/3", "로컬 화풍 도우미 파일을 내려받는 중이에요...");
+    // Step 1/4: Download ComfyUI source (git if available & folder empty, else zero-prereq ZIP)
+    emit("installing", "1/4", "로컬 화풍 도우미(ComfyUI)를 내려받는 중이에요...");
     if !install_dir.join("main.py").exists() {
-        let mut git_cmd = Command::new("git");
-        git_cmd
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "https://github.com/comfyanonymous/ComfyUI.git",
-                &install_dir.to_string_lossy(),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_cmd(&mut git_cmd);
-        let out = git_cmd
-            .output()
-            .await
-            .map_err(|_| "설치에 필요한 git을 실행하지 못했어요.".to_string())?;
-        if !out.status.success() {
-            return Err("로컬 화풍 도우미를 내려받지 못했어요. 인터넷 연결을 확인해 주세요.".to_string());
+        let mut cloned = false;
+        let dir_is_empty = !install_dir.exists()
+            || fs::read_dir(&install_dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+        if dir_is_empty && has_command("git").await {
+            let mut git_cmd = Command::new("git");
+            git_cmd
+                .args([
+                    "clone",
+                    "--depth",
+                    "1",
+                    "https://github.com/comfyanonymous/ComfyUI.git",
+                    &install_dir.to_string_lossy(),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_cmd(&mut git_cmd);
+            if let Ok(out) = git_cmd.output().await {
+                cloned = out.status.success() && install_dir.join("main.py").exists();
+            }
+        }
+
+        if !cloned {
+            let tmp_root = std::env::temp_dir().join(format!("storychat_comfy_{}", Uuid::new_v4()));
+            let zip_path = tmp_root.join("comfyui-master.zip");
+            let extract_dir = tmp_root.join("extracted");
+            download_engine_archive(
+                app,
+                "1/4",
+                "로컬 화풍 엔진(ComfyUI)",
+                COMFYUI_SOURCE_ZIP_URL,
+                &zip_path,
+            )
+            .await?;
+            emit("installing", "1/4", "화풍 엔진 파일 압축을 푸는 중이에요...");
+            extract_zip_archive(&zip_path, &extract_dir).await?;
+            let source_root = if extract_dir.join("ComfyUI-master").join("main.py").exists() {
+                extract_dir.join("ComfyUI-master")
+            } else {
+                find_file_recursive(&extract_dir, "main.py")
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .ok_or_else(|| "압축 해제된 ComfyUI 파일을 찾지 못했어요.".to_string())?
+            };
+            merge_dir_preserving_existing(&source_root, &install_dir)?;
+            let _ = fs::remove_dir_all(&tmp_root);
         }
     }
 
-    let _ = fs::create_dir_all(&checkpoints_dir);
+    if !install_dir.join("main.py").exists() {
+        return Err("로컬 화풍 도우미 설치 파일을 준비하지 못했어요. 인터넷 연결을 확인해 주세요.".to_string());
+    }
 
-    emit("installing", "2/3", "실행 환경을 준비하는 중이에요...");
+    let _ = fs::create_dir_all(&checkpoints_dir);
+    let _ = fs::create_dir_all(install_dir.join("models").join("diffusion_models"));
+    let _ = fs::create_dir_all(install_dir.join("models").join("loras"));
+
+    // Step 2/4: Ensure standalone `uv` (downloads ~18MB uv.exe automatically if not installed)
+    let uv_bin = ensure_uv_binary(app, &install_dir).await?;
+
+    // Step 3/4: Create isolated Python 3.12 virtual environment (uv downloads Python 3.12 automatically!)
+    emit("installing", "3/4", "전용 Python 3.12 실행 환경을 준비하는 중이에요...");
     let venv_py = install_dir.join(".venv").join("Scripts").join("python.exe");
     if !venv_py.exists() {
-        let mut uv_venv = Command::new("uv");
+        let mut uv_venv = Command::new(&uv_bin);
         uv_venv
             .current_dir(&install_dir)
-            .args(["venv", ".venv", "--python", "3.12"])
+            .args(["venv", ".venv", "--python", "3.12", "--python-preference", "managed"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_cmd(&mut uv_venv);
@@ -664,116 +892,113 @@ pub async fn install_local_art_engine(app: &AppHandle) -> Result<LocalArtEngineS
             .unwrap_or(false);
 
         if !uv_ok {
-            let mut py_venv = Command::new("python");
-            py_venv
+            // Retry allowing system Python if managed download was blocked
+            let mut uv_venv_any = Command::new(&uv_bin);
+            uv_venv_any
                 .current_dir(&install_dir)
-                .args(["-m", "venv", ".venv"])
+                .args(["venv", ".venv", "--python", "3.12"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            configure_cmd(&mut py_venv);
-            let out = py_venv
+            configure_cmd(&mut uv_venv_any);
+            let out = uv_venv_any
                 .output()
                 .await
                 .map_err(|_| "Python 실행 환경을 만들지 못했어요.".to_string())?;
             if !out.status.success() {
-                return Err("실행 환경 생성 중 문제가 생겼어요.".to_string());
+                let err_detail = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "Python 실행 환경을 만들지 못했어요. ({})",
+                    err_detail.chars().take(120).collect::<String>()
+                ));
             }
         }
     }
 
+    // Step 4/4: Install PyTorch (CUDA for NVIDIA GPUs, CPU otherwise) + ComfyUI dependencies
+    let has_nvidia = has_nvidia_gpu().await;
     emit(
         "installing",
-        "3/3",
-        "화풍 구성 요소를 설치하고 있어요... (처음 한 번만 몇 분 걸려요)",
+        "4/4",
+        if has_nvidia {
+            "GPU 가속(PyTorch CUDA) 및 화풍 구성 요소를 설치하고 있어요... (처음 1회 2~5분 걸려요)"
+        } else {
+            "화풍 구성 요소(PyTorch)를 설치하고 있어요... (처음 1회 2~4분 걸려요)"
+        },
     );
-    let mut uv_torch = Command::new("uv");
+
+    let mut torch_args = vec![
+        "pip",
+        "install",
+        "--python",
+        ".venv\\Scripts\\python.exe",
+        "torch",
+        "torchvision",
+        "torchaudio",
+    ];
+    if has_nvidia {
+        torch_args.push("--index-url");
+        torch_args.push("https://download.pytorch.org/whl/cu126");
+    }
+
+    let mut uv_torch = Command::new(&uv_bin);
     uv_torch
+        .current_dir(&install_dir)
+        .args(&torch_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_cmd(&mut uv_torch);
+    let torch_out = uv_torch
+        .output()
+        .await
+        .map_err(|_| "PyTorch 설치를 실행하지 못했어요.".to_string())?;
+    if !torch_out.status.success() {
+        let err_detail = String::from_utf8_lossy(&torch_out.stderr);
+        return Err(format!(
+            "화풍 그래픽 구성 요소(PyTorch) 설치에 실패했어요. ({})",
+            err_detail.chars().take(140).collect::<String>()
+        ));
+    }
+
+    emit("installing", "4/4", "ComfyUI 필수 패키지를 마무리 설치하고 있어요...");
+    let mut uv_req = Command::new(&uv_bin);
+    uv_req
         .current_dir(&install_dir)
         .args([
             "pip",
             "install",
             "--python",
             ".venv\\Scripts\\python.exe",
-            "torch",
-            "torchvision",
-            "torchaudio",
-            "--index-url",
-            "https://download.pytorch.org/whl/cu126",
+            "-r",
+            "requirements.txt",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_cmd(&mut uv_torch);
-    let uv_torch_ok = uv_torch
+    configure_cmd(&mut uv_req);
+    let req_out = uv_req
         .output()
         .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if uv_torch_ok {
-        let mut uv_req = Command::new("uv");
-        uv_req
-            .current_dir(&install_dir)
-            .args([
-                "pip",
-                "install",
-                "--python",
-                ".venv\\Scripts\\python.exe",
-                "-r",
-                "requirements.txt",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_cmd(&mut uv_req);
-        let out = uv_req
-            .output()
-            .await
-            .map_err(|_| "필수 구성 요소 설치 중 문제가 생겼어요.".to_string())?;
-        if !out.status.success() {
-            return Err("필수 구성 요소 설치를 완료하지 못했어요.".to_string());
-        }
-    } else {
-        let pip_exe = install_dir.join(".venv").join("Scripts").join("pip.exe");
-        let mut pip_torch = Command::new(&pip_exe);
-        pip_torch
-            .current_dir(&install_dir)
-            .args([
-                "install",
-                "torch",
-                "torchvision",
-                "torchaudio",
-                "--index-url",
-                "https://download.pytorch.org/whl/cu126",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_cmd(&mut pip_torch);
-        let _ = pip_torch.output().await;
-
-        let mut pip_req = Command::new(&pip_exe);
-        pip_req
-            .current_dir(&install_dir)
-            .args(["install", "-r", "requirements.txt"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_cmd(&mut pip_req);
-        let out = pip_req
-            .output()
-            .await
-            .map_err(|_| "필수 구성 요소 설치 중 문제가 생겼어요.".to_string())?;
-        if !out.status.success() {
-            return Err("필수 구성 요소 설치를 완료하지 못했어요.".to_string());
-        }
+        .map_err(|_| "필수 구성 요소 설치 중 문제가 생겼어요.".to_string())?;
+    if !req_out.status.success() {
+        let err_detail = String::from_utf8_lossy(&req_out.stderr);
+        return Err(format!(
+            "필수 구성 요소 설치를 완료하지 못했어요. ({})",
+            err_detail.chars().take(140).collect::<String>()
+        ));
     }
 
     let bat_path = install_dir.join("start-comfyui.bat");
-    if !bat_path.exists() {
-        let _ = fs::write(
-            bat_path,
-            "@echo off\r\ncd /d \"%~dp0\"\r\n\".venv\\Scripts\\python.exe\" main.py --listen 127.0.0.1 --port 8188\r\npause\r\n",
-        );
-    }
+    let cpu_flag = if has_nvidia { "" } else { " --cpu" };
+    let _ = fs::write(
+        bat_path,
+        format!(
+            "@echo off\r\ncd /d \"%~dp0\"\r\n\".venv\\Scripts\\python.exe\" main.py --listen 127.0.0.1 --port 8188{cpu_flag}\r\npause\r\n"
+        ),
+    );
 
-    emit("done", "완료", "설치가 끝났어요! 이제 화풍 모델을 내려받아 바로 쓸 수 있어요.");
+    emit("installing", "4/4", "설치 완료! 로컬 화풍 도우미를 시작하고 있어요...");
+    let _ = start_local_art_engine("http://127.0.0.1:8188").await;
+
+    emit("done", "완료", "설치가 끝났어요! 이제 화풍 모델을 내려받아 바로 그릴 수 있어요.");
     Ok(get_local_art_engine_status("http://127.0.0.1:8188").await)
 }
 
@@ -1014,10 +1239,20 @@ pub async fn check_comfyui_status(url: &str) -> ComfyUiStatus {
     let base = normalize_base_url(url);
     let client = comfy_probe_client();
 
-    let stats_url = format!("{base}/system_stats");
-    match client.get(&stats_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let checkpoints = fetch_checkpoints(&client, &base).await;
+    let mut active_base = base.clone();
+    let mut alive = check_comfyui_queue(client, &active_base).await;
+    // Also probe ComfyUI Desktop's default port 8000 if 8188 isn't listening
+    if !matches!(alive, Ok(true)) && active_base.contains(":8188") {
+        let alt = "http://127.0.0.1:8000";
+        if matches!(check_comfyui_queue(client, alt).await, Ok(true)) {
+            active_base = alt.to_string();
+            alive = Ok(true);
+        }
+    }
+
+    match alive {
+        Ok(true) => {
+            let checkpoints = fetch_checkpoints(&client, &active_base).await;
             let msg = if checkpoints.is_empty() {
                 "연결되었지만 사용할 화풍 파일이 아직 없어요.".to_string()
             } else {
@@ -1025,20 +1260,20 @@ pub async fn check_comfyui_status(url: &str) -> ComfyUiStatus {
             };
             ComfyUiStatus {
                 available: true,
-                url: base,
+                url: active_base,
                 message: msg,
                 checkpoints,
             }
         }
-        Ok(_) => ComfyUiStatus {
+        Ok(false) => ComfyUiStatus {
             available: false,
-            url: base,
+            url: active_base,
             message: "로컬 이미지 프로그램에서 응답을 받지 못했어요.".to_string(),
             checkpoints: Vec::new(),
         },
         Err(_) => ComfyUiStatus {
             available: false,
-            url: base,
+            url: active_base,
             message: "로컬 이미지 프로그램이 아직 켜져 있지 않아요.".to_string(),
             checkpoints: Vec::new(),
         },
@@ -1140,6 +1375,47 @@ fn apply_repair(
     Ok(())
 }
 
+fn add_sdxl_refiner(workflow: &mut Value, checkpoint: &str, switch_at: f64) {
+    let mut base = workflow["3"]["inputs"].clone();
+    let steps = base["steps"].as_u64().expect("KSampler steps");
+    let split = ((steps as f64 * switch_at).round() as u64).clamp(1, steps - 1);
+    base["noise_seed"] = base["seed"].take();
+    if let Some(inputs) = base.as_object_mut() {
+        inputs.remove("seed");
+        inputs.remove("denoise");
+    }
+    base["add_noise"] = json!("enable");
+    base["start_at_step"] = json!(0);
+    base["end_at_step"] = json!(split);
+    base["return_with_leftover_noise"] = json!("enable");
+    let mut refiner = base.clone();
+    refiner["add_noise"] = json!("disable");
+    refiner["start_at_step"] = json!(split);
+    refiner["end_at_step"] = json!(steps);
+    refiner["return_with_leftover_noise"] = json!("disable");
+    refiner["model"] = json!(["11", 0]);
+    refiner["positive"] = json!(["12", 0]);
+    refiner["negative"] = json!(["13", 0]);
+    refiner["latent_image"] = json!(["3", 0]);
+
+    let width = workflow["5"]["inputs"]["width"].clone();
+    let height = workflow["5"]["inputs"]["height"].clone();
+    workflow["11"] = json!({
+        "class_type": "CheckpointLoaderSimple",
+        "inputs": {"ckpt_name": checkpoint}
+    });
+    for (id, source, score) in [("12", "6", 6.0), ("13", "7", 2.5)] {
+        let text = workflow[source]["inputs"]["text"].clone();
+        workflow[id] = json!({
+            "class_type": "CLIPTextEncodeSDXLRefiner",
+            "inputs": {"text": text, "width": width, "height": height, "clip": ["11", 1], "ascore": score}
+        });
+    }
+    workflow["3"] = json!({"class_type": "KSamplerAdvanced", "inputs": base});
+    workflow["14"] = json!({"class_type": "KSamplerAdvanced", "inputs": refiner});
+    workflow["8"]["inputs"]["samples"] = json!(["14", 0]);
+}
+
 pub async fn generate_image_via_comfyui(
     app: &AppHandle,
     settings: &AppSettings,
@@ -1159,6 +1435,7 @@ pub async fn generate_image_via_comfyui(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1174,7 +1451,20 @@ pub async fn generate_image_via_comfyui_with_options(
     size_override: Option<(i64, i64)>,
     progress_detail: Option<&str>,
     repair: Option<(&Path, &DetailRepair)>,
+    studio_sampling: Option<&StudioSampling>,
 ) -> Result<(String, PathBuf), String> {
+    let sampling = studio_sampling.cloned().unwrap_or_default();
+    let studio_seed = sampling.seed.as_deref().filter(|seed| !seed.is_empty())
+        .map(|seed| {
+            seed.parse::<u64>().map_err(|_| {
+                "시드는 0부터 18446744073709551615까지의 정수로 입력해 주세요."
+            })
+        })
+        .transpose()?;
+    let refiner_switch = sampling.refiner_switch.unwrap_or(0.8);
+    if !(0.1..=0.95).contains(&refiner_switch) {
+        return Err("Refiner 전환 시점은 10~95%로 설정해 주세요.".into());
+    }
     let _device = crate::local_llm::reserve_for_comfyui().await;
     let base = if let Some(handle) = app {
         ensure_local_art_engine_running(handle, &settings.comfyui_url, &book.id, message_id).await?
@@ -1238,7 +1528,7 @@ pub async fn generate_image_via_comfyui_with_options(
     let cfg = settings.comfyui_cfg.clamp(1.0, 15.0);
 
     // Use fixed seed override when provided (e.g. character portrait lock), else 48-bit random seed
-    let seed: u64 = seed_override.filter(|&s| s > 0).unwrap_or_else(|| {
+    let seed: u64 = studio_seed.or(seed_override.filter(|&s| s > 0)).unwrap_or_else(|| {
         let uuid_bytes = Uuid::new_v4();
         let b = uuid_bytes.as_bytes();
         u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])
@@ -1275,6 +1565,16 @@ pub async fn generate_image_via_comfyui_with_options(
     if repair.is_some() && is_diffusion_model {
         return Err("부분 보정은 SDXL 체크포인트에서 사용할 수 있어요.".into());
     }
+    let refiner = sampling.refiner.as_deref().map(str::trim).filter(|name| !name.is_empty());
+    if let Some(refiner) = refiner {
+        if is_diffusion_model || refiner.eq_ignore_ascii_case(&checkpoint) {
+            return Err("Refiner에는 베이스 모델과 별도의 SDXL Refiner 체크포인트를 선택해 주세요.".into());
+        }
+        let installed = fetch_checkpoints(client, &base).await;
+        if !refiner.to_lowercase().contains("refiner") || !installed.iter().any(|name| name == refiner) {
+            return Err("선택한 SDXL Refiner가 ComfyUI에 설치되어 있는지 확인해 주세요.".into());
+        }
+    }
     let mut workflow = if is_diffusion_model {
         let (clip_name, vae_name) =
             ensure_krea2_companions(app.ok_or("Krea 2 준비가 필요해요.")?, &client, &base, &book.id, message_id).await?;
@@ -1299,8 +1599,8 @@ pub async fn generate_image_via_comfyui_with_options(
                     "seed": seed,
                     "steps": krea_steps,
                     "cfg": 1.0,
-                    "sampler_name": "euler",
-                    "scheduler": "simple",
+                    "sampler_name": sampling.sampler.as_deref().unwrap_or("euler"),
+                    "scheduler": sampling.scheduler.as_deref().unwrap_or("simple"),
                     "denoise": 1.0,
                     "model": model_src,
                     "positive": ["6", 0],
@@ -1396,8 +1696,8 @@ pub async fn generate_image_via_comfyui_with_options(
                     "seed": seed,
                     "steps": steps,
                     "cfg": cfg,
-                    "sampler_name": "dpmpp_2m",
-                    "scheduler": "karras",
+                    "sampler_name": sampling.sampler.as_deref().unwrap_or("dpmpp_2m"),
+                    "scheduler": sampling.scheduler.as_deref().unwrap_or("karras"),
                     "denoise": 1.0,
                     "model": model_src,
                     "positive": ["6", 0],
@@ -1469,10 +1769,15 @@ pub async fn generate_image_via_comfyui_with_options(
         wf
     };
 
+    if let Some(refiner) = refiner {
+        add_sdxl_refiner(&mut workflow, refiner, refiner_switch);
+    }
+    let mut _uploaded_input_guard: Option<ComfyInputCleanupGuard> = None;
     if let Some((source, region)) = repair {
         let (w,h) = image::image_dimensions(source).map_err(|_|"원본 해상도를 읽지 못했어요.")?;
         let uploaded = upload_image_to_comfyui(client, &base, source).await?;
         apply_repair(&mut workflow, region, &uploaded, w, h)?;
+        _uploaded_input_guard = Some(ComfyInputCleanupGuard::new(uploaded));
     }
     let client_id = Uuid::new_v4().to_string();
     let queue_resp = client
@@ -1651,6 +1956,10 @@ pub async fn generate_image_via_comfyui_with_options(
     fs::write(&dest_path, &bytes)
         .map_err(|_| "보관함에 이미지를 저장하지 못했어요.".to_string())?;
 
+    // Clean up ComfyUI's temporary output file & history entry now that StoryChat saved its copy
+    cleanup_comfyui_temp_file(&img_type, &subfolder, &filename);
+    delete_comfyui_history_entry(client, &base, &prompt_id).await;
+
     let _ = app.map(|app| app.emit(
         "image-progress",
         ImageProgressPayload {
@@ -1736,6 +2045,105 @@ fn choose_video_dimensions(src_path: &Path, engine: &str) -> (i64, i64) {
             (512, 704)
         } else {
             (576, 576)
+        }
+    }
+}
+
+fn comfyui_candidate_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.iter().any(|existing: &PathBuf| existing == &p) {
+            roots.push(p);
+        }
+    };
+    push_unique(default_comfyui_dir());
+    push_unique(standalone_comfyui_dir());
+    if let Some(desktop) = comfyui_desktop_base_path() {
+        push_unique(desktop);
+    }
+    roots
+}
+
+fn sanitize_comfy_rel_path(subfolder: &str, filename: &str) -> Option<PathBuf> {
+    let clean_name = Path::new(filename.trim()).file_name()?.to_str()?;
+    if clean_name.is_empty()
+        || clean_name == "."
+        || clean_name == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return None;
+    }
+
+    let mut rel = PathBuf::new();
+    let trimmed_sub = subfolder.trim();
+    if !trimmed_sub.is_empty() {
+        for comp in Path::new(trimmed_sub).components() {
+            match comp {
+                std::path::Component::Normal(seg) => rel.push(seg),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+    }
+    rel.push(clean_name);
+    Some(rel)
+}
+
+fn cleanup_comfyui_temp_file_in_roots(
+    roots: &[PathBuf],
+    folder_type: &str,
+    subfolder: &str,
+    filename: &str,
+) -> bool {
+    let bucket = match folder_type.trim().to_lowercase().as_str() {
+        "output" | "" => "output",
+        "temp" => "temp",
+        "input" => "input",
+        _ => return false,
+    };
+    let Some(rel) = sanitize_comfy_rel_path(subfolder, filename) else {
+        return false;
+    };
+    let mut removed = false;
+    for root in roots {
+        let candidate = root.join(bucket).join(&rel);
+        if candidate.is_file() && fs::remove_file(&candidate).is_ok() {
+            removed = true;
+        }
+    }
+    removed
+}
+
+fn cleanup_comfyui_temp_file(folder_type: &str, subfolder: &str, filename: &str) {
+    let roots = comfyui_candidate_roots();
+    let _ = cleanup_comfyui_temp_file_in_roots(&roots, folder_type, subfolder, filename);
+}
+
+async fn delete_comfyui_history_entry(client: &reqwest::Client, base: &str, prompt_id: &str) {
+    let _ = client
+        .post(format!("{base}/history"))
+        .json(&json!({ "delete": [prompt_id] }))
+        .send()
+        .await;
+}
+
+/// RAII guard that removes a temporary image uploaded into ComfyUI's `input/` folder
+/// when the workflow finishes (whether it succeeded or failed).
+struct ComfyInputCleanupGuard {
+    filename: String,
+}
+
+impl ComfyInputCleanupGuard {
+    fn new(filename: String) -> Self {
+        Self { filename }
+    }
+}
+
+impl Drop for ComfyInputCleanupGuard {
+    fn drop(&mut self) {
+        if !self.filename.trim().is_empty() {
+            cleanup_comfyui_temp_file("input", "", &self.filename);
         }
     }
 }
@@ -2003,10 +2411,12 @@ pub async fn animate_image_via_comfyui(
     let b = uuid_bytes.as_bytes();
     let seed: u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0]);
 
+    let mut _uploaded_input_guard: Option<ComfyInputCleanupGuard> = None;
     let workflow = if use_wan {
         let (unet_name, clip_name, vae_name) =
             ensure_wan22_models(app, book_id, message_id).await?;
         let uploaded_name = upload_image_to_comfyui(&client, &base, source_image_path).await?;
+        _uploaded_input_guard = Some(ComfyInputCleanupGuard::new(uploaded_name.clone()));
         let length: i64 = if duration_secs >= 4 { 73 } else { 49 };
 
         let _ = app.emit(
@@ -2115,6 +2525,7 @@ pub async fn animate_image_via_comfyui(
     } else {
         let (ckpt_name, clip_name) = ensure_ltxv_models(app, book_id, message_id).await?;
         let uploaded_name = upload_image_to_comfyui(&client, &base, source_image_path).await?;
+        _uploaded_input_guard = Some(ComfyInputCleanupGuard::new(uploaded_name.clone()));
         // LTXV requires length = 8*k + 1 (57 frames @ 24fps ≈ 2.4s, 89 frames ≈ 3.7s)
         let length: i64 = if duration_secs >= 4 { 89 } else { 57 };
 
@@ -2379,6 +2790,10 @@ pub async fn animate_image_via_comfyui(
     fs::write(&dest_path, &bytes)
         .map_err(|_| "움직이는 이미지를 보관함에 저장하지 못했어요.".to_string())?;
 
+    // Clean up ComfyUI's temporary animated output & history entry once saved in StoryChat
+    cleanup_comfyui_temp_file(&img_type, &subfolder, &filename);
+    delete_comfyui_history_entry(&client, &base, &prompt_id).await;
+
     let _ = app.emit(
         "image-progress",
         ImageProgressPayload {
@@ -2396,6 +2811,64 @@ pub async fn animate_image_via_comfyui(
 #[cfg(test)]
 mod detail_tests {
     use super::*;
+
+    #[test]
+    fn comfyui_temp_file_cleanup_removes_safe_targets_and_blocks_traversal() {
+        let root = std::env::temp_dir().join(format!("storychat_cleanup_test_{}", Uuid::new_v4()));
+        let out_dir = root.join("output").join("sub");
+        let in_dir = root.join("input");
+        let outside = root.join("keep.png");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let out_file = out_dir.join("StoryChat_00001_.png");
+        let in_file = in_dir.join("storychat_i2v_abc.png");
+        fs::write(&out_file, b"png").unwrap();
+        fs::write(&in_file, b"png").unwrap();
+        fs::write(&outside, b"keep").unwrap();
+
+        let roots = vec![root.clone()];
+        assert!(cleanup_comfyui_temp_file_in_roots(&roots, "output", "sub", "StoryChat_00001_.png"));
+        assert!(!out_file.exists());
+
+        assert!(cleanup_comfyui_temp_file_in_roots(&roots, "input", "", "storychat_i2v_abc.png"));
+        assert!(!in_file.exists());
+
+        // Path traversal must be rejected and outside file untouched
+        assert!(!cleanup_comfyui_temp_file_in_roots(&roots, "output", "..", "keep.png"));
+        assert!(!cleanup_comfyui_temp_file_in_roots(&roots, "output", "", "../keep.png"));
+        assert!(outside.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sdxl_refiner_continues_at_switch_without_restarting_noise() {
+        let mut workflow = json!({
+            "3": {"inputs": {
+                "seed": 1485445455_u64, "steps": 45, "cfg": 6.5, "denoise": 1.0,
+                "sampler_name": "dpmpp_2m", "scheduler": "karras", "model": ["10", 0],
+                "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]
+            }},
+            "5": {"inputs": {"width": 768, "height": 1344}},
+            "6": {"inputs": {"text": "watercolor"}},
+            "7": {"inputs": {"text": "watermark"}},
+            "8": {"inputs": {"vae": ["4", 2], "samples": ["3", 0]}}
+        });
+        add_sdxl_refiner(&mut workflow, "sd_xl_refiner_1.0.safetensors", 0.8);
+        let base = &workflow["3"]["inputs"];
+        let refiner = &workflow["14"]["inputs"];
+        assert_eq!(base["noise_seed"], 1485445455_u64);
+        assert_eq!(base["model"], json!(["10", 0]));
+        assert_eq!(base["end_at_step"], 36);
+        assert_eq!(base["return_with_leftover_noise"], "enable");
+        assert_eq!(refiner["start_at_step"], 36);
+        assert_eq!(refiner["end_at_step"], 45);
+        assert_eq!(refiner["add_noise"], "disable");
+        assert_eq!(refiner["latent_image"], json!(["3", 0]));
+        assert_eq!(workflow["12"]["inputs"]["height"], 1344);
+        assert_eq!(workflow["8"]["inputs"]["samples"], json!(["14", 0]));
+    }
 
     #[test]
     fn repair_clips_to_canvas_and_rejects_invalid_selection() {
@@ -2431,6 +2904,12 @@ mod detail_tests {
         let dir = db.book_images_dir(&book.id).unwrap();
         let prompt="one adult lighthouse keeper in a navy coat and cap, close up portrait centered, smiling face, raising one hand in greeting, distant lighthouse, sunrise, blue ocean";
         let timer = std::time::Instant::now();
+        let studio_sampling = StudioSampling {
+            seed: Some("1485445455".into()),
+            sampler: Some("euler".into()),
+            scheduler: Some("normal".into()),
+            ..StudioSampling::default()
+        };
         let (id, original) = generate_image_via_comfyui_with_options(
             None,
             &settings,
@@ -2442,6 +2921,7 @@ mod detail_tests {
             Some((896, 640)),
             None,
             None,
+            Some(&studio_sampling),
         )
         .await
         .unwrap();
@@ -2469,6 +2949,7 @@ mod detail_tests {
             None,
             None,
             Some((&original, &region)),
+            None,
         )
         .await
         .unwrap();
@@ -2512,6 +2993,7 @@ mod detail_tests {
             None,
             None,
             Some((&output, &hand)),
+            None,
         )
         .await
         .unwrap();

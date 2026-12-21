@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   Loader2,
   MessageSquareText,
+  RefreshCw,
   Shield,
   Sparkles,
   Wand2,
@@ -41,6 +42,7 @@ import { Switch } from "@/components/ui/switch";
 interface SetupWizardProps {
   open: boolean;
   settings: AppSettings;
+  agyAvailable?: boolean;
   blurMedia: boolean;
   onSaveSettings: (input: SaveSettingsInput) => Promise<void>;
   onChangeBlurMedia: (next: boolean) => void;
@@ -104,6 +106,7 @@ function matchInstalledCheckpoint(
 export const SetupWizard: React.FC<SetupWizardProps> = ({
   open,
   settings,
+  agyAvailable = false,
   blurMedia,
   onSaveSettings,
   onChangeBlurMedia,
@@ -111,6 +114,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 }) => {
   const [step, setStep] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [liveAgyAvailable, setLiveAgyAvailable] = useState<boolean>(agyAvailable);
 
   // Step 1 state
   const [playerGender, setPlayerGender] = useState<CharacterGender>(
@@ -161,18 +165,26 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     () => backgroundTasks.filter((t) => t.status === "running"),
     [backgroundTasks]
   );
-  const artEngineInstalling = backgroundTasks.some(
-    (t) => t.id === "art-engine" && t.status === "running"
-  );
+  const artEngineTask = backgroundTasks.find((t) => t.id === "art-engine");
+  const artEngineInstalling = artEngineTask?.status === "running";
 
   // Refresh local engine statuses & hardware profile when wizard opens or downloads complete
   const refreshStatuses = async () => {
     try {
-      const [emb, art, hw] = await Promise.all([
+      const [emb, art, hw, agy] = await Promise.all([
         api.getEmbeddedPromptEngineStatus().catch(() => null),
         api.getLocalArtEngineStatus().catch(() => null),
         api.getHardwareProfile().catch(() => null),
+        api.checkAgyStatus().catch(() => null),
       ]);
+      if (agy) {
+        setLiveAgyAvailable(agy.available);
+        if (!agy.available && !settings.setupCompleted) {
+          setGeminiSupportEnabled(false);
+          setChatProvider((prev) => (prev === "agy" ? "embedded" : prev));
+          setImageProvider("comfyui");
+        }
+      }
       if (hw) {
         setHwProfile(hw);
       }
@@ -199,22 +211,23 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
     setPlayerGender(settings.playerGender || "");
     setLocalBlur(blurMedia);
     setLlmModelsDir(settings.llmModelsDir || "");
+    setLiveAgyAvailable(agyAvailable);
     setChatProvider(
       settings.chatProvider === "openai_compat"
         ? "openai_compat"
-        : settings.chatProvider === "agy"
+        : settings.chatProvider === "agy" && agyAvailable
         ? "agy"
         : "embedded"
     );
     setEmbeddedChatModel(settings.embeddedChatModel || "");
     setEmbeddedLlmGpu(settings.embeddedLlmGpu ?? true);
-    setGeminiSupportEnabled(settings.geminiSupportEnabled ?? true);
+    setGeminiSupportEnabled(agyAvailable ? settings.geminiSupportEnabled ?? true : false);
     setPerformancePreset(
       (["auto", "low", "balanced", "high"].includes(settings.performancePreset)
         ? settings.performancePreset
         : "auto") as PerformancePreset
     );
-    setImageProvider(settings.imageProvider === "agy" ? "agy" : "comfyui");
+    setImageProvider(settings.imageProvider === "agy" && agyAvailable ? "agy" : "comfyui");
     setComfyuiCheckpoint(settings.comfyuiCheckpoint || "");
     setLlmError(null);
     setArtError(null);
@@ -342,14 +355,28 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
       .installLocalArtEngine()
       .then((st) => {
         setArtEngineStatus(st);
-        downloadStore.upsert({
-          id: "art-engine",
-          kind: "art-engine",
-          title: "로컬 화풍 엔진 (ComfyUI)",
-          detail: "설치가 완료되었어요!",
-          percent: 100,
-          status: "done",
-        });
+        if (st.installed) {
+          downloadStore.upsert({
+            id: "art-engine",
+            kind: "art-engine",
+            title: "로컬 화풍 엔진 (ComfyUI)",
+            detail: st.running
+              ? "설치 및 실행 완료! 이제 아래에서 화풍 모델을 내려받아 바로 쓸 수 있어요."
+              : "설치가 완료되었어요! 아래에서 화풍 모델을 내려받아 바로 쓸 수 있어요.",
+            percent: 100,
+            status: "done",
+          });
+        } else {
+          setArtError("엔진 설치가 완전히 끝나지 않았어요. 잠시 후 다시 시도하거나 새로고침해 주세요.");
+          downloadStore.upsert({
+            id: "art-engine",
+            kind: "art-engine",
+            title: "로컬 화풍 엔진 (ComfyUI)",
+            detail: "설치 상태를 확인하지 못했어요.",
+            percent: null,
+            status: "error",
+          });
+        }
       })
       .catch((e) => {
         const msg =
@@ -661,15 +688,21 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                 {[
                   {
                     id: "embedded" as const,
-                    title: "로컬 무검열 + Gemini 서포트",
+                    title: liveAgyAvailable
+                      ? "로컬 무검열 + Gemini 서포트"
+                      : "내장 로컬 무검열 작가",
                     badge: "추천 · 무료",
-                    desc: "본문 대화는 내 PC에서 검열 없이 쓰고, Gemini가 장기 기억·선택지를 도와줘요.",
+                    desc: liveAgyAvailable
+                      ? "본문 대화는 내 PC에서 검열 없이 쓰고, Gemini가 장기 기억·선택지를 도와줘요."
+                      : "별도 프로그램 없이 내 PC에서 무료·무검열로 이야기를 써요. (가장 안정적)",
                   },
                   {
                     id: "agy" as const,
                     title: "기본 Gemini 작가",
-                    badge: "설치 불필요",
-                    desc: "용량 다운로드 없이 바로 시작! 일상·판타지·일반 로맨스에 가장 똑똑해요.",
+                    badge: liveAgyAvailable ? "연결됨" : "CLI 미설치",
+                    desc: liveAgyAvailable
+                      ? "용량 다운로드 없이 바로 시작! 일상·판타지·일반 로맨스에 가장 똑똑해요."
+                      : "이 PC에 Gemini CLI(agy)가 없어 바로 사용할 수 없어요. 로컬 작가를 추천해요.",
                   },
                   {
                     id: "openai_compat" as const,
@@ -824,11 +857,14 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                           Gemini 기억·선택지 서포트
                         </div>
                         <p className="text-[11px] text-zinc-400 mt-0.5">
-                          긴 이야기도 잊지 않게 뒤에서 요약·선택지를 챙겨요.
+                          {liveAgyAvailable
+                            ? "긴 이야기도 잊지 않게 뒤에서 요약·선택지를 챙겨요."
+                            : "이 PC엔 Gemini CLI가 없어 로컬 모델 단독 모드로 자동 설정되었어요."}
                         </p>
                       </div>
                       <Switch
-                        checked={geminiSupportEnabled}
+                        disabled={!liveAgyAvailable}
+                        checked={liveAgyAvailable && geminiSupportEnabled}
                         onCheckedChange={setGeminiSupportEnabled}
                       />
                     </div>
@@ -1048,8 +1084,10 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                   {
                     id: "agy" as const,
                     title: "기본 AI 일러스트",
-                    badge: "설치 불필요",
-                    desc: "무거운 화풍 모델 설치 없이 바로 장면에 어울리는 이미지를 만들어줘요.",
+                    badge: liveAgyAvailable ? "연결됨" : "CLI 미설치",
+                    desc: liveAgyAvailable
+                      ? "무거운 화풍 모델 설치 없이 바로 장면에 어울리는 이미지를 만들어줘요."
+                      : "이 PC에 Gemini CLI(agy)가 없어 로컬 화풍(ComfyUI) 사용을 권장해요.",
                   },
                 ].map((opt) => {
                   const active = imageProvider === opt.id;
@@ -1106,38 +1144,52 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
                           )}
                         />
                         {artEngineStatus?.installed
-                          ? `로컬 화풍 엔진 준비 완료 · 설치된 화풍 모델 ${artEngineStatus.installedModels.length}개`
+                          ? `로컬 화풍 엔진 준비 완료${artEngineStatus.running ? " (실행 중)" : ""} · 화풍 모델 ${artEngineStatus.installedModels.length}개`
                           : artEngineInstalling
-                          ? "로컬 화풍 엔진(ComfyUI)을 백그라운드에서 설치하고 있어요..."
+                          ? "독립 화풍 엔진(ComfyUI)을 자동 설치하고 있어요..."
                           : "로컬 화풍 엔진(ComfyUI)이 아직 설치되지 않았어요"}
                       </div>
                       <p className="text-[11px] text-zinc-400 mt-0.5">
-                        {artEngineStatus?.installed
+                        {artEngineInstalling && artEngineTask?.detail
+                          ? artEngineTask.detail
+                          : artEngineStatus?.installed
                           ? "아래에서 기본으로 쓸 화풍 모델을 고르거나 원하는 모델을 바로 추가할 수 있어요."
-                          : "버튼 한 번이면 자동 설치되며, 설치가 진행되는 동안 다음 단계로 넘어가셔도 돼요."}
+                          : "별도 프로그램(Git·Python·Desktop 앱) 없이 앱 안에서 독립 엔진이 한 번에 자동 설치돼요."}
                       </p>
                     </div>
-                    {!artEngineStatus?.installed && (
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <Button
                         type="button"
-                        size="sm"
-                        disabled={artEngineInstalling}
-                        onClick={handleInstallComfyUi}
-                        className="shrink-0 h-8 text-[12px]"
+                        size="icon-xs"
+                        variant="ghost"
+                        title="설치 상태 새로고침"
+                        onClick={() => void refreshStatuses()}
+                        className="h-8 w-8 text-zinc-400 hover:text-zinc-100"
                       >
-                        {artEngineInstalling ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
-                            설치 중
-                          </>
-                        ) : (
-                          <>
-                            <Download className="w-3.5 h-3.5 mr-1" />
-                            엔진 설치
-                          </>
-                        )}
+                        <RefreshCw className="w-3.5 h-3.5" />
                       </Button>
-                    )}
+                      {!artEngineStatus?.installed && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={artEngineInstalling}
+                          onClick={handleInstallComfyUi}
+                          className="shrink-0 h-8 text-[12px]"
+                        >
+                          {artEngineInstalling ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
+                              설치 중
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3.5 h-3.5 mr-1" />
+                              독립 엔진 자동 설치
+                            </>
+                          )}
+                        </Button>
+                      )}
+                    </div>
                   </div>
 
                   {artError && (

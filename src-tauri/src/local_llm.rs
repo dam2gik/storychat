@@ -280,18 +280,18 @@ fn fast_local_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Ask local ComfyUI (if running) to unload cached diffusion models from VRAM so the local LLM
-/// gets the full discrete GPU memory without WDDM shared-RAM slowdowns.
+/// Ask local ComfyUI (if running on either standalone 8188 or Desktop 8000) to unload cached
+/// diffusion models from VRAM so the local LLM gets full discrete GPU memory.
 pub async fn free_comfyui_vram() {
     let client = fast_local_http_client();
-    let _ = client
-        .post("http://127.0.0.1:8188/free")
-        .json(&serde_json::json!({
-            "unload_models": true,
-            "free_memory": true
-        }))
-        .send()
-        .await;
+    let payload = serde_json::json!({
+        "unload_models": true,
+        "free_memory": true
+    });
+    let _ = tokio::join!(
+        client.post("http://127.0.0.1:8188/free").json(&payload).send(),
+        client.post("http://127.0.0.1:8000/free").json(&payload).send(),
+    );
 }
 
 pub type DeviceGuard = tokio::sync::MutexGuard<'static, ()>;

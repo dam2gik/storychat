@@ -1755,6 +1755,13 @@ export const App: React.FC = () => {
             defaultPlayerName={settings?.playerName || ""}
             defaultPlayerPersona={settings?.playerPersona || ""}
             savedPersonas={settings?.savedPersonas || []}
+            defaultImageProvider={
+              settings?.imageProvider === "comfyui" ? "comfyui" : "agy"
+            }
+            defaultImageModel={settings?.comfyuiCheckpoint || ""}
+            defaultLoraName={settings?.comfyuiLora || ""}
+            defaultLoraStrength={settings?.comfyuiLoraStrength ?? 0.75}
+            agyAvailable={agyStatus?.available ?? false}
             onClose={() => setBookModalOpen(false)}
             onCreate={handleCreateBook}
             onUpdate={handleUpdateBook}
@@ -1787,6 +1794,7 @@ export const App: React.FC = () => {
           <SetupWizard
             open={setupWizardOpen}
             settings={settings}
+            agyAvailable={agyStatus?.available ?? false}
             blurMedia={blurMedia}
             onSaveSettings={handleSaveSettings}
             onChangeBlurMedia={handleToggleBlurMedia}

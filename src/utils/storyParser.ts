@@ -2,83 +2,80 @@ export type StorySegment =
   | { type: "narration"; text: string }
   | { type: "dialogue"; speaker: string; text: string };
 
-/**
- * Splits a narrative response into ambient narration (laid on the stage floor)
- * and character speech bubbles (`Speaker: "Dialogue"` or standalone `"Dialogue"`).
- */
-export function parseStorySegments(content: string): StorySegment[] {
-  const rawLines = content.split(/\r?\n/);
-  const segments: StorySegment[] = [];
-  let narrationBuf: string[] = [];
+const closingQuotes: Record<string, string> = { '"': '"', '“': '”', '「': '」', '『': '』' };
 
-  const flushNarration = () => {
-    const joined = narrationBuf.join("\n").trim();
-    if (joined) {
-      segments.push({ type: "narration", text: joined });
-    }
-    narrationBuf = [];
+// Match the label independently of the speech: Markdown may put the colon on
+// either side of the closing **. Do not normalize the stored story or its prose.
+const label = /^(?:[-•]\s*)?(?:\*\*)?\[?([가-힣a-zA-Z0-9_·()]+(?: [가-힣a-zA-Z0-9_·()]+)*)\]?(?:\*\*)?\s*[:：]?(?:\*\*)?$/;
+function speakerName(raw: string): string {
+  if (raw.length > 32) return "";
+  const name = raw.match(label)?.[1] ?? "";
+  return name.length <= 18 ? name : "";
+}
+
+/** Quotes end at their matching delimiter, even when narration follows on the same line. */
+export function parseStorySegments(content: string, streaming = false): StorySegment[] {
+  const lines = content.split(/\r?\n/);
+  const segments: StorySegment[] = [];
+  let narration: string[] = [];
+
+  const flush = () => {
+    const text = narration.join("\n").trim();
+    if (text) segments.push({ type: "narration", text });
+    narration = [];
   };
 
-  // Match: Speaker: "dialogue" | **Speaker**: "dialogue" | [Speaker] "dialogue" | Speaker: 「dialogue」
-  const namedDialogueRe =
-    /^(?:[-•]\s*)?(?:\*\*)?\[?([가-힣a-zA-Z0-9_\s·().]{1,22}?)\]?(?:\*\*)?\s*(?:[:：]|\s)\s*[“"「『](.+?)[”"」』]\s*$/;
-
-  // Match standalone quoted line: "dialogue" or 「dialogue」
-  const standaloneDialogueRe = /^[“"「『](.+?)[”"」』]\s*$/;
-
-  for (const rawLine of rawLines) {
-    const line = rawLine.trim();
+  for (const [index, raw] of lines.entries()) {
+    const line = raw.trim();
     if (!line) {
-      // Preserve paragraph separation between narration blocks
-      if (narrationBuf.length > 0 && narrationBuf[narrationBuf.length - 1] !== "") {
-        narrationBuf.push("");
-      }
+      if (narration[narration.length - 1]) narration.push("");
       continue;
     }
-
-    const namedMatch = line.match(namedDialogueRe);
-    if (namedMatch) {
-      const speaker = namedMatch[1].trim();
-      const speech = namedMatch[2].trim();
-      // Guard against accidental long narration sentences ending in a quote
-      if (speaker.length <= 18 && !/[.!?。]/.test(speaker)) {
-        flushNarration();
-        segments.push({ type: "dialogue", speaker, text: speech });
-        continue;
-      }
-    }
-
-    const standaloneMatch = line.match(standaloneDialogueRe);
-    if (standaloneMatch) {
-      // If the immediately preceding narration line is JUST a short speaker name (e.g. "이지아"),
-      // merge it as this dialogue's speaker instead of rendering duplicate "이지아\n이지아"!
-      let inferredSpeaker = "";
-      while (narrationBuf.length > 0 && narrationBuf[narrationBuf.length - 1] === "") {
-        narrationBuf.pop();
-      }
-      if (narrationBuf.length > 0) {
-        const lastLine = narrationBuf[narrationBuf.length - 1].trim();
-        const bareNameMatch = lastLine.match(
-          /^(?:\*\*)?\[?([가-힣a-zA-Z0-9_·]{1,12})\]?(?:\*\*)?[:：]?$/
-        );
-        if (bareNameMatch && !/[.!?。…]/.test(lastLine)) {
-          inferredSpeaker = bareNameMatch[1].trim();
-          narrationBuf.pop();
+    let rest = line;
+    while (rest) {
+      const quoteAt = rest.search(/["“「『]/);
+      if (quoteAt < 0) break;
+      const before = rest.slice(0, quoteAt).trimEnd();
+      // Allow a new speaker after a full sentence, without treating a quoted
+      // word inside a sentence (e.g. 그는 "라떼"라는 ...) as a speech bubble.
+      const boundary = before.match(/^.*[.!?。…]\s+/)?.[0] ?? "";
+      const prefix = before.slice(boundary.length);
+      const explicit = /[:：*\[]/.test(prefix);
+      let speaker = speakerName(prefix);
+      if (before && (!speaker || (boundary && !explicit))) break;
+      const end = rest.indexOf(closingQuotes[rest[quoteAt]], quoteAt + 1);
+      const partial = end < 0 && streaming && index === lines.length - 1;
+      if (end < 0 && (!partial || (speaker && !explicit))) break;
+      const speech = rest.slice(quoteAt + 1, end < 0 ? undefined : end).trim();
+      if (!speech) break;
+      const tail = end < 0 ? "" : rest.slice(end + 1);
+      if (tail && !explicit && (speaker || !/^\s/.test(tail))) break;
+      if (boundary) narration.push(boundary.trimEnd());
+      if (!speaker) {
+        while (narration.length && !narration[narration.length - 1]) narration.pop();
+        const previous = narration[narration.length - 1] ?? "";
+        const name = speakerName(previous);
+        if (name && !previous.includes(" ") && name.length <= 12) {
+          speaker = name;
+          narration.pop();
         }
       }
-      flushNarration();
-      segments.push({
-        type: "dialogue",
-        speaker: inferredSpeaker,
-        text: standaloneMatch[1].trim(),
-      });
-      continue;
+      flush();
+      segments.push({ type: "dialogue", speaker, text: speech });
+      rest = tail.trimStart();
     }
+    if (!rest) continue;
 
-    narrationBuf.push(line);
+    // An explicit bold speaker label also works without surrounding quotes.
+    const bold = rest.match(/^\*\*([^*:：\n]{1,18})(?:[:：]\*\*|\*\*[:：])\s*(.+)$/);
+    if (bold && speakerName(bold[1]) && !/^["“「『]/.test(bold[2])) {
+      flush();
+      segments.push({ type: "dialogue", speaker: speakerName(bold[1]), text: bold[2].trim() });
+    } else {
+      narration.push(rest);
+    }
   }
-
-  flushNarration();
+  flush();
   return segments;
 }
 

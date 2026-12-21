@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   Copy,
   Eye,
@@ -14,7 +15,8 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import { toAssetUrl } from "../api";
+import { api, toAssetUrl } from "../api";
+import { FieldHelp } from "./FieldHelp";
 import { ThumbImg } from "./ThumbImg";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
@@ -30,6 +32,7 @@ import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { Slider } from "@/components/ui/slider";
+import { Input } from "@/components/ui/input";
 import {
   Accordion,
   AccordionContent,
@@ -63,6 +66,16 @@ const SIZE_PRESETS = [
   { label: "정사각형 1024×1024", w: 1024, h: 1024 },
   { label: "가로 1152×768", w: 1152, h: 768 },
 ];
+
+const SAMPLERS = [
+  ["dpmpp_2m", "DPM++ 2M"], ["dpmpp_2m_sde", "DPM++ 2M SDE"], ["dpmpp_3m_sde", "DPM++ 3M SDE"],
+  ["euler", "Euler"], ["euler_ancestral", "Euler Ancestral"], ["heun", "Heun"], ["uni_pc", "UniPC"],
+];
+const SCHEDULERS = [
+  ["karras", "Karras"], ["normal", "Normal"], ["simple", "Simple"],
+  ["exponential", "Exponential"], ["sgm_uniform", "SGM Uniform"], ["beta", "Beta"],
+];
+const selectClass = "w-full rounded-lg border border-white/10 bg-[#18181D] px-2 py-1.5 text-[12px] text-zinc-100 focus-visible:outline-amber-300 disabled:opacity-60";
 
 const QUICK_TAG_CHIPS = [
   { label: "자연광 인물 사진", tag: "photorealistic DSLR natural daylight portrait, clean neutral tones, 50mm lens" },
@@ -103,6 +116,16 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [height, setHeight] = useState(1024);
   const [steps, setSteps] = useState(24);
   const [cfg, setCfg] = useState(6.5);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [seed, setSeed] = useState("");
+  const [sampler, setSampler] = useState("");
+  const [scheduler, setScheduler] = useState("");
+  const [refiners, setRefiners] = useState<string[]>([]);
+  const [refiner, setRefiner] = useState("");
+  const [refinerSwitch, setRefinerSwitch] = useState(80);
+  const isKrea = /krea[ _-]*2/i.test(modelName);
+  const availableRefiners = refiners.filter((file) => file !== modelName);
+  const activeRefiner = !isKrea && availableRefiners.includes(refiner) ? refiner : "";
 
   const [preview, setPreview] = useState<StudioImage | null>(null);
 
@@ -121,6 +144,17 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     }
   }, [settings]);
 
+  useEffect(() => {
+    if (!advancedOpen || provider !== "comfyui" || isKrea) return;
+    let current = true;
+    void api.getLocalArtEngineStatus()
+      .then(({ installedModels }) => {
+        if (current) setRefiners(installedModels.filter((file) => /refiner.*\.(safetensors|ckpt)$/i.test(file)));
+      })
+      .catch(() => { if (current) setRefiners([]); });
+    return () => { current = false; };
+  }, [advancedOpen, provider, isKrea, settings?.comfyuiUrl]);
+
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!prompt.trim() || isGenerating) return;
@@ -135,13 +169,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       height,
       steps,
       cfg,
+      sampling: provider === "comfyui" ? {
+        seed: seed.trim() || undefined,
+        sampler: sampler || undefined,
+        scheduler: scheduler || undefined,
+        refiner: activeRefiner || undefined,
+        refinerSwitch: activeRefiner ? refinerSwitch / 100 : undefined,
+      } : undefined,
     });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
-      void handleSubmit();
+      e.currentTarget.form?.requestSubmit();
     }
   };
 
@@ -176,6 +217,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       : "기본 일러스트";
 
   return (
+    <Tooltip.Provider delayDuration={260}>
     <div className="flex-1 min-h-0 flex overflow-hidden bg-[#0F0F11]">
       {/* Left Generator Controls */}
       <aside className="w-[360px] shrink-0 border-r border-white/[0.07] bg-[#121214] flex flex-col overflow-hidden">
@@ -207,6 +249,10 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                 </div>
               </AccordionTrigger>
               <AccordionContent className="p-2.5 bg-[#111114] max-h-[360px] overflow-y-auto">
+                <div className="mb-1 flex items-center gap-1 text-[11px] text-zinc-300">
+                  체크포인트
+                  <FieldHelp label="체크포인트">베이스 모델은 구도, 얼굴, 질감과 화풍 전반에 영향을 줍니다. 원본을 재현하려면 모델 해시를 비교해 같은 파일인지 확인하세요.</FieldHelp>
+                </div>
                 <ModelGalleryPicker
                   compact
                   narrow
@@ -295,66 +341,134 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
 
           {/* Collapsible Fine-Tune */}
           {provider === "comfyui" && (
-            <Accordion type="single" collapsible>
+            <Accordion type="single" collapsible onValueChange={(value) => setAdvancedOpen(value === "advanced")}>
               <AccordionItem value="advanced">
                 <AccordionTrigger className="py-2 text-[11.5px] text-zinc-300">
                   <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-400" />
-                  <span>세부 화질 조절</span>
+                  <span>고급 생성 설정</span>
                 </AccordionTrigger>
                 <AccordionContent className="pt-3 space-y-3.5 bg-[#141418]">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <label className="text-[11px] font-medium text-zinc-300">
-                        그리기 정밀도
-                      </label>
+                      <div className="flex items-center gap-1 text-[11px] font-medium text-zinc-300">
+                        그리기 단계 (Steps)
+                        <FieldHelp label="그리기 단계">초기 노이즈를 이미지로 다듬는 반복 횟수입니다. 단계를 늘리면 생성 시간이 길어지고, 일정 수준부터 디테일 개선 폭이 작아집니다. Krea 2 Turbo는 전용 단계 설정을 사용합니다.</FieldHelp>
+                      </div>
                       <Badge variant="amber" className="tabular-nums">
-                        {steps}
+                        {isKrea ? "자동" : steps}
                       </Badge>
                     </div>
                     <Slider
-                      min={10}
-                      max={50}
+                      min={8}
+                      max={60}
                       step={1}
                       value={[steps]}
+                      disabled={isKrea}
+                      aria-label="그리기 단계"
                       onValueChange={([v]) => setSteps(v)}
                     />
-                    <div className="flex justify-between text-[10px] text-zinc-500">
-                      <span>빠른 생성</span>
-                      <span>추천 24~28</span>
-                      <span>세밀한 묘사</span>
-                    </div>
                   </div>
 
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
-                      <label className="text-[11px] font-medium text-zinc-300">
-                        설명 반영 강도
-                      </label>
+                      <div className="flex items-center gap-1 text-[11px] font-medium text-zinc-300">
+                        설명 반영 강도 (CFG)
+                        <FieldHelp label="설명 반영 강도">프롬프트가 생성 과정에 미치는 강도입니다. 낮추면 모델이 자유롭게 해석하고, 올리면 설명을 더 강하게 반영합니다. 너무 높으면 채도나 대비가 과해질 수 있습니다. Krea 2 Turbo는 1.0을 사용합니다.</FieldHelp>
+                      </div>
                       <Badge variant="amber" className="tabular-nums">
-                        {cfg.toFixed(1)}
+                        {isKrea ? "1.0" : cfg.toFixed(1)}
                       </Badge>
                     </div>
                     <Slider
-                      min={2}
-                      max={12}
-                      step={0.5}
+                      min={1}
+                      max={15}
+                      step={0.1}
                       value={[cfg]}
+                      disabled={isKrea}
+                      aria-label="설명 반영 강도"
                       onValueChange={([v]) => setCfg(v)}
                     />
-                    <div className="flex justify-between text-[10px] text-zinc-500">
-                      <span>부드러운 선화</span>
-                      <span>추천 5.0~6.5</span>
-                      <span>강한 대비</span>
-                    </div>
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-medium text-zinc-300 mb-1">
-                      피하고 싶은 요소
-                    </label>
+                    <div className="mb-1 flex items-center gap-1 text-[11px] text-zinc-300">
+                      사용자 지정 해상도
+                      <FieldHelp label="사용자 지정 해상도">가로와 세로의 픽셀 수입니다. 화면 비율이 달라지면 피사체의 구도도 달라질 수 있습니다. 픽셀 수가 많을수록 메모리와 처리 시간이 늘어납니다. 각 값은 512~1536 사이의 8의 배수로 입력합니다.</FieldHelp>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1 text-[11px] text-zinc-400">
+                        <span>가로 (px)</span>
+                        <Input type="number" value={width || ""} required min={512} max={1536} step={8} onChange={(e) => setWidth(Number(e.target.value))} />
+                      </label>
+                      <label className="space-y-1 text-[11px] text-zinc-400">
+                        <span>세로 (px)</span>
+                        <Input type="number" value={height || ""} required min={512} max={1536} step={8} onChange={(e) => setHeight(Number(e.target.value))} />
+                      </label>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="mb-1 flex items-center gap-1 text-[11px] text-zinc-300">
+                      <label htmlFor="studio-seed">시드 (Seed)</label>
+                      <FieldHelp label="시드">시작 노이즈를 정하는 번호입니다. 비워 두면 매번 무작위로 생성합니다. 숫자를 고정하고 모델, 프롬프트, 해상도, 샘플러를 맞추면 같은 구도를 다시 시도할 수 있습니다. 실행 환경에 따라 픽셀 단위 차이는 생길 수 있습니다.</FieldHelp>
+                    </div>
+                    <Input id="studio-seed" value={seed} inputMode="numeric" pattern="[0-9]{1,20}" maxLength={20} placeholder="자동 (무작위)" onChange={(e) => setSeed(e.target.value)} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <div className="mb-1 flex items-center gap-1 text-[11px] text-zinc-300">
+                        <label htmlFor="studio-sampler">샘플러</label>
+                        <FieldHelp label="샘플러">매 단계에서 노이즈를 줄이는 계산 방식입니다. 같은 시드에서도 윤곽과 질감이 달라질 수 있습니다. 자동은 SDXL에 DPM++ 2M, Krea 2 Turbo에 Euler를 사용합니다.</FieldHelp>
+                      </div>
+                      <select id="studio-sampler" className={selectClass} value={sampler} onChange={(e) => setSampler(e.target.value)}>
+                        <option value="">자동</option>
+                        {SAMPLERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <div className="mb-1 flex items-center gap-1 text-[11px] text-zinc-300">
+                        <label htmlFor="studio-scheduler">스케줄러</label>
+                        <FieldHelp label="스케줄러">각 단계에 어떤 노이즈 강도를 배정할지 결정합니다. DPM++ 2M Karras를 맞추려면 샘플러는 DPM++ 2M, 스케줄러는 Karras로 고릅니다. 자동은 SDXL에 Karras, Krea 2 Turbo에 Simple을 사용합니다.</FieldHelp>
+                      </div>
+                      <select id="studio-scheduler" className={selectClass} value={scheduler} onChange={(e) => setScheduler(e.target.value)}>
+                        <option value="">자동</option>
+                        {SCHEDULERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                  {!isKrea && (
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1 text-[11px] text-zinc-300">
+                        <label htmlFor="studio-refiner">SDXL Refiner</label>
+                        <FieldHelp label="SDXL Refiner">베이스 모델이 만든 구도를 이어받아 후반부의 질감과 잔디테일을 다듬는 별도 SDXL 모델입니다. 파일명에 refiner가 들어간 체크포인트를 ComfyUI의 models/checkpoints에 설치한 뒤 고급 설정을 다시 열면 선택할 수 있습니다.</FieldHelp>
+                      </div>
+                      <select id="studio-refiner" className={selectClass} value={activeRefiner} disabled={!availableRefiners.length} onChange={(e) => setRefiner(e.target.value)}>
+                        <option value="">{availableRefiners.length ? "사용 안 함" : "설치된 Refiner 없음"}</option>
+                        {availableRefiners.map((file) => <option key={file} value={file}>{file}</option>)}
+                      </select>
+                      {activeRefiner && (
+                        <>
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-1 text-[11px] text-zinc-300">
+                              Refiner 전환 시점
+                              <FieldHelp label="Refiner 전환 시점">베이스 모델에서 Refiner로 넘기는 진행률입니다. 80%에서는 앞 80%를 베이스 모델이 그리고, 마지막 20%를 Refiner가 맡습니다. 45단계라면 36단계 후 전환합니다. 값을 낮추면 Refiner가 이미지에 관여하는 구간이 길어집니다.</FieldHelp>
+                            </div>
+                            <Badge variant="amber">{refinerSwitch}%</Badge>
+                          </div>
+                          <Slider min={10} max={95} step={1} value={[refinerSwitch]} aria-label="Refiner 전환 시점" onValueChange={([value]) => setRefinerSwitch(value)} />
+                        </>
+                      )}
+                    </div>
+                  )}
+                  <div>
+                    <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-300">
+                      <label htmlFor="studio-negative">피하고 싶은 요소</label>
+                      <FieldHelp label="피하고 싶은 요소">이미지에서 줄이고 싶은 대상이나 특징을 적는 네거티브 프롬프트입니다. 예를 들어 text, watermark를 적으면 글자와 워터마크가 생길 가능성을 낮춥니다. Krea 2 Turbo는 이 값을 사용하지 않습니다.</FieldHelp>
+                    </div>
                     <Textarea
+                      id="studio-negative"
                       rows={2}
                       value={negativePrompt}
+                      disabled={isKrea}
                       onChange={(e) => setNegativePrompt(e.target.value)}
                       className="text-[11.5px] text-zinc-300"
                     />
@@ -603,5 +717,6 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
         )}
       </Dialog>
     </div>
+    </Tooltip.Provider>
   );
 };

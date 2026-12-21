@@ -137,7 +137,7 @@ function inferSpeakerFromContext(
   // Check if the immediately preceding line explicitly attributes speech to the player ("당신은 ... 말했다", "나는 ... 말했다")
   const prevLastLine = prevText.trim().split(/\r?\n/).pop()?.trim() ?? "";
   if (
-    /^(?:당신은|당신이|나는|내가)\b/.test(prevLastLine) &&
+    /^(?:당신은|당신이|나는|내가)(?=\s|[,，])/.test(prevLastLine) &&
     /(?:말했다|속삭였다|물었다|대답했다|중얼거렸다|입을 열었다|[:：]$)/.test(prevLastLine)
   ) {
     return characters.find((c) => c.isProtagonist) ?? null;
@@ -188,18 +188,22 @@ const REMARK_PLUGINS = [remarkGfm];
 
 const StorySceneContent = React.memo<{
   content: string;
+  playerName: string;
+  streaming?: boolean;
   overBackground: boolean;
   characters: CharacterProfile[];
   generatingCharIds: Record<string, boolean>;
   onClickSpeakerAvatar: (matched: CharacterProfile | null, speakerName?: string) => void;
 }>(({
   content,
+  playerName,
+  streaming = false,
   overBackground,
   characters,
   generatingCharIds,
   onClickSpeakerAvatar,
 }) => {
-  const segments = useMemo(() => parseStorySegments(content), [content]);
+  const segments = useMemo(() => parseStorySegments(content, streaming), [content, streaming]);
 
   return (
     <div className="space-y-3.5">
@@ -225,7 +229,9 @@ const StorySceneContent = React.memo<{
             : null;
         const matchedChar = explicitMatched ?? inferredChar;
         const displaySpeaker = seg.speaker || matchedChar?.name || "";
-        const palette = speakerPalette(displaySpeaker);
+        const isPlayer = Boolean(matchedChar?.isProtagonist ||
+          (seg.speaker && seg.speaker === playerName?.trim()));
+        const palette = speakerPalette(isPlayer ? "" : displaySpeaker);
         const avatarUrl = toAssetUrl(matchedChar?.avatarImagePath);
         const isGeneratingThis = matchedChar ? Boolean(generatingCharIds[matchedChar.id]) : false;
 
@@ -242,14 +248,17 @@ const StorySceneContent = React.memo<{
                     : "bg-[#1C1D22] border-white/[0.09] text-zinc-100"
                 )}
               >
-                <span className="whitespace-pre-wrap break-keep">“{seg.text}”</span>
+                <span className="whitespace-pre-wrap break-keep [overflow-wrap:anywhere]">{seg.text}</span>
               </div>
             </div>
           );
         }
 
         return (
-          <div key={idx} className="flex items-start gap-2.5 max-w-[88%]">
+          <div
+            key={idx}
+            className={cn("flex items-start gap-2.5 max-w-[88%]", isPlayer && "ml-auto flex-row-reverse")}
+          >
             <button
               type="button"
               onClick={() => onClickSpeakerAvatar(matchedChar, displaySpeaker)}
@@ -285,7 +294,7 @@ const StorySceneContent = React.memo<{
 
             <div className="min-w-0">
               {displaySpeaker && (
-                <div className="flex items-center gap-1.5 mb-1 ml-1">
+                <div className={cn("flex items-center gap-1.5 mb-1", isPlayer ? "justify-end mr-1" : "ml-1")}>
                   <span className={cn("text-[11px] font-semibold", palette.name)}>
                     {displaySpeaker}
                   </span>
@@ -296,13 +305,12 @@ const StorySceneContent = React.memo<{
               )}
               <div
                 className={cn(
-                  "relative px-4 py-2.5 rounded-2xl rounded-tl-[4px] border text-[14px] leading-[1.68] shadow-sm",
-                  overBackground
-                    ? "bg-black/75 border-white/[0.14] text-white"
-                    : "bg-[#1C1D22] border-white/[0.09] text-zinc-100"
+                  "relative px-4 py-2.5 rounded-2xl border text-[14px] leading-[1.68] shadow-sm",
+                  isPlayer ? "rounded-tr-[4px] border-amber-400/25 text-amber-50" : "rounded-tl-[4px] border-white/[0.12] text-zinc-100",
+                  overBackground ? "bg-black/80" : isPlayer ? "bg-[#2B2620]" : "bg-[#1C1D22]"
                 )}
               >
-                <span className="whitespace-pre-wrap break-keep">“{seg.text}”</span>
+                <span className="whitespace-pre-wrap break-keep [overflow-wrap:anywhere]">{seg.text}</span>
               </div>
             </div>
           </div>
@@ -750,6 +758,7 @@ export const ChatStage: React.FC<ChatStageProps> = ({
 
                     <StorySceneContent
                       content={msg.content}
+                      playerName={book.playerName}
                       overBackground={hasActiveBg}
                       characters={characters}
                       generatingCharIds={generatingCharIds}
@@ -1001,6 +1010,8 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                 {streamingText ? (
                   <StorySceneContent
                     content={streamingText}
+                    playerName={book.playerName}
+                    streaming
                     overBackground={hasActiveBg}
                     characters={characters}
                     generatingCharIds={generatingCharIds}

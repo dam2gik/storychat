@@ -514,6 +514,17 @@ pub struct GenerateStudioImageInput {
     pub height: Option<i64>,
     pub steps: Option<i64>,
     pub cfg: Option<f64>,
+    pub sampling: Option<StudioSampling>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioSampling {
+    pub seed: Option<String>,
+    pub sampler: Option<String>,
+    pub scheduler: Option<String>,
+    pub refiner: Option<String>,
+    pub refiner_switch: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

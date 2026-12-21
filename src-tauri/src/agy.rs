@@ -317,6 +317,8 @@ fn player_identity_block(book: &Book) -> String {
     lines.join("\n")
 }
 
+pub(crate) const STORY_DIALOGUE_GUIDE: &str = "작품 설정이나 현재 요청에 서술 중심 문체 또는 분량이 명시되면 그 지시를 따르세요. 일반 대화 턴에서는 상대역이 플레이어의 직전 말에 캐릭터 고유의 말투로 바로 답하게 하세요. 질문의 답과 감정은 인물의 실제 대사로 보여주고, 행동과 배경은 대화에 필요한 만큼만 짧게 곁들이세요. 인물이 둘 이상 대화할 때는 서로의 말에 반응하며 자연스럽게 주고받고, 플레이어가 답하거나 행동할 여지를 남기세요. 플레이어의 대사나 다음 행동은 대신 정하지 마세요.";
+
 pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_opening: bool) -> String {
     let player_identity = player_identity_block(book);
     let adult_image_rule = if book.is_adult {
@@ -333,6 +335,7 @@ pub fn build_chat_prompt(book: &Book, user_input: &str, is_first_turn: bool, is_
 스토리텔링 가이드:
 - 도구 호출이나 파일 작업 없이, 한국어 이야기 본문과 마지막 메타데이터 블록만 출력하세요.
 - **작품 설정 최우선**: `[핵심 컨셉]`과 `[서술 톤 & 연출 지침]`에 사용자가 적은 시점(1인칭/2인칭/3인칭), 교차 장면(`---`), 문체, 진행 규칙이 있다면 기본 가이드보다 작품 설정을 우선하세요.
+- **대화 턴의 호흡**: {STORY_DIALOGUE_GUIDE}
 - **유연한 플레이어 중심 전개**: 이야기의 중심 주인공은 채팅하는 플레이어 본인입니다. 상황에 따라 등장인물들끼리의 자연스러운 대화나 짧은 교차 장면도 유도리 있게 연출하되, 플레이어가 이야기에 자연스럽게 반응하고 개입할 흐름을 유지하세요. 플레이어의 대사(`나: "..."`)는 대신 지어내지 마세요.
 - **개연성·호흡·인물 일관성**:
   1) 사용자가 요청하지 않은 갑작스러운 시간 점프나 장소 순간이동, 억지 우연을 피하고 현재 장면의 호흡과 연속성을 자연스럽게 이어가세요.

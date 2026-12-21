@@ -606,6 +606,13 @@ export interface GenerateStudioImageInput {
   height?: number;
   steps?: number;
   cfg?: number;
+  sampling?: {
+    seed?: string;
+    sampler?: string;
+    scheduler?: string;
+    refiner?: string;
+    refinerSwitch?: number;
+  };
 }
 
 export type MotionEngineId = "ltxv_fast" | "wan22_quality";

@@ -190,7 +190,8 @@ function findInstalledMatchForCurated(
 function pickBestModelForArtStyle(
   cat: ArtStyleCategory,
   installedFiles: string[],
-  isAdultFlag: boolean
+  isAdultFlag: boolean,
+  agyAvailable: boolean
 ): {
   provider: "agy" | "comfyui";
   modelFile: string;
@@ -256,8 +257,17 @@ function pickBestModelForArtStyle(
     };
   }
 
-  // 3) No local models installed — use built-in default AI illustration
+  // 3) No local models installed — use built-in AI illustration only if agy CLI is connected,
+  // otherwise stay on comfyui so fresh PCs without agy don't silently route to a missing CLI
   const idealMeta = CURATED_IMAGE_MODELS.find((m) => m.id === priorities[0]);
+  if (!agyAvailable) {
+    return {
+      provider: "comfyui",
+      modelFile: "",
+      label: "로컬 화풍 (모델 설치 필요)",
+      idealSuggestion: idealMeta?.name ?? null,
+    };
+  }
   return {
     provider: "agy",
     modelFile: "",
@@ -273,6 +283,11 @@ interface BookModalProps {
   defaultPlayerName?: string;
   defaultPlayerPersona?: string;
   savedPersonas?: PlayerPersonaPreset[];
+  defaultImageProvider?: "agy" | "comfyui";
+  defaultImageModel?: string;
+  defaultLoraName?: string;
+  defaultLoraStrength?: number;
+  agyAvailable?: boolean;
   onClose: () => void;
   onCreate: (input: CreateBookInput) => Promise<void>;
   onUpdate: (input: UpdateBookInput) => Promise<void>;
@@ -285,6 +300,11 @@ export const BookModal: React.FC<BookModalProps> = ({
   defaultPlayerName = "",
   defaultPlayerPersona = "",
   savedPersonas = [],
+  defaultImageProvider = "comfyui",
+  defaultImageModel = "",
+  defaultLoraName = "",
+  defaultLoraStrength = 0.75,
+  agyAvailable = false,
   onClose,
   onCreate,
   onUpdate,
@@ -413,15 +433,41 @@ export const BookModal: React.FC<BookModalProps> = ({
       setPlayerName(defaultPlayerName);
       setPlayerPersona(defaultPlayerPersona);
       setAdultIntensity("explicit");
-      setImageProvider("agy");
-      setImageModel("");
-      setLoraName("");
-      setLoraStrength(0.75);
+      const initialImgProv =
+        defaultImageProvider === "comfyui" || !agyAvailable ? "comfyui" : "agy";
+      setImageProvider(initialImgProv);
+      setImageModel(initialImgProv === "comfyui" ? defaultImageModel : "");
+      setLoraName(initialImgProv === "comfyui" ? defaultLoraName : "");
+      setLoraStrength(defaultLoraStrength ?? 0.75);
       setChatProvider("");
       setChatModel("");
       setModelAccordion("");
     }
-  }, [open, editingBook, defaultPlayerGender, defaultPlayerName, defaultPlayerPersona]);
+  }, [
+    open,
+    editingBook,
+    defaultPlayerGender,
+    defaultPlayerName,
+    defaultPlayerPersona,
+    defaultImageProvider,
+    defaultImageModel,
+    defaultLoraName,
+    defaultLoraStrength,
+    agyAvailable,
+  ]);
+
+  // If creating a new book with local ComfyUI and no default checkpoint is set yet,
+  // auto-select the first installed local checkpoint once engine status arrives.
+  useEffect(() => {
+    if (!open || editingBook) return;
+    if (
+      imageProvider === "comfyui" &&
+      !imageModel &&
+      (artEngineStatus?.installedModels.length ?? 0) > 0
+    ) {
+      setImageModel(artEngineStatus!.installedModels[0]);
+    }
+  }, [open, editingBook, imageProvider, imageModel, artEngineStatus]);
 
   const handleChangePlayerGender = (next: CharacterGender) => {
     setPlayerGender(next);
@@ -466,7 +512,7 @@ export const BookModal: React.FC<BookModalProps> = ({
   ) => {
     const cat = inferStyleCategory(styleValue, presetCategory);
     const installed = artEngineStatus?.installedModels ?? [];
-    const pick = pickBestModelForArtStyle(cat, installed, adultFlag);
+    const pick = pickBestModelForArtStyle(cat, installed, adultFlag, agyAvailable);
 
     setImageProvider(pick.provider);
     setImageModel(pick.modelFile);

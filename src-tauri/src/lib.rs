@@ -430,7 +430,21 @@ fn spawn_support_after_turn(
             };
             llm::generate_fresh_choices(&embedded, &book, &messages, &initial_choices).await
         } else {
-            agy::generate_fresh_choices(&settings, &book, &messages, &initial_choices).await
+            match agy::generate_fresh_choices(&settings, &book, &messages, &initial_choices).await {
+                Ok(c) => Ok(c),
+                Err(_)
+                    if initial_choices.is_empty()
+                        && resolve_chat_provider(Some(&book), &settings) == "embedded" =>
+                {
+                    let Ok((embedded, _guard)) =
+                        embedded_session(&data_dir, &settings, false).await
+                    else {
+                        return;
+                    };
+                    llm::generate_fresh_choices(&embedded, &book, &messages, &initial_choices).await
+                }
+                Err(e) => Err(e),
+            }
         };
         if let Ok(fresh_choices) = choices {
             if !fresh_choices.is_empty() {
@@ -737,7 +751,40 @@ async fn generate_random_themes(
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         db.get_settings()?
     };
-    agy::generate_random_themes(&settings, is_adult).await
+    match agy::generate_random_themes(&settings, is_adult).await {
+        Ok(list) if !list.is_empty() => Ok(list),
+        _ => Ok(if is_adult {
+            vec![
+                ThemeSuggestion {
+                    name: "성인 로맨스".to_string(),
+                    tagline: "아슬아슬한 긴장감이 흐르는 두 사람의 밤".to_string(),
+                },
+                ThemeSuggestion {
+                    name: "다크 로맨스 · 집착".to_string(),
+                    tagline: "벗어날 수 없는 매혹과 위험한 약속".to_string(),
+                },
+                ThemeSuggestion {
+                    name: "느와르 · 비밀 거래".to_string(),
+                    tagline: "비 오는 밤, 금지된 제안을 건네는 상대".to_string(),
+                },
+            ]
+        } else {
+            vec![
+                ThemeSuggestion {
+                    name: "현대 일상 · 로맨스".to_string(),
+                    tagline: "우연한 재회에서 시작되는 설레는 하루".to_string(),
+                },
+                ThemeSuggestion {
+                    name: "이세계 판타지".to_string(),
+                    tagline: "낯선 대륙에서 펼쳐지는 모험과 인연".to_string(),
+                },
+                ThemeSuggestion {
+                    name: "미스터리 추리".to_string(),
+                    tagline: "오래된 저택에 숨겨진 비밀을 쫓는 밤".to_string(),
+                },
+            ]
+        }),
+    }
 }
 
 #[tauri::command]
@@ -757,26 +804,32 @@ async fn generate_story_ideas(
         .filter(|s| !s.is_empty())
         .unwrap_or(settings.player_gender.as_str());
 
-    // Korean creative story recommendations use Gemini whenever Gemini is active or Gemini Support is ON,
-    // so story premises always stay crisp & natural even when main chat runs locally.
     let provider = resolve_chat_provider(None, &settings);
-    if !settings.gemini_support_enabled {
-        if provider == "openai_compat" {
-            return llm::generate_story_ideas_for_theme(&settings, &theme, is_adult, effective_gender)
-                .await;
-        }
-        if provider == "embedded" {
-            if let Ok((emb, _device)) = embedded_session(&data_dir, &settings, true).await {
-                if let Ok(ideas) =
-                    llm::generate_story_ideas_for_theme(&emb, &theme, is_adult, effective_gender)
-                        .await
-                {
-                    return Ok(ideas);
-                }
-            }
+
+    // 1) If Gemini Support is ON (or provider is agy), try Gemini first — and automatically fall back
+    // to local embedded / OpenAI-compatible LLM if agy CLI is not installed on this PC.
+    if settings.gemini_support_enabled || provider == "agy" {
+        if let Ok(ideas) =
+            agy::generate_story_ideas_for_theme(&settings, &theme, is_adult, effective_gender).await
+        {
+            return Ok(ideas);
         }
     }
-    agy::generate_story_ideas_for_theme(&settings, &theme, is_adult, effective_gender).await
+
+    // 2) Try configured OpenAI-compatible server
+    if provider == "openai_compat" {
+        return llm::generate_story_ideas_for_theme(&settings, &theme, is_adult, effective_gender)
+            .await;
+    }
+
+    // 3) Try embedded local LLM
+    if let Ok((emb, _device)) = embedded_session(&data_dir, &settings, true).await {
+        return llm::generate_story_ideas_for_theme(&emb, &theme, is_adult, effective_gender)
+            .await;
+    }
+
+    Err("스토리 추천을 만들 AI 모델이 아직 준비되지 않았어요. 설정에서 로컬 대화 모델을 설치해 주세요."
+        .to_string())
 }
 
 #[tauri::command]
@@ -1400,7 +1453,7 @@ async fn generate_scene_image(
         )
         .await?
     } else {
-        agy::generate_image_via_agy_with_refs(
+        match agy::generate_image_via_agy_with_refs(
             &app,
             &settings,
             &book,
@@ -1411,7 +1464,27 @@ async fn generate_scene_image(
             &identity_block,
             false,
         )
-        .await?
+        .await
+        {
+            Ok(res) => res,
+            Err(agy_err) => {
+                // On PCs without agy CLI, automatically fall back to local ComfyUI if installed
+                let art_st = comfyui::get_local_art_engine_status(&settings.comfyui_url).await;
+                if art_st.installed && !art_st.installed_models.is_empty() {
+                    comfyui::generate_image_via_comfyui(
+                        &app,
+                        &settings,
+                        &book,
+                        message_id.as_deref(),
+                        &comfyui_prompt,
+                        &images_dir,
+                    )
+                    .await?
+                } else {
+                    return Err(agy_err);
+                }
+            }
+        }
     };
 
     let final_scene_title = scene_title
@@ -1471,6 +1544,7 @@ async fn repair_scene_image(
         None,
         Some("선택한 부분을 확대해 다시 그리고 있어요…"),
         Some((&source, &repair)),
+        None,
     )
     .await?;
     let db = state.db.lock().map_err(|_| "DB lock poisoned")?;
@@ -1650,11 +1724,12 @@ async fn generate_character_avatar(
             Some((size, size)),
             Some(&format!("{}의 프로필 이미지를 그리는 중이에요...", character.name)),
             None,
+            None,
         )
         .await?
     } else {
         let identity_block = format!("- {}: {}", character.name, visual_design);
-        agy::generate_image_via_agy_with_refs(
+        match agy::generate_image_via_agy_with_refs(
             &app,
             &settings,
             &book,
@@ -1665,7 +1740,41 @@ async fn generate_character_avatar(
             &identity_block,
             true,
         )
-        .await?
+        .await
+        {
+            Ok(res) => res,
+            Err(agy_err) => {
+                let art_st = comfyui::get_local_art_engine_status(&settings.comfyui_url).await;
+                if art_st.installed && !art_st.installed_models.is_empty() {
+                    let size = if local_llm::resolve_effective_preset(
+                        &settings.performance_preset,
+                        &data_dir,
+                    ) == "low"
+                    {
+                        settings.comfyui_steps = settings.comfyui_steps.min(16);
+                        512
+                    } else {
+                        768
+                    };
+                    comfyui::generate_image_via_comfyui_with_options(
+                        Some(&app),
+                        &settings,
+                        &book,
+                        Some(&format!("char:{}", character.id)),
+                        &portrait_prompt,
+                        &chars_dir,
+                        Some(next_seed as u64),
+                        Some((size, size)),
+                        Some(&format!("{}의 프로필 이미지를 그리는 중이에요...", character.name)),
+                        None,
+                        None,
+                    )
+                    .await?
+                } else {
+                    return Err(agy_err);
+                }
+            }
+        }
     };
 
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -1703,6 +1812,9 @@ async fn generate_studio_image(
     let height = input.height.unwrap_or(settings.comfyui_height);
     let steps = input.steps.unwrap_or(settings.comfyui_steps);
     let cfg = input.cfg.unwrap_or(settings.comfyui_cfg);
+    if input.provider.trim() == "comfyui" && [width, height].iter().any(|size| !(512..=1536).contains(size) || size % 8 != 0) {
+        return Err("가로와 세로는 512~1536 사이의 8의 배수로 입력해 주세요.".to_string());
+    }
     let neg = input
         .negative_prompt
         .as_deref()
@@ -1781,13 +1893,18 @@ async fn generate_studio_image(
     };
 
     let (image_id, saved_path) = if provider == "comfyui" {
-        comfyui::generate_image_via_comfyui(
-            &app,
+        comfyui::generate_image_via_comfyui_with_options(
+            Some(&app),
             &settings,
             &virtual_book,
             Some("studio"),
             &prompt_trimmed,
             &studio_dir,
+            None,
+            None,
+            None,
+            None,
+            input.sampling.as_ref(),
         )
         .await?
     } else {

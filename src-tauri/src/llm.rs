@@ -1,4 +1,6 @@
-use crate::agy::{extract_story_meta, strip_partial_meta_for_display, AgyChatOutput};
+use crate::agy::{
+    extract_story_meta, strip_partial_meta_for_display, AgyChatOutput, STORY_DIALOGUE_GUIDE,
+};
 use crate::models::{
     AppSettings, Book, CharacterProfile, ChatStreamPayload, LibraryImage, LlmStatus, Message,
     StoryIdea, WorkStreamPayload,
@@ -429,7 +431,8 @@ fn build_story_system_prompt(book: &Book, recall: &str) -> String {
     let memory_section = format!("\n[장면과 과거 기록]\n{recall}\n{}", book.story_memory);
     format!(
         r#"'{title}'의 한국어 소설 본문과 대사만 쓰세요. 시점·문체·관계를 지키고 플레이어 대사를 대신 쓰거나 문장을 반복하지 마세요. 대사는 한 줄에 인물명: "대사" 형식입니다. 안내문과 선택지 목록은 본문에 넣지 마세요.
-직전 행동의 원인과 결과를 연결하세요. 장소, 소지품의 소유와 분실, 약속, 감정과 인물별 지식은 최신 사건을 우선하세요. 짧은 대화는 간결하게, 장문 요청은 충분히 풀어 쓰고 문장을 완결하세요.
+{STORY_DIALOGUE_GUIDE}
+직전 행동의 원인과 결과를 연결하세요. 장소, 소지품의 소유와 분실, 약속, 감정과 인물별 지식은 최신 사건을 우선하세요. 장문 요청은 충분히 풀어 쓰고 문장을 완결하세요.
 마지막 줄에만 다음 JSON을 붙이세요. 같은 장소·시간대에는 scene_key를 유지하고 첫 장면과 배경 전환에만 should_generate_image를 true로 설정하세요.
 <!--STORYCHAT_META {{"scene_title":"장면 제목","scene_key":"장소·시간대","mood":"감정","memory_note":"누가 어디서 무엇을 했고 소지품·관계·목표가 어떻게 바뀌었는지 한 문장","should_generate_image":false,"image_prompt":"English description of visible action, setting and lighting","choices":["행동1","행동2","행동3"]}} -->
 [작품 설정]

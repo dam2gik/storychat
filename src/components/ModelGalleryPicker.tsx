@@ -276,6 +276,29 @@ export const ModelGalleryPicker: React.FC<ModelGalleryPickerProps> = ({
     try {
       const st = await api.installLocalArtEngine();
       setEngineStatus(st);
+      if (st.installed) {
+        downloadStore.upsert({
+          id: "art-engine",
+          kind: "art-engine",
+          title: "로컬 화풍 도우미",
+          detail: st.running
+            ? "설치 및 실행이 완료되었어요!"
+            : "설치가 완료되었어요! 이제 화풍 모델을 내려받을 수 있어요.",
+          percent: 100,
+          status: "done",
+        });
+      } else {
+        const msg = "설치 상태를 확인하지 못했어요. 잠시 후 새로고침을 눌러 주세요.";
+        setNotice(msg);
+        downloadStore.upsert({
+          id: "art-engine",
+          kind: "art-engine",
+          title: "로컬 화풍 도우미",
+          detail: msg,
+          percent: null,
+          status: "error",
+        });
+      }
     } catch (e) {
       const msg = typeof e === "string" ? e : "자동 설치 중 문제가 생겼어요.";
       setNotice(msg);
