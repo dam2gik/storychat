@@ -1,6 +1,7 @@
 use crate::models::{
-    AppSettings, Book, CharacterProfile, CreateBookInput, LibraryImage, Message, SaveSettingsInput,
-    StudioImage, UpdateBookInput, UpsertCharacterInput, Work,
+    AppSettings, Book, CharacterProfile, CreateBookInput, LibraryImage, LorebookEntry, Message,
+    SaveSettingsInput, StudioImage, UpdateBookInput, UpsertCharacterInput, UpsertLorebookEntryInput,
+    Work,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -144,6 +145,23 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_book_characters_book
                 ON book_characters(book_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS lorebook_entries (
+                id TEXT PRIMARY KEY,
+                book_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                keywords TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                always_active INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_lorebook_book
+                ON lorebook_entries(book_id, priority DESC, created_at ASC);
             ",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
@@ -188,6 +206,22 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE book_characters ADD COLUMN is_protagonist INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE book_characters ADD COLUMN voice_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE book_characters ADD COLUMN voice_pitch REAL NOT NULL DEFAULT 1.0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE book_characters ADD COLUMN affinity INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE book_characters ADD COLUMN relationship_note TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -337,6 +371,10 @@ impl Database {
             blur_media: get_val("blur_media", "0") == "1",
             use_image_background: get_val("use_image_background", "0") == "1",
             performance_preset: get_val("performance_preset", "auto"),
+            face_lock_enabled: get_val("face_lock_enabled", "1") != "0",
+            face_lock_strength: get_val("face_lock_strength", "0.65")
+                .parse()
+                .unwrap_or(0.65),
         }
     }
 
@@ -521,6 +559,11 @@ impl Database {
                     _ => "auto".to_string(),
                 }
             },
+            face_lock_enabled: input.face_lock_enabled.unwrap_or(current.face_lock_enabled),
+            face_lock_strength: input
+                .face_lock_strength
+                .unwrap_or(current.face_lock_strength)
+                .clamp(0.15, 1.0),
         };
 
         self.write_settings_json(&next)?;
@@ -1956,6 +1999,7 @@ impl Database {
                 seed: None,
                 lock_design: Some(true),
                 is_protagonist: Some(true),
+                ..Default::default()
             },
             false,
         )
@@ -1999,6 +2043,7 @@ impl Database {
                         seed: None,
                         lock_design: Some(true),
                         is_protagonist: Some(false),
+                        ..Default::default()
                     },
                     false,
                 ) {
@@ -2021,7 +2066,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, created_at, updated_at
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, affinity, relationship_note, created_at, updated_at
                  FROM book_characters
                  WHERE book_id = ?1
                  ORDER BY is_protagonist DESC, created_at ASC",
@@ -2043,8 +2088,12 @@ impl Database {
                     lock_design: lock_int != 0,
                     is_protagonist: protag_int != 0,
                     avatar_image_path: row.get(9)?,
-                    created_at: row.get(10)?,
-                    updated_at: row.get(11)?,
+                    voice_name: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    voice_pitch: row.get::<_, Option<f64>>(11)?.unwrap_or(1.0),
+                    affinity: row.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                    relationship_note: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    created_at: row.get(14)?,
+                    updated_at: row.get(15)?,
                 })
             })
             .map_err(|e| format!("Failed to query characters: {e}"))?;
@@ -2073,7 +2122,7 @@ impl Database {
     pub fn get_character(&self, character_id: &str) -> Result<CharacterProfile, String> {
         self.conn
             .query_row(
-                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, created_at, updated_at
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, affinity, relationship_note, created_at, updated_at
                  FROM book_characters
                  WHERE id = ?1",
                 [character_id],
@@ -2091,8 +2140,12 @@ impl Database {
                         lock_design: lock_int != 0,
                         is_protagonist: protag_int != 0,
                         avatar_image_path: row.get(9)?,
-                        created_at: row.get(10)?,
-                        updated_at: row.get(11)?,
+                        voice_name: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                        voice_pitch: row.get::<_, Option<f64>>(11)?.unwrap_or(1.0),
+                        affinity: row.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                        relationship_note: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                        created_at: row.get(14)?,
+                        updated_at: row.get(15)?,
                     })
                 },
             )
@@ -2147,12 +2200,27 @@ impl Database {
             };
             let is_protagonist = input.is_protagonist.unwrap_or(current.is_protagonist);
             let protag_int = if is_protagonist { 1 } else { 0 };
+            let voice_name = input
+                .voice_name
+                .unwrap_or(current.voice_name)
+                .trim()
+                .to_string();
+            let voice_pitch = input
+                .voice_pitch
+                .unwrap_or(current.voice_pitch)
+                .clamp(0.6, 1.5);
+            let affinity = input.affinity.unwrap_or(current.affinity).clamp(-100, 100);
+            let relationship_note = input
+                .relationship_note
+                .unwrap_or(current.relationship_note)
+                .trim()
+                .to_string();
 
             self.conn
                 .execute(
                     "UPDATE book_characters
-                     SET name = ?1, gender = ?2, role_summary = ?3, visual_design = ?4, seed = ?5, lock_design = ?6, is_protagonist = ?7, updated_at = ?8
-                     WHERE id = ?9",
+                     SET name = ?1, gender = ?2, role_summary = ?3, visual_design = ?4, seed = ?5, lock_design = ?6, is_protagonist = ?7, voice_name = ?8, voice_pitch = ?9, affinity = ?10, relationship_note = ?11, updated_at = ?12
+                     WHERE id = ?13",
                     params![
                         clean_name,
                         gender,
@@ -2161,6 +2229,10 @@ impl Database {
                         seed,
                         lock_int,
                         protag_int,
+                        voice_name,
+                        voice_pitch,
+                        affinity,
+                        relationship_note,
                         now,
                         existing_id
                     ],
@@ -2203,12 +2275,20 @@ impl Database {
         let lock_int = if input.lock_design.unwrap_or(true) { 1 } else { 0 };
         let is_protagonist = input.is_protagonist.unwrap_or(false);
         let protag_int = if is_protagonist { 1 } else { 0 };
+        let voice_name = input.voice_name.unwrap_or_default().trim().to_string();
+        let voice_pitch = input.voice_pitch.unwrap_or(1.0).clamp(0.6, 1.5);
+        let affinity = input.affinity.unwrap_or(0).clamp(-100, 100);
+        let relationship_note = input
+            .relationship_note
+            .unwrap_or_default()
+            .trim()
+            .to_string();
 
         self.conn
             .execute(
                 "INSERT INTO book_characters (
-                    id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
+                    id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, affinity, relationship_note, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     id,
                     input.book_id,
@@ -2219,6 +2299,10 @@ impl Database {
                     seed,
                     lock_int,
                     protag_int,
+                    voice_name,
+                    voice_pitch,
+                    affinity,
+                    relationship_note,
                     now,
                     now
                 ],
@@ -2270,6 +2354,153 @@ impl Database {
 
     pub fn delete_character(&self, character_id: &str) -> Result<(), String> {
         self.delete_character_internal(character_id, true)
+    }
+
+    pub fn adjust_character_affinity(
+        &self,
+        character_id: &str,
+        delta: i64,
+        relationship_note: Option<&str>,
+    ) -> Result<CharacterProfile, String> {
+        let current = self.get_character(character_id)?;
+        let next_affinity = (current.affinity + delta).clamp(-100, 100);
+        let next_note = relationship_note
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current.relationship_note);
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "UPDATE book_characters SET affinity = ?1, relationship_note = ?2, updated_at = ?3 WHERE id = ?4",
+                params![next_affinity, next_note, now, character_id],
+            )
+            .map_err(|e| format!("호감도 업데이트에 실패했어요: {e}"))?;
+        self.get_character(character_id)
+    }
+
+    pub fn list_lorebook_entries(&self, book_id: &str) -> Result<Vec<LorebookEntry>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, book_id, title, keywords, content, always_active, enabled, priority, created_at, updated_at
+                 FROM lorebook_entries
+                 WHERE book_id = ?1
+                 ORDER BY always_active DESC, priority DESC, created_at ASC",
+            )
+            .map_err(|e| format!("Failed to prepare list_lorebook_entries: {e}"))?;
+
+        let rows = stmt
+            .query_map([book_id], |row| {
+                let always_int: i64 = row.get(5)?;
+                let enabled_int: i64 = row.get(6)?;
+                Ok(LorebookEntry {
+                    id: row.get(0)?,
+                    book_id: row.get(1)?,
+                    title: row.get(2)?,
+                    keywords: row.get(3)?,
+                    content: row.get(4)?,
+                    always_active: always_int != 0,
+                    enabled: enabled_int != 0,
+                    priority: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("Failed to query lorebook_entries: {e}"))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_lorebook_entry(&self, entry_id: &str) -> Result<LorebookEntry, String> {
+        self.conn
+            .query_row(
+                "SELECT id, book_id, title, keywords, content, always_active, enabled, priority, created_at, updated_at
+                 FROM lorebook_entries
+                 WHERE id = ?1",
+                [entry_id],
+                |row| {
+                    let always_int: i64 = row.get(5)?;
+                    let enabled_int: i64 = row.get(6)?;
+                    Ok(LorebookEntry {
+                        id: row.get(0)?,
+                        book_id: row.get(1)?,
+                        title: row.get(2)?,
+                        keywords: row.get(3)?,
+                        content: row.get(4)?,
+                        always_active: always_int != 0,
+                        enabled: enabled_int != 0,
+                        priority: row.get(7)?,
+                        created_at: row.get(8)?,
+                        updated_at: row.get(9)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("로어북 항목을 찾지 못했어요: {e}"))
+    }
+
+    pub fn upsert_lorebook_entry(
+        &self,
+        input: UpsertLorebookEntryInput,
+    ) -> Result<LorebookEntry, String> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err("로어북 항목 제목을 입력해 주세요.".to_string());
+        }
+        let content = input.content.trim().to_string();
+        if content.is_empty() {
+            return Err("로어북 설정 내용을 입력해 주세요.".to_string());
+        }
+        let now = Utc::now().to_rfc3339();
+        if let Some(existing_id) = input.id.filter(|s| !s.trim().is_empty()) {
+            let current = self.get_lorebook_entry(&existing_id)?;
+            let keywords = input.keywords.unwrap_or(current.keywords).trim().to_string();
+            let always_int = if input.always_active.unwrap_or(current.always_active) {
+                1
+            } else {
+                0
+            };
+            let enabled_int = if input.enabled.unwrap_or(current.enabled) {
+                1
+            } else {
+                0
+            };
+            let priority = input.priority.unwrap_or(current.priority);
+            self.conn
+                .execute(
+                    "UPDATE lorebook_entries
+                     SET title = ?1, keywords = ?2, content = ?3, always_active = ?4, enabled = ?5, priority = ?6, updated_at = ?7
+                     WHERE id = ?8",
+                    params![title, keywords, content, always_int, enabled_int, priority, now, existing_id],
+                )
+                .map_err(|e| format!("로어북 수정에 실패했어요: {e}"))?;
+            return self.get_lorebook_entry(&existing_id);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let keywords = input.keywords.unwrap_or_default().trim().to_string();
+        let always_int = if input.always_active.unwrap_or(false) { 1 } else { 0 };
+        let enabled_int = if input.enabled.unwrap_or(true) { 1 } else { 0 };
+        let priority = input.priority.unwrap_or(0);
+        self.conn
+            .execute(
+                "INSERT INTO lorebook_entries (
+                    id, book_id, title, keywords, content, always_active, enabled, priority, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![id, input.book_id, title, keywords, content, always_int, enabled_int, priority, now, now],
+            )
+            .map_err(|e| format!("로어북 추가에 실패했어요: {e}"))?;
+        self.get_lorebook_entry(&id)
+    }
+
+    pub fn delete_lorebook_entry(&self, entry_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM lorebook_entries WHERE id = ?1", [entry_id])
+            .map_err(|e| format!("로어북 삭제에 실패했어요: {e}"))?;
+        Ok(())
     }
 
     fn delete_character_internal(
@@ -2360,6 +2591,8 @@ mod tests {
                 blur_media: Some(true),
                 use_image_background: Some(true),
                 performance_preset: Some("balanced".to_string()),
+                face_lock_enabled: None,
+                face_lock_strength: None,
             })
             .expect("save settings");
 

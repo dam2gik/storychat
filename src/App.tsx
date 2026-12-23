@@ -3,6 +3,7 @@ import { AlertCircle, X } from "lucide-react";
 import { api } from "./api";
 import { parseStorySegments } from "./utils/storyParser";
 import type { AnimateTarget } from "./components/AnimateDialog";
+import type { ImageEditTarget } from "./components/ImageEditDialog";
 import { ChatStage } from "./components/ChatStage";
 import { ConfirmDialog, type ConfirmDialogState } from "./components/ConfirmDialog";
 import { DownloadDock } from "./components/DownloadDock";
@@ -16,6 +17,9 @@ import { TitleBar } from "./components/TitleBar";
 // Code-split heavy secondary studios & modals so initial launch loads ~60% less JS
 const AnimateDialog = lazy(() =>
   import("./components/AnimateDialog").then((m) => ({ default: m.AnimateDialog }))
+);
+const ImageEditDialog = lazy(() =>
+  import("./components/ImageEditDialog").then((m) => ({ default: m.ImageEditDialog }))
 );
 const BookModal = lazy(() =>
   import("./components/BookModal").then((m) => ({ default: m.BookModal }))
@@ -49,6 +53,7 @@ import type {
   Book,
   CharacterProfile,
   CreateBookInput,
+  EditImageInput,
   ExportImagesResult,
   GenerateStudioImageInput,
   LibraryImage,
@@ -141,6 +146,9 @@ export const App: React.FC = () => {
   const [animateTarget, setAnimateTarget] = useState<AnimateTarget | null>(null);
   const [isAnimatingImage, setIsAnimatingImage] = useState(false);
   const [animateProgress, setAnimateProgress] = useState("");
+  const [editTarget, setEditTarget] = useState<ImageEditTarget | null>(null);
+  const [isEditingImage, setIsEditingImage] = useState(false);
+  const [editProgress, setEditProgress] = useState("");
 
   const [autoPlayActive, setAutoPlayActive] = useState(false);
   const [autoPlayMaxTurns, setAutoPlayMaxTurns] = useState<number>(5);
@@ -807,6 +815,50 @@ export const App: React.FC = () => {
     for (const ch of missing) {
       if (selectedBookIdRef.current !== selectedBook.id) break;
       await handleGenerateCharacterAvatar(ch.id, false);
+    }
+  };
+
+  const handleOpenEditLibrary = (img: LibraryImage) => {
+    setEditTarget({
+      sourceType: "library",
+      sourceId: img.id,
+      filePath: img.filePath,
+      title: img.sceneTitle || img.caption || "장면 일러스트",
+      initialPrompt: img.prompt || "",
+    });
+  };
+
+  const handleOpenEditStudio = (img: StudioImage) => {
+    setEditTarget({
+      sourceType: "studio",
+      sourceId: img.id,
+      filePath: img.filePath,
+      title: img.prompt.slice(0, 42) || "스튜디오 이미지",
+      initialPrompt: img.prompt || "",
+      initialNegativePrompt: img.negativePrompt,
+      modelName: img.modelName,
+      width: img.width,
+      height: img.height,
+    });
+  };
+
+  const handleRunImageEdit = async (input: EditImageInput) => {
+    setIsEditingImage(true);
+    setEditProgress("ComfyUI에서 이미지를 편집하고 있어요...");
+    try {
+      const res = await api.editImage(input);
+      if (res.studioImage) {
+        setStudioImages((prev) => [res.studioImage!, ...prev]);
+      } else if (res.libraryImage) {
+        setImages((prev) => [...prev, res.libraryImage!]);
+        await refreshBooks();
+      }
+      setEditTarget(null);
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setIsEditingImage(false);
+      setEditProgress("");
     }
   };
 
@@ -1772,6 +1824,7 @@ export const App: React.FC = () => {
                 blurMedia={blurMedia}
                 onToggleBlurMedia={handleToggleBlurMedia}
                 onGenerate={handleGenerateStudioImage}
+                onEditImage={handleOpenEditStudio}
                 onAnimateImage={handleOpenAnimateStudio}
                 onToggleFavorite={handleToggleStudioImageFavorite}
                 onSendToBook={handleSendStudioImageToBook}
@@ -1895,6 +1948,7 @@ export const App: React.FC = () => {
                       setPreviewImage(null);
                       setActiveTab("chat");
                     }}
+                    onEditImage={handleOpenEditLibrary}
                     onAnimateImage={handleOpenAnimateLibrary}
                     onToggleFavorite={handleToggleImageFavorite}
                     onDeleteImage={handleDeleteImage}
@@ -2006,6 +2060,19 @@ export const App: React.FC = () => {
             onCheckUpdate={() => checkForUpdates(true)}
             onOpenUpdateModal={() => setUpdateModalOpen(true)}
             onOpenDataDir={handleOpenInExplorer}
+            onDataRestored={async () => {
+              const [freshSettings, freshBooks, freshStudio] = await Promise.all([
+                api.getSettings(),
+                api.listBooks(),
+                api.listStudioImages(),
+              ]);
+              setSettings(freshSettings);
+              setBlurMedia(freshSettings.blurMedia);
+              setUseImageBackground(freshSettings.useImageBackground);
+              setBooks(freshBooks);
+              setStudioImages(freshStudio);
+              setSelectedBookId(freshBooks[0]?.id ?? null);
+            }}
           />
         )}
 
@@ -2041,6 +2108,16 @@ export const App: React.FC = () => {
             progressText={animateProgress}
             onClose={() => setAnimateTarget(null)}
             onStartAnimate={handleStartAnimate}
+          />
+        )}
+
+        {editTarget && (
+          <ImageEditDialog
+            target={editTarget}
+            isEditing={isEditingImage}
+            progressText={editProgress}
+            onClose={() => setEditTarget(null)}
+            onRunEdit={handleRunImageEdit}
           />
         )}
       </Suspense>

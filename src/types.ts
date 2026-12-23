@@ -246,6 +246,8 @@ export interface AppSettings {
   blurMedia: boolean;
   useImageBackground: boolean;
   performancePreset: PerformancePreset | string;
+  faceLockEnabled?: boolean;
+  faceLockStrength?: number;
 }
 
 export interface SaveSettingsInput {
@@ -283,6 +285,8 @@ export interface SaveSettingsInput {
   blurMedia?: boolean;
   useImageBackground?: boolean;
   performancePreset?: PerformancePreset;
+  faceLockEnabled?: boolean;
+  faceLockStrength?: number;
 }
 
 export interface ComfyUiStatus {
@@ -615,6 +619,13 @@ export interface GenerateStudioImageInput {
     refiner?: string;
     refinerSwitch?: number;
   };
+  safeMode?: boolean;
+}
+
+export interface EnhancedStudioPrompt {
+  prompt: string;
+  negativePrompt: string;
+  styleFamily: "krea2_natural" | "anime_tags" | "sdxl_photo" | string;
 }
 
 export type MotionEngineId = "ltxv_fast" | "wan22_quality";
@@ -651,6 +662,10 @@ export interface CharacterProfile {
   lockDesign: boolean;
   isProtagonist: boolean;
   avatarImagePath: string | null;
+  voiceName?: string;
+  voicePitch?: number;
+  affinity?: number;
+  relationshipNote?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -665,6 +680,34 @@ export interface UpsertCharacterInput {
   seed?: number;
   lockDesign?: boolean;
   isProtagonist?: boolean;
+  voiceName?: string;
+  voicePitch?: number;
+  affinity?: number;
+  relationshipNote?: string;
+}
+
+export interface LorebookEntry {
+  id: string;
+  bookId: string;
+  title: string;
+  keywords: string;
+  content: string;
+  alwaysActive: boolean;
+  enabled: boolean;
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertLorebookEntryInput {
+  id?: string | null;
+  bookId: string;
+  title: string;
+  keywords?: string;
+  content: string;
+  alwaysActive?: boolean;
+  enabled?: boolean;
+  priority?: number;
 }
 
 export type ImageModelCategory = "basic" | "photo" | "anime" | "semi";
@@ -1207,4 +1250,56 @@ export interface DetailRepair {
   x: number;
   y: number;
   size: number;
+}
+
+export interface BackupResult {
+  path: string;
+  sizeBytes: number;
+  bookCount: number;
+  messageCount: number;
+  imageCount: number;
+  studioImageCount: number;
+  createdAt: string;
+}
+
+export interface BackupEntry {
+  fileName: string;
+  path: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface RestoreResult {
+  safetyBackupPath: string;
+  bookCount: number;
+  messageCount: number;
+  imageCount: number;
+  studioImageCount: number;
+}
+
+export interface FaceLockStatus {
+  available: boolean;
+  mode: "faceid" | "ipadapter_face" | "none" | string;
+  nodeInstalled: boolean;
+  ipadapterModel: string;
+  clipVisionModel: string;
+  message: string;
+}
+
+export interface EditImageInput {
+  sourceType: "library" | "studio";
+  sourceId: string;
+  mode: "img2img" | "inpaint" | "upscale";
+  prompt: string;
+  negativePrompt?: string;
+  denoise?: number;
+  maskDataUrl?: string;
+  scaleFactor?: number;
+  modelName?: string;
+}
+
+export interface EditImageResult {
+  sourceType: "library" | "studio" | string;
+  libraryImage: LibraryImage | null;
+  studioImage: StudioImage | null;
 }

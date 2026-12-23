@@ -14,6 +14,7 @@ import {
   ImagePlus,
   Loader2,
   Lock,
+  Music,
   Palette,
   PanelRightClose,
   PanelRightOpen,
@@ -26,10 +27,13 @@ import {
   Square,
   UserRound,
   Users,
+  Volume2,
+  VolumeX,
   Wallpaper,
   Wand2,
   X,
 } from "lucide-react";
+import { BGM_TRACKS, bgmEngine, ttsEngine, type BgmTrackId } from "@/lib/audioEngine";
 import {
   ADULT_INTENSITY_OPTIONS,
   isAnimatedImagePath,
@@ -45,6 +49,7 @@ import { RepairDialog } from "./RepairDialog";
 import { ThumbImg } from "./ThumbImg";
 import { parseStorySegments, speakerPalette } from "../utils/storyParser";
 import { CharacterSheetDialog } from "./CharacterSheetDialog";
+import { LorebookAccordion } from "./LorebookAccordion";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -445,6 +450,91 @@ export const ChatStage: React.FC<ChatStageProps> = ({
   const [savingMemory, setSavingMemory] = useState(false);
   const [memorySavedFlash, setMemorySavedFlash] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+
+  // Audio: TTS narration + Ambient BGM
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("storychat_auto_tts") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [bgmTrack, setBgmTrack] = useState<BgmTrackId>(() => {
+    try {
+      return (localStorage.getItem("storychat_bgm_track") as BgmTrackId) || "off";
+    } catch {
+      return "off";
+    }
+  });
+  const [bgmVolume, setBgmVolume] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("storychat_bgm_vol"));
+      return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.25;
+    } catch {
+      return 0.25;
+    }
+  });
+  const lastSpokenAutoRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("storychat_auto_tts", autoSpeak ? "1" : "0");
+    } catch {}
+  }, [autoSpeak]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("storychat_bgm_track", bgmTrack);
+    } catch {}
+    const latestAi = [...messages].reverse().find((m) => m.role === "assistant");
+    bgmEngine.setTrack(bgmTrack, book.genre, latestAi?.mood, latestAi?.sceneTitle);
+  }, [bgmTrack, book.id, book.genre, messages]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("storychat_bgm_vol", String(bgmVolume));
+    } catch {}
+    bgmEngine.setVolume(bgmVolume);
+  }, [bgmVolume]);
+
+  useEffect(() => {
+    return () => {
+      ttsEngine.stop();
+      bgmEngine.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    ttsEngine.stop();
+    setSpeakingMsgId(null);
+    lastSpokenAutoRef.current = messages[messages.length - 1]?.id ?? null;
+  }, [book.id]);
+
+  // Auto-speak newly completed assistant message when autoSpeak is ON
+  useEffect(() => {
+    if (!autoSpeak || isStreamingChat) return;
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== "assistant") return;
+    if (lastSpokenAutoRef.current === last.id) return;
+    lastSpokenAutoRef.current = last.id;
+    setSpeakingMsgId(last.id);
+    ttsEngine.speakMessage(last.content, characters, {
+      onEnd: () => setSpeakingMsgId((cur) => (cur === last.id ? null : cur)),
+    });
+  }, [autoSpeak, isStreamingChat, messages, characters]);
+
+  const handleToggleSpeakMsg = (msg: Message) => {
+    if (speakingMsgId === msg.id) {
+      ttsEngine.stop();
+      setSpeakingMsgId(null);
+      return;
+    }
+    setSpeakingMsgId(msg.id);
+    ttsEngine.speakMessage(msg.content, characters, {
+      onEnd: () => setSpeakingMsgId((cur) => (cur === msg.id ? null : cur)),
+    });
+  };
 
   useEffect(() => {
     setMemoryDraft(book.storyMemory || "");
@@ -918,6 +1008,24 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                         hasActiveBg ? "border-white/[0.08]" : "border-white/[0.05]"
                       )}
                     >
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => handleToggleSpeakMsg(msg)}
+                        title={speakingMsgId === msg.id ? "낭독 멈추기" : "캐릭터 목소리로 읽어주기"}
+                        className={cn(
+                          speakingMsgId === msg.id
+                            ? "text-sky-300 bg-sky-500/15"
+                            : "text-zinc-300 hover:text-white"
+                        )}
+                      >
+                        {speakingMsgId === msg.id ? (
+                          <VolumeX className="w-3 h-3 text-sky-300" />
+                        ) : (
+                          <Volume2 className="w-3 h-3 text-sky-300" />
+                        )}
+                        <span>{speakingMsgId === msg.id ? "읽기 중지" : "읽어주기"}</span>
+                      </Button>
                       <Button
                         size="xs"
                         variant="ghost"
@@ -1440,6 +1548,56 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                                 <p className="text-[10.5px] text-zinc-400 truncate mt-0.5">
                                   {ch.roleSummary || "눌러서 프로필 · 외형 설정"}
                                 </p>
+                                {!ch.isProtagonist && (
+                                  <div className="mt-1 space-y-0.5">
+                                    <div className="flex items-center justify-between text-[9.5px]">
+                                      <span className="text-zinc-500 truncate">
+                                        {ch.relationshipNote ||
+                                          ((ch.affinity ?? 0) >= 80
+                                            ? "깊은 애정"
+                                            : (ch.affinity ?? 0) >= 50
+                                            ? "친밀 · 신뢰"
+                                            : (ch.affinity ?? 0) >= 20
+                                            ? "우호 · 호감"
+                                            : (ch.affinity ?? 0) <= -40
+                                            ? "적대 · 경계"
+                                            : (ch.affinity ?? 0) <= -10
+                                            ? "서먹 · 불신"
+                                            : "중립")}
+                                      </span>
+                                      <span
+                                        className={cn(
+                                          "tabular-nums font-medium shrink-0 ml-1",
+                                          (ch.affinity ?? 0) >= 20
+                                            ? "text-rose-300"
+                                            : (ch.affinity ?? 0) <= -10
+                                            ? "text-sky-300"
+                                            : "text-zinc-400"
+                                        )}
+                                      >
+                                        {(ch.affinity ?? 0) > 0 ? `+${ch.affinity}` : ch.affinity ?? 0}
+                                      </span>
+                                    </div>
+                                    <div className="h-1 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                                      <div
+                                        className={cn(
+                                          "h-full rounded-full transition-all",
+                                          (ch.affinity ?? 0) >= 50
+                                            ? "bg-gradient-to-r from-rose-400 to-pink-300"
+                                            : (ch.affinity ?? 0) >= 0
+                                            ? "bg-amber-300/80"
+                                            : "bg-sky-400/80"
+                                        )}
+                                        style={{
+                                          width: `${Math.max(
+                                            4,
+                                            Math.min(100, Math.round(((ch.affinity ?? 0) + 100) / 2))
+                                          )}%`,
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
                               </div>
 
                               {!avUrl && !isGen && (
@@ -1492,6 +1650,8 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                   </div>
                 </AccordionContent>
               </AccordionItem>
+
+              <LorebookAccordion bookId={book.id} />
 
               <AccordionItem value="memory">
                 <AccordionTrigger>
@@ -1726,6 +1886,86 @@ export const ChatStage: React.FC<ChatStageProps> = ({
                     </div>
                   </div>
                 )}
+              </div>
+
+              <div
+                className={cn(
+                  "p-2.5 rounded-lg border transition-colors space-y-2.5",
+                  bgmTrack !== "off" || autoSpeak
+                    ? "bg-sky-950/25 border-sky-500/30"
+                    : "bg-[#17171B] border-white/[0.06]"
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Music className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium text-zinc-200">
+                        사운드 · 목소리 & BGM
+                      </div>
+                      <div className="text-[10px] text-zinc-500">
+                        캐릭터 자동 낭독과 분위기 배경음
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
+                  <div className="text-[11px] text-zinc-300">새 대사 자동 낭독</div>
+                  <Switch
+                    checked={autoSpeak}
+                    onCheckedChange={(checked) => {
+                      setAutoSpeak(checked);
+                      if (!checked) {
+                        ttsEngine.stop();
+                        setSpeakingMsgId(null);
+                      }
+                    }}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10.5px] text-zinc-400">
+                    <span>분위기 BGM</span>
+                    {bgmTrack !== "off" && (
+                      <span className="text-sky-300 tabular-nums">
+                        볼륨 {Math.round(bgmVolume * 100)}%
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {BGM_TRACKS.map((t) => {
+                      const active = bgmTrack === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          title={t.desc}
+                          onClick={() => setBgmTrack(t.id)}
+                          className={cn(
+                            "px-2 py-1 rounded text-[10.5px] border transition text-left truncate cursor-pointer",
+                            active
+                              ? "bg-sky-500/25 border-sky-400/55 text-sky-100 font-semibold"
+                              : "bg-black/25 border-white/[0.06] text-zinc-400 hover:text-zinc-200"
+                          )}
+                        >
+                          {t.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {bgmTrack !== "off" && (
+                    <input
+                      type="range"
+                      min={0.03}
+                      max={0.8}
+                      step={0.02}
+                      value={bgmVolume}
+                      onChange={(e) => setBgmVolume(Number(e.target.value))}
+                      className="w-full accent-sky-400 cursor-pointer"
+                    />
+                  )}
+                </div>
               </div>
 
               <div

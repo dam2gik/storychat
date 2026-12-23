@@ -39,9 +39,11 @@ import {
   pickBestLocalModelForPreset,
   type AgyStatus,
   type AppSettings,
+  type BackupEntry,
   type CharacterGender,
   type EmbeddedPromptEngineStatus,
   type EngineDiagnostics,
+  type FaceLockStatus,
   type HardwareProfile,
   type LlmStatus,
   type PerformancePreset,
@@ -92,6 +94,7 @@ interface SettingsModalProps {
   onCheckUpdate: () => Promise<void>;
   onOpenUpdateModal: () => void;
   onOpenDataDir: (dir: string) => Promise<void>;
+  onDataRestored?: () => Promise<void>;
 }
 
 const SIZE_PRESETS = [
@@ -123,6 +126,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCheckUpdate,
   onOpenUpdateModal,
   onOpenDataDir,
+  onDataRestored,
 }) => {
   const [activeTab, setActiveTab] = useState<"general" | "story" | "image">("general");
 
@@ -168,6 +172,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     kind: "ok" | "err";
     text: string;
   } | null>(null);
+  const [backups, setBackups] = useState<BackupEntry[]>([]);
+  const [backupBusy, setBackupBusy] = useState<"backup" | "restore" | null>(null);
+  const [backupNote, setBackupNote] = useState<{
+    kind: "ok" | "err";
+    text: string;
+    path?: string;
+  } | null>(null);
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
   const [customGgufOpen, setCustomGgufOpen] = useState(false);
   const [customGgufUrl, setCustomGgufUrl] = useState("");
@@ -185,6 +196,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [comfyuiNegativePrompt, setComfyuiNegativePrompt] = useState(
     "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality"
   );
+  const [faceLockEnabled, setFaceLockEnabled] = useState(true);
+  const [faceLockStrength, setFaceLockStrength] = useState(0.65);
+  const [faceLockStatus, setFaceLockStatus] = useState<FaceLockStatus | null>(null);
+  const [installingFaceLock, setInstallingFaceLock] = useState(false);
+  const [faceLockErr, setFaceLockErr] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -232,6 +248,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         .getEngineDiagnostics()
         .then(setDiagnostics)
         .catch(() => {});
+      void api
+        .listBackups()
+        .then(setBackups)
+        .catch(() => {});
+      setBackupNote(null);
       setLlmStatus(null);
       setImagePromptProvider(
         settings.imagePromptProvider === "embedded"
@@ -262,6 +283,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         settings.comfyuiNegativePrompt ||
           "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality"
       );
+      setFaceLockEnabled(settings.faceLockEnabled ?? true);
+      setFaceLockStrength(settings.faceLockStrength ?? 0.65);
+      setFaceLockErr(null);
+      void api
+        .getFaceLockStatus()
+        .then(setFaceLockStatus)
+        .catch(() => {});
     }
   }, [open, settings]);
 
@@ -429,6 +457,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         blurMedia: settings?.blurMedia ?? false,
         useImageBackground: settings?.useImageBackground ?? false,
         performancePreset,
+        faceLockEnabled,
+        faceLockStrength,
       });
       await onRecheckAgy();
       onClose();
@@ -690,7 +720,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
                       <span>StoryChat 버전</span>
                       <Badge variant="default">
-                        v{updateInfo?.currentVersion || "0.6.1"}
+                        v{updateInfo?.currentVersion || "0.7.0"}
                       </Badge>
                     </div>
                     <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
@@ -880,6 +910,194 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
                     >
                       {settingsIoNote.text}
+                    </div>
+                  )}
+                </div>
+
+                {/* Full Data Backup & Restore (ZIP) */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[12.5px] font-semibold text-zinc-100">
+                        전체 데이터 원클릭 백업 · 복원 (책 · 대화 · 이미지 통합 ZIP)
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5">
+                        모든 책, 대화, 등장인물, 보관함·스튜디오 이미지를 ZIP 1개로 묶어 보관하거나 다른 PC로 옮길 수 있어요. 복원 전에는 현재 데이터가 자동 안전 스냅샷으로 먼저 저장돼요.
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="amber"
+                      disabled={backupBusy !== null}
+                      onClick={async () => {
+                        setBackupBusy("backup");
+                        setBackupNote(null);
+                        try {
+                          const res = await api.createFullBackup("downloads");
+                          const mb = (res.sizeBytes / (1024 * 1024)).toFixed(1);
+                          setBackupNote({
+                            kind: "ok",
+                            text: `전체 백업 완료 (${mb} MB · 책 ${res.bookCount}권 · 대화 ${res.messageCount}개 · 이미지 ${res.imageCount + res.studioImageCount}장)`,
+                            path: res.path,
+                          });
+                          const list = await api.listBackups().catch(() => []);
+                          setBackups(list);
+                        } catch (e) {
+                          setBackupNote({
+                            kind: "err",
+                            text: typeof e === "string" ? e : "전체 백업에 실패했어요.",
+                          });
+                        } finally {
+                          setBackupBusy(null);
+                        }
+                      }}
+                      className="h-7.5 px-3"
+                    >
+                      {backupBusy === "backup" ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FileDown className="w-3.5 h-3.5" />
+                      )}
+                      <span>전체 백업 만들기 (ZIP)</span>
+                    </Button>
+
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      disabled={backupBusy !== null}
+                      onClick={async () => {
+                        setBackupNote(null);
+                        try {
+                          const picked = await api.pickBackupZip();
+                          if (!picked) return;
+                          setBackupBusy("restore");
+                          const res = await api.restoreFullBackup(picked);
+                          setBackupNote({
+                            kind: "ok",
+                            text: `복원 완료! (책 ${res.bookCount}권 · 대화 ${res.messageCount}개 · 이미지 ${res.imageCount + res.studioImageCount}장) · 이전 상태 안전 백업됨`,
+                            path: res.safetyBackupPath,
+                          });
+                          if (onDataRestored) {
+                            await onDataRestored();
+                          }
+                          const list = await api.listBackups().catch(() => []);
+                          setBackups(list);
+                        } catch (e) {
+                          setBackupNote({
+                            kind: "err",
+                            text: typeof e === "string" ? e : "백업 복원에 실패했어요.",
+                          });
+                        } finally {
+                          setBackupBusy(null);
+                        }
+                      }}
+                      className="h-7.5 px-2.5"
+                    >
+                      {backupBusy === "restore" ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FileUp className="w-3.5 h-3.5 text-sky-300" />
+                      )}
+                      <span>백업 ZIP에서 복원...</span>
+                    </Button>
+                  </div>
+
+                  {backupNote && (
+                    <div
+                      className={cn(
+                        "text-[11px] px-3 py-2 rounded-lg border flex flex-wrap items-center justify-between gap-2",
+                        backupNote.kind === "ok"
+                          ? "bg-emerald-950/35 border-emerald-500/30 text-emerald-200"
+                          : "bg-rose-950/40 border-rose-500/30 text-rose-200"
+                      )}
+                    >
+                      <span className="break-all">{backupNote.text}</span>
+                      {backupNote.path && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void onOpenDataDir(backupNote.path!)}
+                          className="h-6 px-2 text-[10.5px] text-amber-200 hover:text-amber-100 shrink-0"
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                          <span>위치 열기</span>
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {backups.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="text-[10.5px] font-medium text-zinc-500">
+                        최근 감지된 백업 ({backups.length}개)
+                      </div>
+                      <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                        {backups.slice(0, 6).map((b) => (
+                          <div
+                            key={b.path}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#17171B] border border-white/[0.06] text-[11px]"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-zinc-200 truncate font-mono text-[10.5px]">
+                                {b.fileName}
+                              </div>
+                              <div className="text-[10px] text-zinc-500">
+                                {(b.sizeBytes / (1024 * 1024)).toFixed(1)} MB
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => void onOpenDataDir(b.path)}
+                                className="h-6 px-2 text-[10.5px] text-zinc-400 hover:text-zinc-100"
+                              >
+                                열기
+                              </Button>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="secondary"
+                                disabled={backupBusy !== null}
+                                onClick={async () => {
+                                  setBackupBusy("restore");
+                                  setBackupNote(null);
+                                  try {
+                                    const res = await api.restoreFullBackup(b.path);
+                                    setBackupNote({
+                                      kind: "ok",
+                                      text: `「${b.fileName}」 복원 완료! (책 ${res.bookCount}권 · 대화 ${res.messageCount}개)`,
+                                      path: res.safetyBackupPath,
+                                    });
+                                    if (onDataRestored) {
+                                      await onDataRestored();
+                                    }
+                                    const list = await api.listBackups().catch(() => []);
+                                    setBackups(list);
+                                  } catch (e) {
+                                    setBackupNote({
+                                      kind: "err",
+                                      text: typeof e === "string" ? e : "복원에 실패했어요.",
+                                    });
+                                  } finally {
+                                    setBackupBusy(null);
+                                  }
+                                }}
+                                className="h-6 px-2 text-[10.5px]"
+                              >
+                                복원
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1984,6 +2202,97 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChangeLora={setComfyuiLora}
                       onChangeStrength={setComfyuiLoraStrength}
                     />
+
+                    {/* Character Face Lock (IP-Adapter / FaceID) */}
+                    <div className="p-3.5 rounded-xl bg-[#111114] border border-white/[0.08] space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-zinc-100">
+                            <UserRound className="w-3.5 h-3.5 text-amber-300" />
+                            <span>캐릭터 얼굴 고정 (IP-Adapter / FaceID)</span>
+                            {faceLockStatus && (
+                              <Badge variant={faceLockStatus.available ? "emerald" : "secondary"}>
+                                {faceLockStatus.available
+                                  ? faceLockStatus.mode === "faceid"
+                                    ? "FaceID V2 활성"
+                                    : "IP-Adapter Face 활성"
+                                  : "미설치"}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-zinc-400 mt-0.5">
+                            {faceLockStatus?.message ||
+                              "캐릭터 프로필 이미지를 ComfyUI에 레퍼런스로 전달해 장면마다 얼굴을 일관되게 유지해요."}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={faceLockEnabled}
+                          onCheckedChange={setFaceLockEnabled}
+                        />
+                      </div>
+
+                      {faceLockEnabled && (
+                        <div className="space-y-2 pt-1 border-t border-white/[0.06]">
+                          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                            <span>얼굴 반영 강도</span>
+                            <span className="text-amber-200 tabular-nums">
+                              {faceLockStrength.toFixed(2)}
+                            </span>
+                          </div>
+                          <Slider
+                            min={0.25}
+                            max={0.95}
+                            step={0.05}
+                            value={[faceLockStrength]}
+                            onValueChange={([v]) => setFaceLockStrength(v)}
+                          />
+                        </div>
+                      )}
+
+                      {faceLockStatus && !faceLockStatus.available && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="text-[10.5px] text-zinc-500">
+                            SDXL 체크포인트에서 동작 (ComfyUI_IPAdapter_plus + Plus Face + CLIP-ViT-H 자동 설치)
+                          </span>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="amber"
+                            disabled={installingFaceLock}
+                            onClick={async () => {
+                              setInstallingFaceLock(true);
+                              setFaceLockErr(null);
+                              try {
+                                const st = await api.installFaceLockPack();
+                                setFaceLockStatus(st);
+                              } catch (e) {
+                                setFaceLockErr(
+                                  typeof e === "string"
+                                    ? e
+                                    : "얼굴 고정 팩 설치에 실패했어요."
+                                );
+                              } finally {
+                                setInstallingFaceLock(false);
+                              }
+                            }}
+                            className="h-7 px-2.5 shrink-0"
+                          >
+                            {installingFaceLock ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Download className="w-3 h-3" />
+                            )}
+                            <span>{installingFaceLock ? "설치 중..." : "얼굴 고정 팩 원클릭 설치"}</span>
+                          </Button>
+                        </div>
+                      )}
+
+                      {faceLockErr && (
+                        <div className="text-[11px] text-rose-300 bg-rose-950/40 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                          {faceLockErr}
+                        </div>
+                      )}
+                    </div>
 
                     <div className="p-3.5 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">
                       <div>

@@ -1,360 +1,55 @@
 mod agy;
+mod backup;
 mod comfyui;
+mod comfyui_ext;
 mod db;
 mod export;
 mod llm;
 mod local_llm;
+mod lorebook;
 mod models;
+mod story_helpers;
 mod updater;
 
 use db::Database;
 use models::{
-    AgyStatus, AnimateImageInput, AnimateImageResult, AppSettings, Book, CharacterProfile,
-    ChatTurnResult, ComfyUiStatus, CreateBookInput, EmbeddedPromptEngineStatus, EngineDiagnostics,
-    ExportImagesResult, ExportResult,
-    GenerateStudioImageInput, LibraryImage, LlmStatus, LocalArtEngineStatus, Message,
-    SaveSettingsInput, StoryIdea, StudioImage, ThemeSuggestion, UpdateBookInput, UpdateInfo,
-    UpsertCharacterInput, Work,
+    AgyStatus, AnimateImageInput, AnimateImageResult, AppSettings, BackupEntry, BackupResult,
+    Book, CharacterProfile, ChatTurnResult, ComfyUiStatus, CreateBookInput, EditImageInput,
+    EditImageResult, EmbeddedPromptEngineStatus, EngineDiagnostics, EnhancedStudioPrompt, ExportImagesResult,
+    ExportResult, FaceLockStatus, GenerateStudioImageInput, LibraryImage, LlmStatus, LocalArtEngineStatus,
+    LorebookEntry, Message, RestoreResult, SaveSettingsInput, StoryIdea, StudioImage,
+    ThemeSuggestion, UpdateBookInput, UpdateInfo, UpsertCharacterInput, UpsertLorebookEntryInput,
+    Work,
 };
+use story_helpers::{
+    build_scene_character_consistency, character_matches_text, enrich_book_with_character_sheets,
+    ensure_gender_in_visual_design, portrait_subject_tag, protagonist_present_in_scene,
+};
+#[cfg(test)]
+use story_helpers::sanitize_character_visual_design;
 
-fn gender_label_ko(gender: &str) -> &'static str {
-    match gender {
-        "female" => "여성",
-        "male" => "남성",
-        "other" => "기타",
-        _ => "",
+fn enrich_book_with_lore_and_affinity(
+    raw_book: &Book,
+    chars: &[CharacterProfile],
+    lore_entries: &[LorebookEntry],
+    recent_messages: &[Message],
+    current_input: &str,
+) -> Book {
+    let mut enriched = enrich_book_with_character_sheets(raw_book, chars);
+    let appendix = lorebook::build_lorebook_and_affinity_context(
+        lore_entries,
+        chars,
+        recent_messages,
+        current_input,
+    );
+    if !appendix.is_empty() {
+        if enriched.story_memory.trim().is_empty() {
+            enriched.story_memory = appendix;
+        } else {
+            enriched.story_memory = format!("{}\n\n{}", enriched.story_memory.trim(), appendix);
+        }
     }
-}
-
-/// Strip art-style, lighting, mood, background, and portrait-framing tokens from a character's
-/// visual_design so character appearance sheets NEVER hijack or clash with the book's fixed art style
-/// or a scene's composition/lighting.
-fn sanitize_character_visual_design(raw: &str) -> String {
-    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
-        // Art style & medium words (belong strictly to book.art_style!)
-        "anime",
-        "photorealistic",
-        "hyperrealistic",
-        "realistic photo",
-        "dslr",
-        "watercolor",
-        "oil painting",
-        "gouache",
-        "impasto",
-        "sketch",
-        "3d render",
-        "unreal engine",
-        "pixel art",
-        "webtoon",
-        "manga",
-        "cel shad",
-        "illustration",
-        "art style",
-        "artstyle",
-        "masterpiece",
-        "best quality",
-        "painterly",
-        "ink wash",
-        "cyberpunk",
-        "noir",
-        "film still",
-        "movie still",
-        "studio ghibli",
-        "concept art",
-        // Lighting, mood & color-grading words (belong to each scene or neutral studio portrait!)
-        "lighting",
-        "sunlight",
-        "moonlight",
-        "backlight",
-        "rim light",
-        "shadow",
-        "neon",
-        "glowing",
-        "glow",
-        "moody",
-        "dramatic",
-        "cinematic",
-        "atmospheric",
-        "dreamy",
-        "pastel palette",
-        "color palette",
-        "dark mood",
-        "bokeh",
-        "depth of field",
-        "50mm",
-        "35mm",
-        "85mm",
-        "film grain",
-        // Portrait framing, count & background words (must not leak into multi-person scenes!)
-        "solo",
-        "1girl",
-        "1boy",
-        "2girls",
-        "2boys",
-        "portrait",
-        "upper body",
-        "close-up",
-        "closeup",
-        "head and shoulders",
-        "looking at viewer",
-        "centered",
-        "background",
-        "backdrop",
-        "studio",
-    ];
-
-    let cleaned_tokens: Vec<String> = raw
-        .split(|c| c == ',' || c == '\n' || c == ';')
-        .map(|s| s.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | '`')))
-        .filter(|s| !s.is_empty())
-        .filter(|s| {
-            let lower = s.to_lowercase();
-            !FORBIDDEN_SUBSTRINGS.iter().any(|bad| lower.contains(bad))
-        })
-        .map(|s| s.to_string())
-        .collect();
-
-    cleaned_tokens.join(", ")
-}
-
-fn ensure_gender_in_visual_design(gender: &str, design: &str) -> String {
-    let cleaned = sanitize_character_visual_design(design);
-    let lower = cleaned.to_lowercase();
-    let prefix = match gender {
-        "female"
-            if !lower.contains("woman")
-                && !lower.contains("female")
-                && !lower.contains("girl")
-                && !lower.contains("lady") =>
-        {
-            "young woman"
-        }
-        "male"
-            if !lower.contains("man")
-                && !lower.contains("male")
-                && !lower.contains("boy") =>
-        {
-            "young man"
-        }
-        "other" if !lower.contains("androgynous") => "androgynous person",
-        _ => "",
-    };
-
-    if prefix.is_empty() {
-        cleaned
-    } else if cleaned.is_empty() {
-        prefix.to_string()
-    } else {
-        format!("{prefix}, {cleaned}")
-    }
-}
-
-fn portrait_subject_tag(gender: &str) -> &'static str {
-    match gender {
-        "female" => "1girl, solo",
-        "male" => "1boy, solo",
-        "other" => "1person, solo, androgynous",
-        _ => "1person, solo",
-    }
-}
-
-fn enrich_book_with_character_sheets(book: &Book, characters: &[CharacterProfile]) -> Book {
-    if characters.is_empty() {
-        return book.clone();
-    }
-    let mut enriched = book.clone();
-    let mut lines = Vec::new();
-
-    for c in characters.iter().filter(|c| c.is_protagonist) {
-        let mut line = format!("★ 주인공(플레이어 본인 '나'): {}", c.name);
-        let g_label = gender_label_ko(&c.gender);
-        if !g_label.is_empty() {
-            line.push_str(&format!(" ({g_label})"));
-        }
-        if !c.role_summary.trim().is_empty() {
-            line.push_str(&format!(" — {}", c.role_summary.trim()));
-        }
-        if c.lock_design && !c.visual_design.trim().is_empty() {
-            line.push_str(&format!(
-                " [주인공 고정 외형: {}]",
-                ensure_gender_in_visual_design(&c.gender, &c.visual_design)
-            ));
-        }
-        lines.push(line);
-    }
-
-    for c in characters.iter().filter(|c| !c.is_protagonist) {
-        let mut line = format!("- {}", c.name);
-        let g_label = gender_label_ko(&c.gender);
-        if !g_label.is_empty() {
-            line.push_str(&format!(" ({g_label})"));
-        }
-        if !c.role_summary.trim().is_empty() {
-            line.push_str(&format!(": {}", c.role_summary.trim()));
-        }
-        if c.lock_design && !c.visual_design.trim().is_empty() {
-            line.push_str(&format!(
-                " [고정 외형 디자인(반드시 일관 유지): {}]",
-                ensure_gender_in_visual_design(&c.gender, &c.visual_design)
-            ));
-        }
-        lines.push(line);
-    }
-    enriched.characters = lines.join("\n");
     enriched
-}
-
-fn character_matches_text(char_name: &str, haystack_lower: &str) -> bool {
-    let trimmed = char_name.trim().to_lowercase();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if haystack_lower.contains(&trimmed) {
-        return true;
-    }
-    // Check significant name tokens (e.g. first name of "엘레나 폰 하르트")
-    for token in trimmed.split_whitespace() {
-        if token.chars().count() >= 2 && haystack_lower.contains(token) {
-            return true;
-        }
-    }
-    false
-}
-
-fn protagonist_present_in_scene(protag: &CharacterProfile, haystack_lower: &str) -> bool {
-    if protag.name.trim() != "나" && character_matches_text(&protag.name, haystack_lower) {
-        return true;
-    }
-    [
-        "couple",
-        "two people",
-        "man and woman",
-        "boy and girl",
-        "1boy, 1girl",
-        "1girl, 1boy",
-        "holding hands",
-        "embrace",
-        "hugging",
-        "kiss",
-        "together",
-        "both of them",
-        "둘이",
-        "함께",
-        "서로",
-        "마주 앉",
-        "손을 잡",
-        "끌어안",
-    ]
-    .iter()
-    .any(|kw| haystack_lower.contains(kw))
-}
-
-fn build_scene_character_consistency(
-    characters: &[CharacterProfile],
-    message_text: &str,
-    scene_title: &str,
-    prompt: &str,
-) -> (String, String, Vec<(String, PathBuf)>) {
-    let haystack_lower = format!("{}\n{}\n{}", message_text, scene_title, prompt).to_lowercase();
-    let locked: Vec<&CharacterProfile> = characters
-        .iter()
-        .filter(|c| c.lock_design)
-        .collect();
-
-    if locked.is_empty() {
-        return (prompt.to_string(), String::new(), Vec::new());
-    }
-
-    let locked_npcs: Vec<&CharacterProfile> = locked
-        .iter()
-        .copied()
-        .filter(|c| !c.is_protagonist)
-        .collect();
-
-    let mut matched: Vec<&CharacterProfile> = locked_npcs
-        .iter()
-        .copied()
-        .filter(|c| character_matches_text(&c.name, &haystack_lower))
-        .collect();
-
-    // If the book has a single main locked NPC and the turn uses pronouns instead of repeating their name,
-    // keep their visual identity locked instead of morphing into a random person.
-    if matched.is_empty() && locked_npcs.len() == 1 {
-        let mentions_person = [
-            "그녀", "그가", "그의", "그를", "woman", "girl", "man", "boy", "1girl", "1boy",
-            "she ", "he ", "smiling", "portrait", "looking", "eyes", "hair",
-        ]
-        .iter()
-        .any(|kw| haystack_lower.contains(kw));
-        if mentions_person {
-            matched.push(locked_npcs[0]);
-        }
-    }
-
-    // Also include the protagonist's locked visual identity when they appear in a 2-person / shared scene
-    for protag in locked.iter().copied().filter(|c| c.is_protagonist) {
-        if protagonist_present_in_scene(protag, &haystack_lower) {
-            matched.push(protag);
-        }
-    }
-
-    if matched.is_empty() {
-        return (prompt.to_string(), String::new(), Vec::new());
-    }
-
-    let mut design_tags: Vec<String> = Vec::new();
-    let mut identity_lines: Vec<String> = Vec::new();
-    let mut ref_images: Vec<(String, PathBuf)> = Vec::new();
-    let mut female_count = 0usize;
-    let mut male_count = 0usize;
-
-    for c in matched {
-        match c.gender.as_str() {
-            "female" => female_count += 1,
-            "male" => male_count += 1,
-            _ => {}
-        }
-        let design = ensure_gender_in_visual_design(&c.gender, &c.visual_design);
-        if !design.is_empty() {
-            design_tags.push(design.clone());
-            identity_lines.push(format!("- {}: {}", c.name, design));
-        }
-        if let Some(av) = c.avatar_image_path.as_deref() {
-            let p = PathBuf::from(av);
-            if p.exists() {
-                ref_images.push((c.name.clone(), p));
-            }
-        }
-    }
-
-    let mut count_tags: Vec<String> = Vec::new();
-    if female_count == 1 {
-        count_tags.push("1girl".to_string());
-    } else if female_count > 1 {
-        count_tags.push(format!("{female_count}girls"));
-    }
-    if male_count == 1 {
-        count_tags.push("1boy".to_string());
-    } else if male_count > 1 {
-        count_tags.push(format!("{male_count}boys"));
-    }
-
-    // Scene composition & lighting stay primary; character physical appearance traits follow cleanly
-    // without overriding the book's fixed art style or injecting solo/portrait tags.
-    let comfyui_prompt = if design_tags.is_empty() {
-        prompt.to_string()
-    } else if count_tags.is_empty() {
-        format!("{}, {}", prompt.trim(), design_tags.join(", "))
-    } else {
-        format!(
-            "{}, {}, {}",
-            count_tags.join(", "),
-            prompt.trim(),
-            design_tags.join(", ")
-        )
-    };
-
-    (comfyui_prompt, identity_lines.join("\n"), ref_images)
 }
 
 fn resolve_chat_provider<'a>(book: Option<&'a Book>, settings: &'a AppSettings) -> &'a str {
@@ -926,7 +621,8 @@ async fn start_book_opening(
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let raw_book = db.get_book(&book_id)?;
         let chars = db.list_characters(&book_id).unwrap_or_default();
-        let book = enrich_book_with_character_sheets(&raw_book, &chars);
+        let lore = db.list_lorebook_entries(&book_id).unwrap_or_default();
+        let book = enrich_book_with_lore_and_affinity(&raw_book, &chars, &lore, &[], "");
         let settings = db.get_settings()?;
         let data_dir = db.data_dir.clone();
         let turn_index = db.next_turn_index(&book_id)?;
@@ -1028,10 +724,17 @@ async fn send_chat_message(
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let raw_book = db.get_book(&book_id)?;
         let chars = db.list_characters(&book_id).unwrap_or_default();
-        let book = enrich_book_with_character_sheets(&raw_book, &chars);
+        let lore = db.list_lorebook_entries(&book_id).unwrap_or_default();
         let settings = db.get_settings()?;
         let data_dir = db.data_dir.clone();
         let history_before = db.list_messages(&book_id)?;
+        let book = enrich_book_with_lore_and_affinity(
+            &raw_book,
+            &chars,
+            &lore,
+            &history_before,
+            trimmed,
+        );
         let is_first = book.agy_conversation_id.is_none();
         let turn_index = db.next_turn_index(&book_id)?;
         let user_msg = db.insert_message(
@@ -1080,7 +783,7 @@ async fn send_chat_message(
             db.set_book_conversation_id(&book_id, Some(cid))?;
         }
         let next_turn = db.next_turn_index(&book_id)?;
-        db.insert_message(
+        let msg = db.insert_message(
             &book_id,
             "assistant",
             &output.narrative,
@@ -1090,7 +793,34 @@ async fn send_chat_message(
             &output.meta.choices,
             next_turn,
             Some(&output.meta),
-        )?
+        )?;
+
+        let delta = lorebook::estimate_turn_affinity_delta(trimmed, &output.narrative);
+        if delta != 0 {
+            let hay = format!("{}\n{}", trimmed, output.narrative).to_lowercase();
+            let mut updated_any = false;
+            if let Ok(chars) = db.list_characters(&book_id) {
+                let npcs: Vec<&CharacterProfile> =
+                    chars.iter().filter(|c| !c.is_protagonist).collect();
+                let mut targets: Vec<&CharacterProfile> = npcs
+                    .iter()
+                    .copied()
+                    .filter(|c| character_matches_text(&c.name, &hay))
+                    .collect();
+                if targets.is_empty() && npcs.len() == 1 {
+                    targets.push(npcs[0]);
+                }
+                for ch in targets {
+                    if db.adjust_character_affinity(&ch.id, delta, None).is_ok() {
+                        updated_any = true;
+                    }
+                }
+            }
+            if updated_any {
+                let _ = app.emit("characters-updated", book_id.clone());
+            }
+        }
+        msg
     };
 
     if provider == "embedded" || provider == "openai_compat" {
@@ -1370,6 +1100,7 @@ async fn generate_scene_image(
                             seed: Some(char_snapshot.seed),
                             lock_design: Some(char_snapshot.lock_design),
                             is_protagonist: Some(char_snapshot.is_protagonist),
+                            ..Default::default()
                         }) {
                             characters[idx] = saved;
                             updated_any_design = true;
@@ -1474,14 +1205,29 @@ async fn generate_scene_image(
         .filter(|s| !s.is_empty())
         .unwrap_or(settings.image_provider.as_str());
 
+    let face_lock_ref = if settings.face_lock_enabled {
+        ref_images.first().map(|(_, p)| comfyui_ext::FaceLockRef {
+            image_path: p.clone(),
+            strength: settings.face_lock_strength,
+        })
+    } else {
+        None
+    };
+
     let (image_id, saved_path) = if effective_provider == "comfyui" {
-        comfyui::generate_image_via_comfyui(
-            &app,
+        comfyui::generate_image_via_comfyui_with_face_ref(
+            Some(&app),
             &settings,
             &book,
             message_id.as_deref(),
             &comfyui_prompt,
             &images_dir,
+            None,
+            None,
+            None,
+            None,
+            None,
+            face_lock_ref.as_ref(),
         )
         .await?
     } else {
@@ -1503,13 +1249,19 @@ async fn generate_scene_image(
                 // On PCs without agy CLI, automatically fall back to local ComfyUI if installed
                 let art_st = comfyui::get_local_art_engine_status(&settings.comfyui_url).await;
                 if art_st.installed && !art_st.installed_models.is_empty() {
-                    comfyui::generate_image_via_comfyui(
-                        &app,
+                    comfyui::generate_image_via_comfyui_with_face_ref(
+                        Some(&app),
                         &settings,
                         &book,
                         message_id.as_deref(),
                         &comfyui_prompt,
                         &images_dir,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        face_lock_ref.as_ref(),
                     )
                     .await?
                 } else {
@@ -1676,6 +1428,41 @@ fn delete_character(state: State<'_, AppState>, character_id: String) -> Result<
 }
 
 #[tauri::command]
+fn adjust_character_affinity(
+    state: State<'_, AppState>,
+    character_id: String,
+    delta: i64,
+    relationship_note: Option<String>,
+) -> Result<CharacterProfile, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.adjust_character_affinity(&character_id, delta, relationship_note.as_deref())
+}
+
+#[tauri::command]
+fn list_lorebook_entries(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<LorebookEntry>, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.list_lorebook_entries(&book_id)
+}
+
+#[tauri::command]
+fn upsert_lorebook_entry(
+    state: State<'_, AppState>,
+    input: UpsertLorebookEntryInput,
+) -> Result<LorebookEntry, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.upsert_lorebook_entry(input)
+}
+
+#[tauri::command]
+fn delete_lorebook_entry(state: State<'_, AppState>, entry_id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_lorebook_entry(&entry_id)
+}
+
+#[tauri::command]
 async fn generate_character_design(
     state: State<'_, AppState>,
     book_id: String,
@@ -1716,6 +1503,7 @@ async fn generate_character_design(
         seed: Some(character.seed),
         lock_design: Some(character.lock_design),
         is_protagonist: Some(character.is_protagonist),
+        ..Default::default()
     })
 }
 
@@ -1899,12 +1687,18 @@ async fn generate_studio_image(
     if input.provider.trim() == "comfyui" && [width, height].iter().any(|size| !(512..=1536).contains(size) || size % 8 != 0) {
         return Err("가로와 세로는 512~1536 사이의 8의 배수로 입력해 주세요.".to_string());
     }
-    let neg = input
+    let safe_mode = input.safe_mode.unwrap_or(false);
+    let mut neg = input
         .negative_prompt
         .as_deref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| settings.comfyui_negative_prompt.clone());
+    if safe_mode && !neg.to_lowercase().contains("nsfw") {
+        neg = format!(
+            "{neg}, nsfw, nude, naked, explicit, erotic, topless, cleavage, underwear, lingerie, sexually suggestive"
+        );
+    }
 
     settings.comfyui_width = width;
     settings.comfyui_height = height;
@@ -1949,8 +1743,12 @@ async fn generate_studio_image(
         art_style: String::new(),
         narrator_tone: String::new(),
         auto_image: false,
-        is_adult: true,
-        adult_intensity: "explicit".to_string(),
+        is_adult: !safe_mode,
+        adult_intensity: if safe_mode {
+            "sensual".to_string()
+        } else {
+            "explicit".to_string()
+        },
         player_gender: String::new(),
         player_name: String::new(),
         player_persona: String::new(),
@@ -1976,13 +1774,25 @@ async fn generate_studio_image(
         updated_at: String::new(),
     };
 
+    let effective_studio_prompt = if safe_mode
+        && provider == "comfyui"
+        && llm::detect_model_prompt_family(&model_name) == "krea2_natural"
+        && !prompt_trimmed.to_lowercase().contains("safe for work")
+    {
+        format!(
+            "{prompt_trimmed}, wholesome safe for work scene, fully clothed, appropriate attire"
+        )
+    } else {
+        prompt_trimmed.clone()
+    };
+
     let (image_id, saved_path) = if provider == "comfyui" {
         comfyui::generate_image_via_comfyui_with_options(
             Some(&app),
             &settings,
             &virtual_book,
             Some("studio"),
-            &prompt_trimmed,
+            &effective_studio_prompt,
             &studio_dir,
             None,
             None,
@@ -1997,7 +1807,7 @@ async fn generate_studio_image(
             &settings,
             &virtual_book,
             Some("studio"),
-            &prompt_trimmed,
+            &effective_studio_prompt,
             &studio_dir,
         )
         .await?
@@ -2014,6 +1824,68 @@ async fn generate_studio_image(
         width,
         height,
     )
+}
+
+#[tauri::command]
+async fn enhance_studio_prompt(
+    state: State<'_, AppState>,
+    prompt: String,
+    model_name: Option<String>,
+    safe_mode: Option<bool>,
+) -> Result<EnhancedStudioPrompt, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err("변환할 그림 설명을 먼저 입력해 주세요.".to_string());
+    }
+    let (settings, data_dir) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        (db.get_settings()?, db.data_dir.clone())
+    };
+    let target_model = model_name
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&settings.comfyui_checkpoint);
+    let safe = safe_mode.unwrap_or(true);
+
+    let use_openai = settings.image_prompt_provider == "openai_compat"
+        || (settings.image_prompt_provider == "same" && settings.chat_provider == "openai_compat");
+
+    if use_openai {
+        let base_override = if settings.image_prompt_provider == "same" {
+            Some(settings.llm_base_url.as_str())
+        } else {
+            None
+        };
+        let model_override = if settings.image_prompt_provider == "same" {
+            Some(settings.llm_model.as_str())
+        } else {
+            None
+        };
+        if let Ok(res) = llm::enhance_studio_prompt_via_llm(
+            &settings,
+            trimmed,
+            target_model,
+            safe,
+            base_override,
+            model_override,
+        )
+        .await
+        {
+            return Ok(res);
+        }
+    }
+
+    let (emb, _device) = embedded_session(&data_dir, &settings, false).await?;
+    llm::enhance_studio_prompt_via_llm(
+        &settings,
+        trimmed,
+        target_model,
+        safe,
+        Some(&emb.llm_base_url),
+        Some(&emb.llm_model),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2192,6 +2064,165 @@ fn export_studio_images(
     let res = export::export_images_bundle(&selected, "Studio", &format, &data_dir)?;
     let _ = export::open_path_in_explorer(&res.path);
     Ok(res)
+}
+
+#[tauri::command]
+async fn edit_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: EditImageInput,
+) -> Result<EditImageResult, String> {
+    let mode = match input.mode.trim().to_lowercase().as_str() {
+        "inpaint" => "inpaint",
+        "upscale" => "upscale",
+        _ => "img2img",
+    };
+    let denoise = input.denoise.unwrap_or(match mode {
+        "inpaint" => 0.68,
+        "upscale" => 0.30,
+        _ => 0.55,
+    });
+    let scale_factor = input.scale_factor.unwrap_or(2.0);
+    let settings = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?
+    };
+
+    if input.source_type == "studio" {
+        let (src, studio_dir) = {
+            let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            (db.get_studio_image(&input.source_id)?, db.studio_images_dir()?)
+        };
+        let prompt = if input.prompt.trim().is_empty() {
+            src.prompt.clone()
+        } else {
+            input.prompt.trim().to_string()
+        };
+        let neg = input
+            .negative_prompt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&src.negative_prompt)
+            .to_string();
+        let pref_ckpt = input
+            .model_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if !src.model_name.trim().is_empty() {
+                    Some(src.model_name.as_str())
+                } else {
+                    None
+                }
+            });
+
+        let (image_id, saved_path, w, h, used_ckpt) = comfyui_ext::edit_image_via_comfyui(
+            &app,
+            &settings,
+            "studio",
+            std::path::Path::new(&src.file_path),
+            &studio_dir,
+            mode,
+            &prompt,
+            &neg,
+            denoise,
+            input.mask_data_url.as_deref(),
+            scale_factor,
+            pref_ckpt,
+        )
+        .await?;
+
+        let label_prefix = match mode {
+            "inpaint" => "[부분 수정] ",
+            "upscale" => "[업스케일] ",
+            _ => "[Img2Img] ",
+        };
+        let saved_prompt = if prompt.starts_with('[') {
+            prompt
+        } else {
+            format!("{label_prefix}{prompt}")
+        };
+
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let created = db.insert_studio_image(
+            &image_id,
+            &saved_path.to_string_lossy(),
+            &saved_prompt,
+            &neg,
+            "comfyui",
+            &used_ckpt,
+            w,
+            h,
+        )?;
+        Ok(EditImageResult {
+            source_type: "studio".to_string(),
+            library_image: None,
+            studio_image: Some(created),
+        })
+    } else {
+        let (src, book, book_dir) = {
+            let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let img = db.get_image(&input.source_id)?;
+            let b = db.get_book(&img.book_id)?;
+            let dir = db.book_images_dir(&b.id)?;
+            (img, b, dir)
+        };
+        let prompt = if input.prompt.trim().is_empty() {
+            src.prompt.clone()
+        } else {
+            input.prompt.trim().to_string()
+        };
+        let neg = input
+            .negative_prompt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&settings.comfyui_negative_prompt)
+            .to_string();
+        let pref_ckpt = input
+            .model_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(book.image_model.as_deref());
+
+        let (image_id, saved_path, _w, _h, _used_ckpt) = comfyui_ext::edit_image_via_comfyui(
+            &app,
+            &settings,
+            &book.id,
+            std::path::Path::new(&src.file_path),
+            &book_dir,
+            mode,
+            &prompt,
+            &neg,
+            denoise,
+            input.mask_data_url.as_deref(),
+            scale_factor,
+            pref_ckpt,
+        )
+        .await?;
+
+        let suffix = match mode {
+            "inpaint" => " · 부분 수정",
+            "upscale" => " · 고화질 업스케일",
+            _ => " · Img2Img",
+        };
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let created = db.insert_image(
+            &image_id,
+            &book.id,
+            src.message_id.as_deref(),
+            &saved_path.to_string_lossy(),
+            &format!("{}{suffix}", src.caption),
+            &format!("{}{suffix}", src.scene_title),
+            &prompt,
+            &src.art_style,
+            src.turn_index,
+        )?;
+        Ok(EditImageResult {
+            source_type: "library".to_string(),
+            library_image: Some(created),
+            studio_image: None,
+        })
+    }
 }
 
 #[tauri::command]
@@ -2514,6 +2545,61 @@ async fn get_image_thumbnails(
 }
 
 #[tauri::command]
+async fn get_face_lock_status(state: State<'_, AppState>) -> Result<FaceLockStatus, String> {
+    let url = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?.comfyui_url
+    };
+    Ok(comfyui_ext::get_face_lock_status(&url).await)
+}
+
+#[tauri::command]
+async fn install_face_lock_pack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FaceLockStatus, String> {
+    let url = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?.comfyui_url
+    };
+    comfyui_ext::install_face_lock_pack(&app, &url).await
+}
+
+#[tauri::command]
+fn create_full_backup(
+    state: State<'_, AppState>,
+    destination: Option<String>,
+) -> Result<BackupResult, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let dest = destination.as_deref().unwrap_or("downloads");
+    backup::create_full_backup(&db, dest, None)
+}
+
+#[tauri::command]
+fn list_backups(state: State<'_, AppState>) -> Result<Vec<BackupEntry>, String> {
+    let data_dir = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.data_dir.clone()
+    };
+    Ok(backup::list_backups(&data_dir))
+}
+
+#[tauri::command]
+async fn pick_backup_zip() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(backup::pick_backup_zip_dialog)
+        .await
+        .map_err(|_| "파일 선택 작업이 중단되었어요.".to_string())?
+}
+
+#[tauri::command]
+fn restore_full_backup(
+    state: State<'_, AppState>,
+    zip_path: String,
+) -> Result<RestoreResult, String> {
+    backup::restore_full_backup(&state.db, std::path::Path::new(zip_path.trim()))
+}
+
+#[tauri::command]
 fn open_in_explorer(path: String) -> Result<(), String> {
     export::open_path_in_explorer(&path)
 }
@@ -2594,10 +2680,15 @@ pub fn run() {
             list_characters,
             upsert_character,
             delete_character,
+            adjust_character_affinity,
+            list_lorebook_entries,
+            upsert_lorebook_entry,
+            delete_lorebook_entry,
             generate_character_design,
             generate_character_avatar,
             list_studio_images,
             generate_studio_image,
+            enhance_studio_prompt,
             toggle_studio_image_favorite,
             send_studio_image_to_book,
             get_engine_diagnostics,
@@ -2605,6 +2696,7 @@ pub fn run() {
             delete_studio_images,
             delete_all_studio_images,
             export_studio_images,
+            edit_image,
             animate_image,
             list_works,
             transform_book_to_work,
@@ -2612,6 +2704,12 @@ pub fn run() {
             delete_work,
             export_work,
             get_image_thumbnails,
+            get_face_lock_status,
+            install_face_lock_pack,
+            create_full_backup,
+            list_backups,
+            pick_backup_zip,
+            restore_full_backup,
             open_in_explorer,
         ])
         .build(tauri::generate_context!())
@@ -2865,6 +2963,7 @@ mod tests {
                 seed: Some(chars[1].seed),
                 lock_design: Some(true),
                 is_protagonist: Some(false),
+                ..Default::default()
             })
             .expect("update design");
 
@@ -2895,6 +2994,7 @@ mod tests {
                 seed: Some(chars[1].seed),
                 lock_design: Some(true),
                 is_protagonist: Some(false),
+                ..Default::default()
             })
             .expect("rename char");
         let synced_book = db.get_book(&book.id).expect("synced book");

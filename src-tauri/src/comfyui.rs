@@ -31,7 +31,7 @@ fn comfy_probe_client() -> &'static reqwest::Client {
     })
 }
 
-fn comfy_api_client() -> &'static reqwest::Client {
+pub(crate) fn comfy_api_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -53,7 +53,7 @@ async fn check_comfyui_queue(client: &reqwest::Client, base: &str) -> Result<boo
     Ok(queue["queue_running"].is_array() && queue["queue_pending"].is_array())
 }
 
-async fn probe_comfyui_alive(url: &str) -> Option<String> {
+pub(crate) async fn probe_comfyui_alive(url: &str) -> Option<String> {
     let base = normalize_base_url(url);
     let client = comfy_probe_client();
     if matches!(check_comfyui_queue(client, &base).await, Ok(true)) {
@@ -683,7 +683,7 @@ async fn download_engine_archive(
     Ok(())
 }
 
-async fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+pub(crate) async fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|_| "압축 해제 폴더를 만들지 못했어요.".to_string())?;
     let mut tar_cmd = Command::new("tar");
     tar_cmd
@@ -1226,7 +1226,7 @@ fn normalize_base_url(url: &str) -> String {
     }
 }
 
-async fn fetch_checkpoints(client: &reqwest::Client, base_url: &str) -> Vec<String> {
+pub(crate) async fn fetch_checkpoints(client: &reqwest::Client, base_url: &str) -> Vec<String> {
     let url = format!("{base_url}/object_info/CheckpointLoaderSimple");
     let Ok(resp) = client.get(&url).send().await else {
         return Vec::new();
@@ -1426,6 +1426,7 @@ fn add_sdxl_refiner(workflow: &mut Value, checkpoint: &str, switch_at: f64) {
     workflow["8"]["inputs"]["samples"] = json!(["14", 0]);
 }
 
+#[allow(dead_code)]
 pub async fn generate_image_via_comfyui(
     app: &AppHandle,
     settings: &AppSettings,
@@ -1434,13 +1435,14 @@ pub async fn generate_image_via_comfyui(
     scene_prompt: &str,
     dest_images_dir: &Path,
 ) -> Result<(String, PathBuf), String> {
-    generate_image_via_comfyui_with_options(
+    generate_image_via_comfyui_with_face_ref(
         Some(app),
         settings,
         book,
         message_id,
         scene_prompt,
         dest_images_dir,
+        None,
         None,
         None,
         None,
@@ -1462,6 +1464,37 @@ pub async fn generate_image_via_comfyui_with_options(
     progress_detail: Option<&str>,
     repair: Option<(&Path, &DetailRepair)>,
     studio_sampling: Option<&StudioSampling>,
+) -> Result<(String, PathBuf), String> {
+    generate_image_via_comfyui_with_face_ref(
+        app,
+        settings,
+        book,
+        message_id,
+        scene_prompt,
+        dest_images_dir,
+        seed_override,
+        size_override,
+        progress_detail,
+        repair,
+        studio_sampling,
+        None,
+    )
+    .await
+}
+
+pub async fn generate_image_via_comfyui_with_face_ref(
+    app: Option<&AppHandle>,
+    settings: &AppSettings,
+    book: &Book,
+    message_id: Option<&str>,
+    scene_prompt: &str,
+    dest_images_dir: &Path,
+    seed_override: Option<u64>,
+    size_override: Option<(i64, i64)>,
+    progress_detail: Option<&str>,
+    repair: Option<(&Path, &DetailRepair)>,
+    studio_sampling: Option<&StudioSampling>,
+    face_ref: Option<&crate::comfyui_ext::FaceLockRef>,
 ) -> Result<(String, PathBuf), String> {
     let sampling = studio_sampling.cloned().unwrap_or_default();
     let studio_seed = sampling.seed.as_deref().filter(|seed| !seed.is_empty())
@@ -1783,11 +1816,35 @@ pub async fn generate_image_via_comfyui_with_options(
         add_sdxl_refiner(&mut workflow, refiner, refiner_switch);
     }
     let mut _uploaded_input_guard: Option<ComfyInputCleanupGuard> = None;
+    let mut _face_ref_guard: Option<ComfyInputCleanupGuard> = None;
     if let Some((source, region)) = repair {
         let (w,h) = image::image_dimensions(source).map_err(|_|"원본 해상도를 읽지 못했어요.")?;
         let uploaded = upload_image_to_comfyui(client, &base, source).await?;
         apply_repair(&mut workflow, region, &uploaded, w, h)?;
         _uploaded_input_guard = Some(ComfyInputCleanupGuard::new(uploaded));
+    } else if !is_diffusion_model {
+        if let Some(fref) = face_ref {
+            if fref.image_path.is_file() {
+                if let Some(mode) = crate::comfyui_ext::detect_live_face_lock_mode(client, &base).await {
+                    if let Ok(uploaded) = upload_image_to_comfyui(client, &base, &fref.image_path).await {
+                        if crate::comfyui_ext::apply_face_lock_to_workflow(
+                            &mut workflow,
+                            &uploaded,
+                            mode,
+                            fref.strength,
+                        )
+                        .is_ok()
+                        {
+                            crate::local_llm::push_engine_log(
+                                "ComfyUI",
+                                format!("얼굴 고정 적용 ({mode}, 강도 {:.2})", fref.strength),
+                            );
+                            _face_ref_guard = Some(ComfyInputCleanupGuard::new(uploaded));
+                        }
+                    }
+                }
+            }
+        }
     }
     let client_id = Uuid::new_v4().to_string();
     let queue_resp = client
@@ -2125,12 +2182,12 @@ fn cleanup_comfyui_temp_file_in_roots(
     removed
 }
 
-fn cleanup_comfyui_temp_file(folder_type: &str, subfolder: &str, filename: &str) {
+pub(crate) fn cleanup_comfyui_temp_file(folder_type: &str, subfolder: &str, filename: &str) {
     let roots = comfyui_candidate_roots();
     let _ = cleanup_comfyui_temp_file_in_roots(&roots, folder_type, subfolder, filename);
 }
 
-async fn delete_comfyui_history_entry(client: &reqwest::Client, base: &str, prompt_id: &str) {
+pub(crate) async fn delete_comfyui_history_entry(client: &reqwest::Client, base: &str, prompt_id: &str) {
     let _ = client
         .post(format!("{base}/history"))
         .json(&json!({ "delete": [prompt_id] }))
@@ -2140,12 +2197,12 @@ async fn delete_comfyui_history_entry(client: &reqwest::Client, base: &str, prom
 
 /// RAII guard that removes a temporary image uploaded into ComfyUI's `input/` folder
 /// when the workflow finishes (whether it succeeded or failed).
-struct ComfyInputCleanupGuard {
+pub(crate) struct ComfyInputCleanupGuard {
     filename: String,
 }
 
 impl ComfyInputCleanupGuard {
-    fn new(filename: String) -> Self {
+    pub(crate) fn new(filename: String) -> Self {
         Self { filename }
     }
 }
@@ -2158,7 +2215,7 @@ impl Drop for ComfyInputCleanupGuard {
     }
 }
 
-async fn upload_image_to_comfyui(
+pub(crate) async fn upload_image_to_comfyui(
     client: &reqwest::Client,
     base: &str,
     src_path: &Path,

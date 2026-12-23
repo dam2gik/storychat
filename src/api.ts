@@ -5,26 +5,34 @@ import type {
   AnimateImageInput,
   AnimateImageResult,
   AppSettings,
+  BackupEntry,
+  BackupResult,
   Book,
   CharacterProfile,
   ChatStreamPayload,
   ChatTurnResult,
   ComfyUiStatus,
   CreateBookInput,
+  EditImageInput,
+  EditImageResult,
   EmbeddedPromptEngineStatus,
   EngineDiagnostics,
   EngineInstallProgressPayload,
+  EnhancedStudioPrompt,
   ExportImagesResult,
   ExportResult,
+  FaceLockStatus,
   GenerateStudioImageInput,
   HardwareProfile,
   ImageProgressPayload,
   LibraryImage,
   LlmStatus,
   LocalArtEngineStatus,
+  LorebookEntry,
   Message,
   MessageChoicesUpdatedPayload,
   ModelDownloadProgressPayload,
+  RestoreResult,
   SaveSettingsInput,
   StoryIdea,
   StudioImage,
@@ -33,6 +41,7 @@ import type {
   UpdateInfo,
   UpdateProgressPayload,
   UpsertCharacterInput,
+  UpsertLorebookEntryInput,
   Work,
   WorkStreamPayload,
 } from "./types";
@@ -170,6 +179,22 @@ export const api = {
     invoke<CharacterProfile>("upsert_character", { input }),
   deleteCharacter: (characterId: string) =>
     invoke<void>("delete_character", { characterId }),
+  adjustCharacterAffinity: (
+    characterId: string,
+    delta: number,
+    relationshipNote?: string | null
+  ) =>
+    invoke<CharacterProfile>("adjust_character_affinity", {
+      characterId,
+      delta,
+      relationshipNote: relationshipNote ?? null,
+    }),
+  listLorebookEntries: (bookId: string) =>
+    invoke<LorebookEntry[]>("list_lorebook_entries", { bookId }),
+  upsertLorebookEntry: (input: UpsertLorebookEntryInput) =>
+    invoke<LorebookEntry>("upsert_lorebook_entry", { input }),
+  deleteLorebookEntry: (entryId: string) =>
+    invoke<void>("delete_lorebook_entry", { entryId }),
   generateCharacterDesign: (bookId: string, characterId: string) =>
     invoke<CharacterProfile>("generate_character_design", { bookId, characterId }),
   generateCharacterAvatar: (
@@ -186,6 +211,12 @@ export const api = {
   listStudioImages: () => invoke<StudioImage[]>("list_studio_images"),
   generateStudioImage: (input: GenerateStudioImageInput) =>
     invoke<StudioImage>("generate_studio_image", { input }),
+  enhanceStudioPrompt: (prompt: string, modelName?: string, safeMode = true) =>
+    invoke<EnhancedStudioPrompt>("enhance_studio_prompt", {
+      prompt,
+      modelName: modelName || null,
+      safeMode,
+    }),
   toggleStudioImageFavorite: (imageId: string) =>
     invoke<boolean>("toggle_studio_image_favorite", { imageId }),
   sendStudioImageToBook: (
@@ -208,6 +239,8 @@ export const api = {
     invoke<number>("delete_all_studio_images"),
   exportStudioImages: (imageIds: string[], format: "folder" | "zip") =>
     invoke<ExportImagesResult>("export_studio_images", { imageIds, format }),
+  editImage: (input: EditImageInput) =>
+    invoke<EditImageResult>("edit_image", { input }),
   animateImage: (input: AnimateImageInput) =>
     invoke<AnimateImageResult>("animate_image", { input }),
 
@@ -225,6 +258,14 @@ export const api = {
     invoke<ExportResult>("export_work", { bookId, workId, exportFormat }),
   getImageThumbnails: (paths: string[]) =>
     invoke<Record<string, string>>("get_image_thumbnails", { paths }),
+  getFaceLockStatus: () => invoke<FaceLockStatus>("get_face_lock_status"),
+  installFaceLockPack: () => invoke<FaceLockStatus>("install_face_lock_pack"),
+  createFullBackup: (destination: "downloads" | "backups" = "downloads") =>
+    invoke<BackupResult>("create_full_backup", { destination }),
+  listBackups: () => invoke<BackupEntry[]>("list_backups"),
+  pickBackupZip: () => invoke<string | null>("pick_backup_zip"),
+  restoreFullBackup: (zipPath: string) =>
+    invoke<RestoreResult>("restore_full_backup", { zipPath }),
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
 
   onChatStream: (cb: (payload: ChatStreamPayload) => void): Promise<UnlistenFn> =>

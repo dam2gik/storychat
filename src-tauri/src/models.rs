@@ -182,6 +182,9 @@ fn default_negative_prompt() -> String {
 fn default_auto() -> String {
     "auto".to_string()
 }
+fn default_face_lock_strength() -> f64 {
+    0.65
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,6 +270,10 @@ pub struct AppSettings {
     pub use_image_background: bool,
     #[serde(default = "default_auto")]
     pub performance_preset: String,
+    #[serde(default = "default_true")]
+    pub face_lock_enabled: bool,
+    #[serde(default = "default_face_lock_strength")]
+    pub face_lock_strength: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -306,6 +313,8 @@ pub struct SaveSettingsInput {
     pub blur_media: Option<bool>,
     pub use_image_background: Option<bool>,
     pub performance_preset: Option<String>,
+    pub face_lock_enabled: Option<bool>,
+    pub face_lock_strength: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,6 +536,15 @@ pub struct GenerateStudioImageInput {
     pub steps: Option<i64>,
     pub cfg: Option<f64>,
     pub sampling: Option<StudioSampling>,
+    pub safe_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedStudioPrompt {
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub style_family: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -537,6 +555,10 @@ pub struct StudioSampling {
     pub scheduler: Option<String>,
     pub refiner: Option<String>,
     pub refiner_switch: Option<f64>,
+}
+
+fn default_voice_pitch() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -552,11 +574,19 @@ pub struct CharacterProfile {
     pub lock_design: bool,
     pub is_protagonist: bool,
     pub avatar_image_path: Option<String>,
+    #[serde(default)]
+    pub voice_name: String,
+    #[serde(default = "default_voice_pitch")]
+    pub voice_pitch: f64,
+    #[serde(default)]
+    pub affinity: i64,
+    #[serde(default)]
+    pub relationship_note: String,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertCharacterInput {
     pub id: Option<String>,
@@ -568,6 +598,38 @@ pub struct UpsertCharacterInput {
     pub seed: Option<i64>,
     pub lock_design: Option<bool>,
     pub is_protagonist: Option<bool>,
+    pub voice_name: Option<String>,
+    pub voice_pitch: Option<f64>,
+    pub affinity: Option<i64>,
+    pub relationship_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LorebookEntry {
+    pub id: String,
+    pub book_id: String,
+    pub title: String,
+    pub keywords: String,
+    pub content: String,
+    pub always_active: bool,
+    pub enabled: bool,
+    pub priority: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertLorebookEntryInput {
+    pub id: Option<String>,
+    pub book_id: String,
+    pub title: String,
+    pub keywords: Option<String>,
+    pub content: String,
+    pub always_active: Option<bool>,
+    pub enabled: Option<bool>,
+    pub priority: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -609,4 +671,68 @@ pub struct EngineDiagnostics {
     pub llm_model_count: usize,
     pub agy_available: bool,
     pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupResult {
+    pub path: String,
+    pub size_bytes: u64,
+    pub book_count: usize,
+    pub message_count: usize,
+    pub image_count: usize,
+    pub studio_image_count: usize,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntry {
+    pub file_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub safety_backup_path: String,
+    pub book_count: usize,
+    pub message_count: usize,
+    pub image_count: usize,
+    pub studio_image_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceLockStatus {
+    pub available: bool,
+    pub mode: String,
+    pub node_installed: bool,
+    pub ipadapter_model: String,
+    pub clip_vision_model: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditImageInput {
+    pub source_type: String,
+    pub source_id: String,
+    pub mode: String,
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub denoise: Option<f64>,
+    pub mask_data_url: Option<String>,
+    pub scale_factor: Option<f64>,
+    pub model_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditImageResult {
+    pub source_type: String,
+    pub library_image: Option<LibraryImage>,
+    pub studio_image: Option<StudioImage>,
 }

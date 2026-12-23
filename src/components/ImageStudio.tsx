@@ -13,9 +13,12 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  Paintbrush,
   Palette,
   RefreshCw,
   Search,
+  ShieldCheck,
+  ShieldOff,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -68,6 +71,7 @@ interface ImageStudioProps {
   blurMedia: boolean;
   onToggleBlurMedia: (next: boolean) => void;
   onGenerate: (input: GenerateStudioImageInput) => Promise<void>;
+  onEditImage: (img: StudioImage) => void;
   onAnimateImage: (img: StudioImage) => void;
   onToggleFavorite: (imageId: string) => Promise<void>;
   onSendToBook: (
@@ -127,6 +131,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   blurMedia,
   onToggleBlurMedia,
   onGenerate,
+  onEditImage,
   onAnimateImage,
   onToggleFavorite,
   onSendToBook,
@@ -155,9 +160,52 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [refiners, setRefiners] = useState<string[]>([]);
   const [refiner, setRefiner] = useState("");
   const [refinerSwitch, setRefinerSwitch] = useState(80);
-  const isKrea = /krea[ _-]*2/i.test(modelName);
+  const [safeMode, setSafeMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("storychat_studio_safe_mode");
+      return saved === null ? true : saved === "1";
+    } catch {
+      return true;
+    }
+  });
+  const [enhancingPrompt, setEnhancingPrompt] = useState(false);
+  const [enhanceNotice, setEnhanceNotice] = useState<string | null>(null);
+  const isKrea = /krea[ _-]*2|gonzalomo/i.test(modelName);
+  const isNsfwBiasedModel = /gonzalomo|nsfw/i.test(modelName);
   const availableRefiners = refiners.filter((file) => file !== modelName);
   const activeRefiner = !isKrea && availableRefiners.includes(refiner) ? refiner : "";
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("storychat_studio_safe_mode", safeMode ? "1" : "0");
+    } catch {}
+  }, [safeMode]);
+
+  const handleEnhancePrompt = async () => {
+    if (!prompt.trim() || enhancingPrompt) return;
+    setEnhancingPrompt(true);
+    setEnhanceNotice(null);
+    try {
+      const res = await api.enhanceStudioPrompt(prompt.trim(), modelName, safeMode);
+      setPrompt(res.prompt);
+      if (safeMode && !isKrea) {
+        setNegativePrompt(res.negativePrompt);
+      }
+      const familyLabel =
+        res.styleFamily === "krea2_natural"
+          ? "Krea 2 자연어 문장"
+          : res.styleFamily === "anime_tags"
+          ? "애니/Illustrious 태그"
+          : "SDXL 실사 묘사";
+      setEnhanceNotice(`${familyLabel} 형식으로 자동 변환했어요.`);
+    } catch (e) {
+      setEnhanceNotice(
+        typeof e === "string" ? e : "프롬프트 자동 변환에 실패했어요."
+      );
+    } finally {
+      setEnhancingPrompt(false);
+    }
+  };
 
   const [preview, setPreview] = useState<StudioImage | null>(null);
   const [selectMode, setSelectMode] = useState(false);
@@ -371,6 +419,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       height,
       steps,
       cfg,
+      safeMode,
       sampling: provider === "comfyui" ? {
         seed: seed.trim() || undefined,
         sampler: sampler || undefined,
@@ -471,20 +520,69 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
 
           {/* Prompt Textarea */}
           <div>
-            <div className="flex items-center justify-between mb-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
               <label className="text-[12px] font-medium text-zinc-300">
                 그림 설명
               </label>
-              <span className="text-[10px] text-zinc-500">Ctrl+Enter로 바로 생성</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setSafeMode((v) => !v)}
+                  title={
+                    safeMode
+                      ? "안전 모드 켜짐: 19금/노출 방지 태그를 자동으로 적용해요"
+                      : "자유 모드: 19금 방지 필터를 끄고 입력 그대로 생성해요"
+                  }
+                  className={cn(
+                    "inline-flex items-center gap-1 h-6 px-2 rounded-md border text-[10.5px] font-medium transition cursor-pointer",
+                    safeMode
+                      ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-200"
+                      : "bg-rose-500/15 border-rose-400/35 text-rose-200"
+                  )}
+                >
+                  {safeMode ? (
+                    <ShieldCheck className="w-3 h-3" />
+                  ) : (
+                    <ShieldOff className="w-3 h-3" />
+                  )}
+                  <span>{safeMode ? "안전 모드" : "19+ 자유"}</span>
+                </button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="amber"
+                  disabled={!prompt.trim() || enhancingPrompt || isGenerating}
+                  onClick={() => void handleEnhancePrompt()}
+                  title="한국어나 짧은 키워드를 선택된 모델에 맞는 최적 영어 프롬프트로 자동 변환해요"
+                  className="h-6 px-2 text-[10.5px]"
+                >
+                  {enhancingPrompt ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  <span>{enhancingPrompt ? "변환 중..." : "자동 변환"}</span>
+                </Button>
+              </div>
             </div>
             <Textarea
               rows={5}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="예: 1girl, silver long hair, crimson evening dress, moonlit gothic balcony, candlelight, intense gaze..."
+              placeholder="한국어로 편하게 적고 '자동 변환'을 누르거나 영어로 직접 입력하세요. 예: 햇살 아래 풀밭에 앉아 있는 귀여운 토끼 실사 사진"
               className="bg-[#18181D] rounded-xl"
             />
+            {enhanceNotice && (
+              <div className="mt-1.5 text-[10.5px] text-amber-200/90 px-2 py-1 rounded-md bg-amber-500/10 border border-amber-400/20">
+                {enhanceNotice}
+              </div>
+            )}
+            {safeMode && isNsfwBiasedModel && (
+              <div className="mt-1.5 text-[10.5px] text-amber-200/90 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/25 leading-relaxed">
+                현재 선택된 모델({activeModelLabel})은 성인 화보 비중이 높아요. 일반 이미지를 원하면 <b>자동 변환</b>으로 문장을 늘리거나 <b>krea2_turbo / RealVisXL</b> 모델을 선택해 보세요.
+              </div>
+            )}
             {/* Quick Style Tags */}
             <div className="flex flex-wrap gap-1 mt-2">
               {QUICK_TAG_CHIPS.map((c) => (
@@ -1052,6 +1150,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                             variant="ghost"
                             onClick={(e) => {
                               e.stopPropagation();
+                              onEditImage(img);
+                            }}
+                            title="Img2Img · 브러시 부분 수정 · 2배 업스케일"
+                            className="text-violet-300 hover:text-violet-200"
+                          >
+                            <Paintbrush className="w-3.5 h-3.5" />
+                          </Button>
+                        )}
+                        {!isAnimatedImagePath(img.filePath) && (
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
                               onAnimateImage(img);
                             }}
                             title="움직이는 이미지로 만들기"
@@ -1115,6 +1227,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
 
             <DialogFooter className="justify-between">
               <div className="flex flex-wrap items-center gap-1.5">
+                {!isAnimatedImagePath(preview.filePath) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      const target = preview;
+                      setPreview(null);
+                      onEditImage(target);
+                    }}
+                  >
+                    <Paintbrush className="w-3.5 h-3.5 text-violet-300" />
+                    <span>편집 · 업스케일</span>
+                  </Button>
+                )}
                 {!isAnimatedImagePath(preview.filePath) && (
                   <Button
                     size="sm"

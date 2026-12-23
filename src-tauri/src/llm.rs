@@ -1644,6 +1644,156 @@ pub async fn generate_scene_image_prompt(
     Ok(cleaned)
 }
 
+pub fn detect_model_prompt_family(model_name: &str) -> &'static str {
+    let lower = model_name.to_lowercase();
+    if lower.contains("krea")
+        || lower.contains("gonzalomo")
+        || lower.contains("flux")
+        || lower.contains("qwen")
+    {
+        "krea2_natural"
+    } else if lower.contains("illustrious")
+        || lower.contains("hassaku")
+        || lower.contains("wai")
+        || lower.contains("noob")
+        || lower.contains("animagine")
+        || lower.contains("kohaku")
+        || lower.contains("bluepencil")
+        || lower.contains("pony")
+    {
+        "anime_tags"
+    } else {
+        "sdxl_photo"
+    }
+}
+
+pub async fn enhance_studio_prompt_via_llm(
+    settings: &AppSettings,
+    raw_prompt: &str,
+    model_name: &str,
+    safe_mode: bool,
+    base_url_override: Option<&str>,
+    model_override: Option<&str>,
+) -> Result<crate::models::EnhancedStudioPrompt, String> {
+    let family = detect_model_prompt_family(model_name);
+    let base = normalize_base_url(base_url_override.unwrap_or(&settings.image_prompt_base_url));
+    let api_key = if base_url_override.is_some() {
+        ""
+    } else {
+        settings.image_prompt_api_key.trim()
+    };
+
+    let llm_model = if let Some(m) = model_override.filter(|s| !s.trim().is_empty()) {
+        m.trim().to_string()
+    } else if !settings.image_prompt_model.trim().is_empty() {
+        settings.image_prompt_model.trim().to_string()
+    } else {
+        let st = check_llm_status(&base, api_key).await;
+        st.models
+            .into_iter()
+            .find(|m| !m.to_lowercase().contains("embed"))
+            .ok_or_else(|| "프롬프트 변환용 모델을 찾지 못했어요.".to_string())?
+    };
+
+    let format_rule = match family {
+        "krea2_natural" => "Write ONE vivid, detailed natural-language English photograph/scene description (45-80 words) specifying the exact subject, appearance/attire, pose, setting, background details, lighting, and camera mood. Do NOT output sparse Danbooru tags or 2-word keywords.",
+        "anime_tags" => "Write crisp Danbooru-style comma-separated English illustration tags (25-55 words): subject count (e.g. 1girl / 1boy / solo when appropriate), character appearance, outfit, pose, expression, background, lighting, and clean anime composition tags.",
+        _ => "Write a vivid comma-separated English SDXL photographic/illustrative prompt (35-65 words): subject details, attire, expression, environment, natural lighting, lens/camera depth, and sharp focus.",
+    };
+
+    let safety_rule = if safe_mode {
+        "STRICT SFW REQUIREMENT: The output MUST be completely safe-for-work, wholesome, and fully clothed. NEVER include nudity, erotic, lingerie, suggestive, or adult elements. If the input is a cute animal or character (like rabbit/usagi/Chiikawa), depict them innocently as intended."
+    } else {
+        "Faithfully translate and enrich the user's exact intent without censoring or softening."
+    };
+
+    let system_prompt = format!(
+        "You are an expert prompt engineer for local AI image generation. Translate Korean or short rough keywords into an optimized English prompt tailored to the target model.\n{format_rule}\n{safety_rule}\nOutput ONLY the raw English prompt on a single line with NO markdown, NO quotes, NO labels, and NO explanations."
+    );
+
+    let mut user_prompt = format!(
+        "Target image model: {model_name}\nUser input:\n{}\n\nWrite ONLY the single-line optimized English prompt:",
+        raw_prompt.trim()
+    );
+    if llm_model.to_lowercase().contains("qwen3") {
+        user_prompt.push_str("\n/no_think");
+    }
+
+    let client = stream_http_client();
+    let mut req = client.post(format!("{base}/chat/completions")).json(&json!({
+        "model": llm_model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "temperature": 0.45,
+        "max_tokens": 200,
+        "stream": false
+    }));
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|_| "프롬프트 자동 변환 모델에 연결하지 못했어요.".to_string())?;
+    if !resp.status().is_success() {
+        return Err("프롬프트 자동 변환 요청에 실패했어요.".to_string());
+    }
+
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|_| "프롬프트 변환 응답을 해석하지 못했어요.".to_string())?;
+    let raw_content = val
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let raw = strip_thinking_tags(raw_content);
+
+    let mut cleaned = raw
+        .trim()
+        .replace("```", "")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    for prefix in [
+        "Prompt:",
+        "prompt:",
+        "Image prompt:",
+        "English prompt:",
+        "Output:",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim().to_string();
+        }
+    }
+    cleaned = cleaned
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim()
+        .to_string();
+
+    if cleaned.len() < 8 {
+        return Err("유효한 영어 프롬프트를 만들지 못했어요. 설명을 조금 더 적어주세요.".to_string());
+    }
+
+    let recommended_neg = if safe_mode {
+        "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality, nsfw, nude, naked, explicit, erotic, topless, cleavage, underwear, lingerie, sexually suggestive".to_string()
+    } else {
+        "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality".to_string()
+    };
+
+    Ok(crate::models::EnhancedStudioPrompt {
+        prompt: cleaned,
+        negative_prompt: recommended_neg,
+        style_family: family.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from "react";
 import {
   Dices,
+  Heart,
   Loader2,
   Lock,
   RefreshCw,
   Sparkles,
   Trash2,
   UserRound,
+  Volume2,
   Wand2,
 } from "lucide-react";
 import { toAssetUrl } from "@/api";
+import { getKoreanVoices, ttsEngine, VOICE_PRESETS } from "@/lib/audioEngine";
 import type { CharacterGender, CharacterProfile, UpsertCharacterInput } from "@/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -60,8 +63,25 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
   const [visualDesign, setVisualDesign] = useState("");
   const [seed, setSeed] = useState<number>(0);
   const [lockDesign, setLockDesign] = useState(true);
+  const [voiceName, setVoiceName] = useState("auto");
+  const [voicePitch, setVoicePitch] = useState(1.0);
+  const [affinity, setAffinity] = useState(0);
+  const [relationshipNote, setRelationshipNote] = useState("");
+  const [systemVoices, setSystemVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [saving, setSaving] = useState(false);
   const [designing, setDesigning] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setSystemVoices(getKoreanVoices());
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      const onChanged = () => setSystemVoices(getKoreanVoices());
+      window.speechSynthesis.addEventListener?.("voiceschanged", onChanged);
+      return () => {
+        window.speechSynthesis.removeEventListener?.("voiceschanged", onChanged);
+      };
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -72,6 +92,10 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
       setVisualDesign(character.visualDesign);
       setSeed(character.seed);
       setLockDesign(character.lockDesign);
+      setVoiceName(character.voiceName || "auto");
+      setVoicePitch(character.voicePitch ?? 1.0);
+      setAffinity(character.affinity ?? 0);
+      setRelationshipNote(character.relationshipNote || "");
     } else {
       setName(initialName);
       setGender("");
@@ -79,6 +103,10 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
       setVisualDesign("");
       setSeed(Math.floor(Math.random() * 899_999_999) + 100_000_000);
       setLockDesign(true);
+      setVoiceName("auto");
+      setVoicePitch(1.0);
+      setAffinity(0);
+      setRelationshipNote("");
     }
   }, [open, character, initialName]);
 
@@ -97,6 +125,10 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
         visualDesign: visualDesign.trim(),
         seed: seed > 0 ? seed : undefined,
         lockDesign,
+        voiceName: voiceName === "auto" ? "" : voiceName,
+        voicePitch,
+        affinity,
+        relationshipNote: relationshipNote.trim(),
       });
     } finally {
       setSaving(false);
@@ -369,6 +401,131 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
                 <span className="text-[10.5px] text-zinc-500">
                   같은 시드로 프로필 일관성 유지
                 </span>
+              </div>
+            </div>
+
+            {/* Affinity & Relationship Section (NPCs only) */}
+            {!character?.isProtagonist && (
+              <div className="p-3.5 rounded-xl bg-[#111114] border border-white/[0.08] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Heart className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+                    <div>
+                      <div className="text-[12.5px] font-semibold text-zinc-100">
+                        호감도 · 관계 상태
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        대화에 따라 자동으로 조금씩 변하며, 직접 조정해 말투와 태도를 바꿀 수 있어요.
+                      </div>
+                    </div>
+                  </div>
+                  <Badge variant={affinity >= 20 ? "rose" : "secondary"} className="tabular-nums">
+                    {affinity > 0 ? `+${affinity}` : affinity}
+                  </Badge>
+                </div>
+
+                <input
+                  type="range"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  value={affinity}
+                  onChange={(e) => setAffinity(Number(e.target.value))}
+                  className="w-full accent-rose-400 cursor-pointer"
+                />
+                <div className="flex justify-between text-[10px] text-zinc-500">
+                  <span>적대 (-100)</span>
+                  <span>중립 (0)</span>
+                  <span>신뢰 (+50)</span>
+                  <span>헌신 (+100)</span>
+                </div>
+
+                <Input
+                  value={relationshipNote}
+                  onChange={(e) => setRelationshipNote(e.target.value)}
+                  placeholder="현재 관계 한 줄 메모 (예: 비밀을 공유하며 가까워진 사이)"
+                  className="bg-[#18181D] text-[12px]"
+                />
+              </div>
+            )}
+
+            {/* Character Voice (TTS) Section */}
+            <div className="p-3.5 rounded-xl bg-[#111114] border border-white/[0.08] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Volume2 className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-zinc-100">
+                      캐릭터 목소리 (음성 낭독)
+                    </div>
+                    <div className="text-[11px] text-zinc-400">
+                      이야기를 읽어줄 때 이 인물의 대사에 적용되는 목소리 톤이에요.
+                    </div>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="secondary"
+                  onClick={() =>
+                    ttsEngine.previewVoice(
+                      voiceName,
+                      voicePitch,
+                      gender,
+                      `${name.trim() || "나"}의 목소리예요. 오늘 이야기도 함께 만들어 갈까요?`
+                    )
+                  }
+                  className="h-7 px-2.5 shrink-0"
+                >
+                  <Volume2 className="w-3 h-3 text-sky-300" />
+                  <span>미리 듣기</span>
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-zinc-400 mb-1">
+                    목소리 프리셋 / 시스템 음성
+                  </label>
+                  <select
+                    value={voiceName}
+                    onChange={(e) => setVoiceName(e.target.value)}
+                    className="w-full rounded-lg border border-white/10 bg-[#18181D] px-2.5 py-1.5 text-[12px] text-zinc-100 focus-visible:outline-amber-300"
+                  >
+                    <optgroup label="기본 톤 프리셋">
+                      {VOICE_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    {systemVoices.length > 0 && (
+                      <optgroup label="설치된 한국어 음성">
+                        {systemVoices.map((v) => (
+                          <option key={v.name} value={v.name}>
+                            {v.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-1">
+                    <span>목소리 높낮이</span>
+                    <span className="text-sky-300 tabular-nums">{voicePitch.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.7}
+                    max={1.35}
+                    step={0.05}
+                    value={voicePitch}
+                    onChange={(e) => setVoicePitch(Number(e.target.value))}
+                    className="w-full accent-sky-400 cursor-pointer mt-1.5"
+                  />
+                </div>
               </div>
             </div>
           </div>

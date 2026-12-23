@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  Paintbrush,
   RefreshCw,
   Search,
   Sparkles,
@@ -51,6 +52,7 @@ interface ImageLibraryProps {
   onRegenerateImage: (img: LibraryImage) => Promise<void>;
   onSetBookCover: (imageId: string) => Promise<void>;
   onUseAsBackground: (imageId: string) => void;
+  onEditImage: (img: LibraryImage) => void;
   onAnimateImage: (img: LibraryImage) => void;
   onToggleFavorite: (imageId: string) => Promise<void>;
   onDeleteImage: (imageId: string) => Promise<void>;
@@ -75,6 +77,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   onRegenerateImage,
   onSetBookCover,
   onUseAsBackground,
+  onEditImage,
   onAnimateImage,
   onToggleFavorite,
   onDeleteImage,
@@ -721,6 +724,20 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                       : "채팅 배경으로 사용"}
                   </span>
                 </Button>
+                {!isAnimatedImagePath(previewImage.filePath) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      const target = previewImage;
+                      onSetPreview(null);
+                      onEditImage(target);
+                    }}
+                  >
+                    <Paintbrush className="w-3.5 h-3.5 text-violet-300" />
+                    <span>편집 · 업스케일</span>
+                  </Button>
+                )}
                 {!isAnimatedImagePath(previewImage.filePath) && (
                   <Button
                     size="sm"
