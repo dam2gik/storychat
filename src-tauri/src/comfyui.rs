@@ -1567,7 +1567,7 @@ pub async fn generate_image_via_comfyui_with_face_ref(
     let (raw_w, raw_h) = size_override.unwrap_or((settings.comfyui_width, settings.comfyui_height));
     let width = raw_w.clamp(512, 1536);
     let height = raw_h.clamp(512, 1536);
-    let steps = settings.comfyui_steps.clamp(8, 60);
+    let steps = settings.comfyui_steps.clamp(4, 60);
     let cfg = settings.comfyui_cfg.clamp(1.0, 15.0);
 
     // Use fixed seed override when provided (e.g. character portrait lock), else 48-bit random seed
@@ -1622,13 +1622,26 @@ pub async fn generate_image_via_comfyui_with_face_ref(
         let (clip_name, vae_name) =
             ensure_krea2_companions(app.ok_or("Krea 2 준비가 필요해요.")?, &client, &base, &book.id, message_id).await?;
 
-        // Krea 2 Turbo excels with natural language, 8 steps (or user's low step count), and CFG 1.0
+        // Honor user-chosen steps, CFG, and negative prompt in Image Studio without locking;
+        // for Story Chat books still carrying SDXL global defaults (steps>=20 & cfg>=5.0), use safe Krea 2 defaults.
         let krea_prompt = if book.art_style.trim().is_empty() {
             scene_prompt.trim().to_string()
         } else {
             format!("{}, {}", book.art_style.trim(), scene_prompt.trim())
         };
-        let krea_steps = if steps >= 16 { 8 } else { steps.clamp(4, 15) };
+        let is_studio_request = book.id == "studio";
+        let (krea_steps, krea_cfg) = if is_studio_request {
+            (steps.clamp(4, 60), cfg.clamp(1.0, 15.0))
+        } else if steps >= 20 && cfg >= 5.0 {
+            (8, 1.0)
+        } else {
+            (steps.clamp(4, 60), cfg.clamp(1.0, 15.0))
+        };
+        let krea_negative = if krea_cfg > 1.0 {
+            negative_prompt.as_str()
+        } else {
+            ""
+        };
         let model_src = if active_lora.is_some() {
             json!(["10", 0])
         } else {
@@ -1641,7 +1654,7 @@ pub async fn generate_image_via_comfyui_with_face_ref(
                 "inputs": {
                     "seed": seed,
                     "steps": krea_steps,
-                    "cfg": 1.0,
+                    "cfg": krea_cfg,
                     "sampler_name": sampling.sampler.as_deref().unwrap_or("euler"),
                     "scheduler": sampling.scheduler.as_deref().unwrap_or("simple"),
                     "denoise": 1.0,
@@ -1689,7 +1702,7 @@ pub async fn generate_image_via_comfyui_with_face_ref(
             "7": {
                 "class_type": "CLIPTextEncode",
                 "inputs": {
-                    "text": "",
+                    "text": krea_negative,
                     "clip": ["11", 0]
                 }
             },

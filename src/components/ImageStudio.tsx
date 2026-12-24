@@ -188,7 +188,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     try {
       const res = await api.enhanceStudioPrompt(prompt.trim(), modelName, safeMode);
       setPrompt(res.prompt);
-      if (safeMode && !isKrea) {
+      if (safeMode) {
         setNegativePrompt(res.negativePrompt);
       }
       const familyLabel =
@@ -510,8 +510,17 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                   selectedProvider={provider}
                   selectedModel={modelName}
                   onSelect={(prov, file) => {
+                    const prevKrea = /krea[ _-]*2|gonzalomo/i.test(modelName);
+                    const nextKrea = /krea[ _-]*2|gonzalomo/i.test(file);
                     setProvider(prov);
                     setModelName(file);
+                    if (!prevKrea && nextKrea) {
+                      setSteps(8);
+                      setCfg(1.0);
+                    } else if (prevKrea && !nextKrea) {
+                      setSteps(settings?.comfyuiSteps || 24);
+                      setCfg(settings?.comfyuiCfg || 6.5);
+                    }
                   }}
                 />
               </AccordionContent>
@@ -652,18 +661,17 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1 text-[11px] font-medium text-zinc-300">
                         그리기 단계 (Steps)
-                        <FieldHelp label="그리기 단계">초기 노이즈를 이미지로 다듬는 반복 횟수입니다. 단계를 늘리면 생성 시간이 길어지고, 일정 수준부터 디테일 개선 폭이 작아집니다. Krea 2 Turbo는 전용 단계 설정을 사용합니다.</FieldHelp>
+                        <FieldHelp label="그리기 단계">초기 노이즈를 이미지로 다듬는 반복 횟수입니다. 단계를 늘리면 생성 시간이 길어지고, 일정 수준부터 디테일 개선 폭이 작아집니다. Krea 2 Turbo 권장값은 6~12단계(기본 8)입니다.</FieldHelp>
                       </div>
                       <Badge variant="amber" className="tabular-nums">
-                        {isKrea ? "자동" : steps}
+                        {steps}
                       </Badge>
                     </div>
                     <Slider
-                      min={8}
+                      min={4}
                       max={60}
                       step={1}
                       value={[steps]}
-                      disabled={isKrea}
                       aria-label="그리기 단계"
                       onValueChange={([v]) => setSteps(v)}
                     />
@@ -673,10 +681,10 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1 text-[11px] font-medium text-zinc-300">
                         설명 반영 강도 (CFG)
-                        <FieldHelp label="설명 반영 강도">프롬프트가 생성 과정에 미치는 강도입니다. 낮추면 모델이 자유롭게 해석하고, 올리면 설명을 더 강하게 반영합니다. 너무 높으면 채도나 대비가 과해질 수 있습니다. Krea 2 Turbo는 1.0을 사용합니다.</FieldHelp>
+                        <FieldHelp label="설명 반영 강도">프롬프트가 생성 과정에 미치는 강도입니다. 낮추면 모델이 자유롭게 해석하고, 올리면 설명을 더 강하게 반영합니다. Krea 2 Turbo 기본 권장값은 1.0이며, 네거티브 프롬프트를 적용하려면 1.0보다 높게 설정하세요.</FieldHelp>
                       </div>
                       <Badge variant="amber" className="tabular-nums">
-                        {isKrea ? "1.0" : cfg.toFixed(1)}
+                        {cfg.toFixed(1)}
                       </Badge>
                     </div>
                     <Slider
@@ -684,7 +692,6 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                       max={15}
                       step={0.1}
                       value={[cfg]}
-                      disabled={isKrea}
                       aria-label="설명 반영 강도"
                       onValueChange={([v]) => setCfg(v)}
                     />
@@ -762,13 +769,12 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                   <div>
                     <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-300">
                       <label htmlFor="studio-negative">피하고 싶은 요소</label>
-                      <FieldHelp label="피하고 싶은 요소">이미지에서 줄이고 싶은 대상이나 특징을 적는 네거티브 프롬프트입니다. 예를 들어 text, watermark를 적으면 글자와 워터마크가 생길 가능성을 낮춥니다. Krea 2 Turbo는 이 값을 사용하지 않습니다.</FieldHelp>
+                      <FieldHelp label="피하고 싶은 요소">이미지에서 줄이고 싶은 대상이나 특징을 적는 네거티브 프롬프트입니다. 예를 들어 text, watermark를 적으면 글자와 워터마크가 생길 가능성을 낮춥니다. Krea 2 모델에서는 CFG를 1.0보다 높게 설정해야 반영됩니다.</FieldHelp>
                     </div>
                     <Textarea
                       id="studio-negative"
                       rows={2}
                       value={negativePrompt}
-                      disabled={isKrea}
                       onChange={(e) => setNegativePrompt(e.target.value)}
                       className="text-[11.5px] text-zinc-300"
                     />
