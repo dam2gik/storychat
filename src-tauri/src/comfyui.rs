@@ -1028,7 +1028,8 @@ pub async fn download_comfyui_model(
     let lower_name = suggested_file_name.to_lowercase();
     let is_diffusion_download = lower_url.contains("/diffusion_models/")
         || lower_name.contains("krea2")
-        || lower_name.contains("krea_2");
+        || lower_name.contains("krea_2")
+        || lower_name.contains("gonzalomo");
     let target_dir = if is_diffusion_download {
         default_comfyui_dir().join("models").join("diffusion_models")
     } else {
@@ -1594,11 +1595,33 @@ pub async fn generate_image_via_comfyui_with_face_ref(
         None
     };
 
+    // Auto-relocate misplaced Krea 2 diffusion-only models dropped into models/checkpoints/
+    let ckpt_lower = checkpoint.to_lowercase();
+    let looks_like_krea_diffusion = ckpt_lower.contains("krea2")
+        || ckpt_lower.contains("krea_2")
+        || ckpt_lower.contains("gonzalomo");
+    if looks_like_krea_diffusion {
+        let install_dir = default_comfyui_dir();
+        let wrong_path = install_dir.join("models").join("checkpoints").join(&checkpoint);
+        let right_dir = install_dir.join("models").join("diffusion_models");
+        let right_path = right_dir.join(&checkpoint);
+        if wrong_path.is_file() && !right_path.exists() {
+            let _ = fs::create_dir_all(&right_dir);
+            if fs::rename(&wrong_path, &right_path).is_ok() {
+                crate::local_llm::push_engine_log(
+                    "ComfyUI",
+                    format!("Krea 2 모델 위치를 diffusion_models 폴더로 자동 정리했어요: {checkpoint}"),
+                );
+            }
+        }
+    }
+
     // Detect whether the chosen model is a diffusion-only Krea 2 model (lives in models/diffusion_models/)
     let diffusion_models = fetch_diffusion_models(&client, &base).await;
-    let is_diffusion_model = diffusion_models
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(&checkpoint))
+    let is_diffusion_model = looks_like_krea_diffusion
+        || diffusion_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&checkpoint))
         || default_comfyui_dir()
             .join("models")
             .join("diffusion_models")
