@@ -720,7 +720,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
                       <span>StoryChat 버전</span>
                       <Badge variant="default">
-                        v{updateInfo?.currentVersion || "0.7.2"}
+                        v{updateInfo?.currentVersion || "0.7.3"}
                       </Badge>
                     </div>
                     <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
@@ -1110,6 +1110,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span>로컬 엔진 상태 진단 · 실시간 로그</span>
                     </div>
                     <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={loadingDiag}
+                        title="ComfyUI에 올라간 모델을 내려 GPU VRAM과 시스템 RAM을 즉시 확보해요"
+                        onClick={async () => {
+                          setLoadingDiag(true);
+                          try {
+                            await api.cancelImageGeneration();
+                            const d = await api.getEngineDiagnostics();
+                            setDiagnostics(d);
+                          } finally {
+                            setLoadingDiag(false);
+                          }
+                        }}
+                        className="h-7 px-2.5 text-rose-200 border-rose-500/30 hover:bg-rose-500/15"
+                      >
+                        <Zap className="w-3 h-3" />
+                        <span>작업 중지 · 메모리 비우기</span>
+                      </Button>
                       <Button
                         type="button"
                         size="xs"

@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -15,6 +16,139 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 static ENGINE_START_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static CANCEL_IMAGE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn clear_cancel_flag() {
+    CANCEL_IMAGE_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+pub(crate) fn is_cancel_requested() -> bool {
+    CANCEL_IMAGE_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Interrupt the currently running ComfyUI workflow, remove a pending prompt from the queue,
+/// optionally unload models & free GPU VRAM + system RAM, and clean up the failed history entry.
+pub(crate) async fn abort_and_free_comfyui(
+    client: &reqwest::Client,
+    base: &str,
+    prompt_id: Option<&str>,
+    unload_models: bool,
+) {
+    if let Some(pid) = prompt_id {
+        let _ = client
+            .post(format!("{base}/queue"))
+            .json(&json!({ "delete": [pid] }))
+            .send()
+            .await;
+    }
+    let _ = client.post(format!("{base}/interrupt")).send().await;
+    if unload_models {
+        let _ = client
+            .post(format!("{base}/free"))
+            .json(&json!({ "unload_models": true, "free_memory": true }))
+            .send()
+            .await;
+    }
+    if let Some(pid) = prompt_id {
+        delete_comfyui_history_entry(client, base, pid).await;
+    }
+}
+
+/// Check if `prompt_id` is still active (`queue_running`) or waiting (`queue_pending`) in ComfyUI.
+pub(crate) async fn is_prompt_in_queue(
+    client: &reqwest::Client,
+    base: &str,
+    prompt_id: &str,
+) -> Option<bool> {
+    let resp = client.get(format!("{base}/queue")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let q: Value = resp.json().await.ok()?;
+    let contains = |key: &str| {
+        q.get(key)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|item| {
+                    item.as_array()
+                        .and_then(|row| row.get(1))
+                        .and_then(|id| id.as_str())
+                        .is_some_and(|s| s == prompt_id)
+                })
+            })
+            .unwrap_or(false)
+    };
+    Some(contains("queue_running") || contains("queue_pending"))
+}
+
+/// User-triggered emergency stop: clears queue, interrupts running ComfyUI job, and frees GPU/RAM.
+pub async fn cancel_all_comfyui_jobs(url: &str) -> Result<String, String> {
+    CANCEL_IMAGE_REQUESTED.store(true, Ordering::SeqCst);
+    let Some(base) = probe_comfyui_alive(url).await else {
+        return Ok("실행 중인 로컬 이미지 엔진이 없어요.".to_string());
+    };
+    let client = comfy_probe_client();
+    let _ = client
+        .post(format!("{base}/queue"))
+        .json(&json!({ "clear": true }))
+        .send()
+        .await;
+    let _ = client.post(format!("{base}/interrupt")).send().await;
+    let _ = client
+        .post(format!("{base}/free"))
+        .json(&json!({ "unload_models": true, "free_memory": true }))
+        .send()
+        .await;
+    crate::local_llm::push_engine_log(
+        "ComfyUI",
+        "사용자 요청으로 진행 중인 이미지 작업을 중지하고 GPU/RAM 메모리를 비웠어요.",
+    );
+    Ok("이미지 생성을 중지하고 GPU·메모리를 비웠어요.".to_string())
+}
+
+/// Free ComfyUI GPU VRAM and system RAM without cancelling a queued job unless requested.
+pub async fn free_comfyui_memory(url: &str) -> Result<String, String> {
+    let Some(base) = probe_comfyui_alive(url).await else {
+        return Ok("실행 중인 로컬 이미지 엔진이 없어요.".to_string());
+    };
+    let client = comfy_probe_client();
+    let _ = client
+        .post(format!("{base}/free"))
+        .json(&json!({ "unload_models": true, "free_memory": true }))
+        .send()
+        .await;
+    crate::local_llm::push_engine_log("ComfyUI", "GPU VRAM 및 시스템 RAM 메모리를 비웠어요.");
+    Ok("로컬 이미지 엔진의 GPU·RAM 메모리를 비웠어요.".to_string())
+}
+
+/// Best-effort synchronous interrupt + memory free on application exit so ComfyUI never keeps
+/// burning GPU/CPU/RAM after StoryChat closes.
+pub fn shutdown_cleanup_comfyui_on_exit() {
+    let _ = std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(rt) = rt {
+            rt.block_on(async {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_millis(1200))
+                    .build()
+                {
+                    let payload = json!({ "unload_models": true, "free_memory": true });
+                    for base in ["http://127.0.0.1:8188", "http://127.0.0.1:8000"] {
+                        let _ = client.post(format!("{base}/interrupt")).send().await;
+                        let _ = client
+                            .post(format!("{base}/free"))
+                            .json(&payload)
+                            .send()
+                            .await;
+                    }
+                }
+            });
+        }
+    })
+    .join();
+}
 
 fn engine_start_lock() -> &'static AsyncMutex<()> {
     ENGINE_START_LOCK.get_or_init(|| AsyncMutex::new(()))
@@ -1920,9 +2054,19 @@ pub async fn generate_image_via_comfyui_with_face_ref(
     ));
 
     // Poll /history/{prompt_id} until output image is ready (up to 6 minutes to handle queued jobs safely)
+    clear_cancel_flag();
     let mut image_meta: Option<(String, String, String)> = None;
+    let mut missing_queue_streak: u8 = 0;
     for attempt in 0..450 {
+        if is_cancel_requested() {
+            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+            return Err("이미지 생성을 중지하고 GPU·메모리를 정리했어요.".to_string());
+        }
         tokio::time::sleep(Duration::from_millis(800)).await;
+        if is_cancel_requested() {
+            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+            return Err("이미지 생성을 중지하고 GPU·메모리를 정리했어요.".to_string());
+        }
         let hist_url = format!("{base}/history/{prompt_id}");
         let Ok(resp) = client.get(&hist_url).send().await else {
             continue;
@@ -1931,6 +2075,20 @@ pub async fn generate_image_via_comfyui_with_face_ref(
             continue;
         };
         let Some(entry) = hist.get(&prompt_id) else {
+            // Periodically verify the job is still running or queued; abort early if ComfyUI dropped it
+            if attempt >= 12 && attempt % 15 == 0 {
+                if let Some(in_q) = is_prompt_in_queue(client, &base, &prompt_id).await {
+                    if !in_q {
+                        missing_queue_streak += 1;
+                        if missing_queue_streak >= 2 {
+                            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+                            return Err("로컬 이미지 엔진에서 작업이 중단되었어요. GPU·메모리를 정리했으니 다시 시도해 주세요.".to_string());
+                        }
+                    } else {
+                        missing_queue_streak = 0;
+                    }
+                }
+            }
             // If waiting in queue for >12s, check /queue and inform user gently
             if attempt == 15 {
                 if let Ok(q_resp) = client.get(format!("{base}/queue")).send().await {
@@ -1977,6 +2135,12 @@ pub async fn generate_image_via_comfyui_with_face_ref(
                         })
                     })
                     .unwrap_or_default();
+                // Immediately interrupt and release GPU/RAM so failed jobs never linger in background
+                abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+                crate::local_llm::push_engine_log(
+                    "ComfyUI",
+                    format!("오류로 작업 중단 및 GPU/RAM 해제 완료: {}", err_detail.chars().take(120).collect::<String>()),
+                );
                 let lower = err_detail.to_lowercase();
                 if lower.contains("clip input is invalid") || lower.contains("does not contain a valid clip") {
                     return Err("선택한 파일은 텍스트 인코더가 분리된 모델이거나 LoRA 파일이라 단독 실행할 수 없어요. SDXL 올인원 모델(RealVisXL, Juggernaut XL, Hassaku XL 등)을 선택해 주세요.".to_string());
@@ -1985,9 +2149,9 @@ pub async fn generate_image_via_comfyui_with_face_ref(
                     return Err("선택한 LoRA가 현재 화풍 모델과 기반이 맞지 않아요 (SDXL/Illustrious 모델은 같은 기반 LoRA만 호환돼요). LoRA를 끄거나 호환되는 LoRA를 선택해 주세요.".to_string());
                 }
                 if lower.contains("out of memory") || lower.contains("cuda") {
-                    return Err("그래픽 메모리가 부족해 그림을 완성하지 못했어요. 비율·크기를 조금 줄이거나(768×1024) 잠시 후 다시 시도해 주세요.".to_string());
+                    return Err("그래픽 메모리가 부족해 그림을 완성하지 못했어요. GPU·메모리를 비웠으니 비율·크기를 조금 줄여서(768×1024) 다시 시도해 주세요.".to_string());
                 }
-                return Err("이미지를 그리는 중 문제가 생겼어요. 설정에서 선택한 화풍 모델이나 크기를 확인해 주세요.".to_string());
+                return Err("이미지를 그리는 중 문제가 생겼어요. 백그라운드 작업을 중지하고 메모리를 정리했습니다.".to_string());
             }
         }
 
@@ -2025,7 +2189,9 @@ pub async fn generate_image_via_comfyui_with_face_ref(
     }
 
     let Some((filename, subfolder, img_type)) = image_meta else {
-        return Err("이미지 생성이 오래 걸려 잠시 중단되었어요. 다시 시도해 주세요.".to_string());
+        abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+        crate::local_llm::push_engine_log("ComfyUI", "시간 초과로 이미지 작업을 강제 중단하고 GPU/RAM을 비웠어요.");
+        return Err("이미지 생성이 오래 걸려 강제 중단하고 GPU·메모리를 비웠어요. 다시 시도해 주세요.".to_string());
     };
 
     let view_resp = client
@@ -2780,9 +2946,18 @@ pub async fn animate_image_via_comfyui(
         .to_string();
 
     // Poll up to 12 minutes for video rendering
+    clear_cancel_flag();
     let mut out_meta: Option<(String, String, String)> = None;
     for _ in 0..900 {
+        if is_cancel_requested() {
+            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+            return Err("모션 생성을 중지하고 GPU·메모리를 비웠어요.".to_string());
+        }
         tokio::time::sleep(Duration::from_millis(800)).await;
+        if is_cancel_requested() {
+            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+            return Err("모션 생성을 중지하고 GPU·메모리를 비웠어요.".to_string());
+        }
         let Ok(resp) = client.get(format!("{base}/history/{prompt_id}")).send().await else {
             continue;
         };
@@ -2812,12 +2987,13 @@ pub async fn animate_image_via_comfyui(
                         })
                     })
                     .unwrap_or_default();
+                abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
                 let lower = err_detail.to_lowercase();
                 if lower.contains("out of memory") || lower.contains("cuda") {
-                    return Err("그래픽 메모리가 부족해 모션을 완성하지 못했어요. '짧게' 길이 또는 '빠른 모션(LTX-Video 2B)'으로 다시 시도해 주세요.".to_string());
+                    return Err("그래픽 메모리가 부족해 모션을 완성하지 못했어요. GPU·메모리를 비웠으니 '짧게' 길이 또는 '빠른 모션(LTX-Video 2B)'으로 다시 시도해 주세요.".to_string());
                 }
                 return Err(format!(
-                    "움직이는 이미지를 만드는 중 문제가 생겼어요. {}",
+                    "움직이는 이미지를 만드는 중 문제가 생겨 작업을 중지하고 메모리를 정리했어요. {}",
                     err_detail.chars().take(120).collect::<String>()
                 ));
             }
@@ -2857,7 +3033,8 @@ pub async fn animate_image_via_comfyui(
     }
 
     let Some((filename, subfolder, img_type)) = out_meta else {
-        return Err("모션 생성 시간이 오래 걸려 중단되었어요. 다시 시도해 주세요.".to_string());
+        abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+        return Err("모션 생성 시간이 오래 걸려 강제 중단하고 GPU·메모리를 비웠어요. 다시 시도해 주세요.".to_string());
     };
 
     let view_resp = client

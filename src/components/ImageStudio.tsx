@@ -784,24 +784,39 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
             </Accordion>
           )}
 
-          <Button
-            type="submit"
-            size="lg"
-            disabled={isGenerating || !prompt.trim()}
-            className="w-full"
-          >
-            {isGenerating ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>그리는 중...</span>
-              </>
-            ) : (
-              <>
-                <Wand2 className="w-4 h-4" />
-                <span>이미지 만들기</span>
-              </>
+          <div className="space-y-2">
+            <Button
+              type="submit"
+              size="lg"
+              disabled={isGenerating || !prompt.trim()}
+              className="w-full"
+            >
+              {isGenerating ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>그리는 중...</span>
+                </>
+              ) : (
+                <>
+                  <Wand2 className="w-4 h-4" />
+                  <span>이미지 만들기</span>
+                </>
+              )}
+            </Button>
+
+            {isGenerating && provider === "comfyui" && (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={() => void api.cancelImageGeneration()}
+                className="w-full"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>생성 즉시 중지 & GPU·메모리 비우기</span>
+              </Button>
             )}
-          </Button>
+          </div>
         </form>
       </aside>
 

@@ -1,6 +1,7 @@
 use crate::comfyui::{
-    cleanup_comfyui_temp_file, comfy_api_client, default_comfyui_dir, delete_comfyui_history_entry,
-    ensure_local_art_engine_running, extract_zip_archive, fetch_checkpoints, probe_comfyui_alive,
+    abort_and_free_comfyui, cleanup_comfyui_temp_file, clear_cancel_flag, comfy_api_client,
+    default_comfyui_dir, delete_comfyui_history_entry, ensure_local_art_engine_running,
+    extract_zip_archive, fetch_checkpoints, is_cancel_requested, probe_comfyui_alive,
     upload_image_to_comfyui, ComfyInputCleanupGuard,
 };
 use crate::models::{AppSettings, FaceLockStatus, ImageProgressPayload, ModelDownloadProgressPayload};
@@ -734,9 +735,18 @@ pub async fn edit_image_via_comfyui(
         .ok_or_else(|| "편집 작업을 시작하지 못했어요.".to_string())?
         .to_string();
 
+    clear_cancel_flag();
     let mut image_meta: Option<(String, String, String)> = None;
     for _ in 0..450 {
+        if is_cancel_requested() {
+            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+            return Err("이미지 편집을 중지하고 GPU·메모리를 비웠어요.".to_string());
+        }
         tokio::time::sleep(Duration::from_millis(800)).await;
+        if is_cancel_requested() {
+            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+            return Err("이미지 편집을 중지하고 GPU·메모리를 비웠어요.".to_string());
+        }
         let Ok(resp) = client.get(format!("{base}/history/{prompt_id}")).send().await else {
             continue;
         };
@@ -747,7 +757,8 @@ pub async fn edit_image_via_comfyui(
             continue;
         };
         if entry.pointer("/status/status_str").and_then(|v| v.as_str()) == Some("error") {
-            return Err("이미지 편집 중 오류가 발생했어요. 해상도를 조금 낮추거나 다른 SDXL 모델로 시도해 주세요.".to_string());
+            abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+            return Err("이미지 편집 중 오류가 발생해 작업을 중지하고 GPU·메모리를 정리했어요.".to_string());
         }
         if let Some(outputs) = entry.get("outputs").and_then(|v| v.as_object()) {
             for (_nid, nout) in outputs {
@@ -768,7 +779,8 @@ pub async fn edit_image_via_comfyui(
     }
 
     let Some((filename, subfolder, img_type)) = image_meta else {
-        return Err("이미지 편집 시간이 초과되었어요. 다시 시도해 주세요.".to_string());
+        abort_and_free_comfyui(client, &base, Some(&prompt_id), true).await;
+        return Err("이미지 편집 시간이 초과되어 강제 중단하고 GPU·메모리를 비웠어요.".to_string());
     };
 
     let view_resp = client

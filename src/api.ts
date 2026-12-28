@@ -258,6 +258,8 @@ export const api = {
     invoke<ExportResult>("export_work", { bookId, workId, exportFormat }),
   getImageThumbnails: (paths: string[]) =>
     invoke<Record<string, string>>("get_image_thumbnails", { paths }),
+  cancelImageGeneration: () => invoke<string>("cancel_image_generation"),
+  freeComfyuiMemory: () => invoke<string>("free_comfyui_memory"),
   getFaceLockStatus: () => invoke<FaceLockStatus>("get_face_lock_status"),
   installFaceLockPack: () => invoke<FaceLockStatus>("install_face_lock_pack"),
   createFullBackup: (destination: "downloads" | "backups" = "downloads") =>

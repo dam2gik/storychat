@@ -2545,6 +2545,37 @@ async fn get_image_thumbnails(
 }
 
 #[tauri::command]
+async fn cancel_image_generation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let url = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?.comfyui_url
+    };
+    let msg = comfyui::cancel_all_comfyui_jobs(&url).await?;
+    let _ = app.emit(
+        "image-progress",
+        models::ImageProgressPayload {
+            book_id: "studio".to_string(),
+            message_id: None,
+            status: "cancelled".to_string(),
+            detail: msg.clone(),
+        },
+    );
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn free_comfyui_memory(state: State<'_, AppState>) -> Result<String, String> {
+    let url = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?.comfyui_url
+    };
+    comfyui::free_comfyui_memory(&url).await
+}
+
+#[tauri::command]
 async fn get_face_lock_status(state: State<'_, AppState>) -> Result<FaceLockStatus, String> {
     let url = {
         let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -2704,6 +2735,8 @@ pub fn run() {
             delete_work,
             export_work,
             get_image_thumbnails,
+            cancel_image_generation,
+            free_comfyui_memory,
             get_face_lock_status,
             install_face_lock_pack,
             create_full_backup,
@@ -2716,6 +2749,7 @@ pub fn run() {
         .expect("error while building StoryChat")
         .run(|_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                comfyui::shutdown_cleanup_comfyui_on_exit();
                 local_llm::shutdown_embedded_llm();
             }
         });
