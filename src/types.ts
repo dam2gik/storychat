@@ -248,6 +248,16 @@ export interface AppSettings {
   performancePreset: PerformancePreset | string;
   faceLockEnabled?: boolean;
   faceLockStrength?: number;
+  minimizeToTray?: boolean;
+  gdriveSyncEnabled?: boolean;
+  gdriveSyncMode?: "folder" | "oauth" | string;
+  gdriveSyncFolder?: string;
+  gdriveSyncIntervalMins?: number;
+  gdriveOauthClientId?: string;
+  gdriveOauthClientSecret?: string;
+  gdriveOauthRefreshToken?: string;
+  gdriveAccountEmail?: string;
+  gdriveLastSyncedAt?: string;
 }
 
 export interface SaveSettingsInput {
@@ -287,6 +297,16 @@ export interface SaveSettingsInput {
   performancePreset?: PerformancePreset;
   faceLockEnabled?: boolean;
   faceLockStrength?: number;
+  minimizeToTray?: boolean;
+  gdriveSyncEnabled?: boolean;
+  gdriveSyncMode?: "folder" | "oauth" | string;
+  gdriveSyncFolder?: string;
+  gdriveSyncIntervalMins?: number;
+  gdriveOauthClientId?: string;
+  gdriveOauthClientSecret?: string;
+  gdriveOauthRefreshToken?: string;
+  gdriveAccountEmail?: string;
+  gdriveLastSyncedAt?: string;
 }
 
 export interface ComfyUiStatus {
@@ -1302,4 +1322,26 @@ export interface EditImageResult {
   sourceType: "library" | "studio" | string;
   libraryImage: LibraryImage | null;
   studioImage: StudioImage | null;
+}
+
+export interface GoogleDriveDetectedFolder {
+  label: string;
+  path: string;
+}
+
+export interface GoogleDriveOAuthResult {
+  email: string;
+  message: string;
+}
+
+export interface GoogleDriveSyncResult {
+  status: "idle" | "syncing" | "ok" | "error" | string;
+  mode: string;
+  direction: string;
+  detail: string;
+  lastSyncedAt: string;
+  reloaded: boolean;
+  bookCount: number;
+  messageCount: number;
+  imageCount: number;
 }

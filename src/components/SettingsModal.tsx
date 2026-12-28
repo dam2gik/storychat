@@ -32,6 +32,7 @@ import { api } from "../api";
 import { downloadStore, useBackgroundDownloads } from "@/lib/downloadStore";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
+import { GoogleDriveSyncCard } from "./GoogleDriveSyncCard";
 import {
   CURATED_LOCAL_CHAT_MODELS,
   PERFORMANCE_PRESETS,
@@ -198,6 +199,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [faceLockEnabled, setFaceLockEnabled] = useState(true);
   const [faceLockStrength, setFaceLockStrength] = useState(0.65);
+  const [minimizeToTray, setMinimizeToTray] = useState(true);
+  const [gdriveSyncEnabled, setGdriveSyncEnabled] = useState(false);
+  const [gdriveSyncMode, setGdriveSyncMode] = useState<"folder" | "oauth">("folder");
+  const [gdriveSyncFolder, setGdriveSyncFolder] = useState("");
+  const [gdriveSyncIntervalMins, setGdriveSyncIntervalMins] = useState(5);
+  const [gdriveOauthClientId, setGdriveOauthClientId] = useState("");
+  const [gdriveOauthClientSecret, setGdriveOauthClientSecret] = useState("");
+  const [gdriveAccountEmail, setGdriveAccountEmail] = useState("");
+  const [gdriveLastSyncedAt, setGdriveLastSyncedAt] = useState("");
   const [faceLockStatus, setFaceLockStatus] = useState<FaceLockStatus | null>(null);
   const [installingFaceLock, setInstallingFaceLock] = useState(false);
   const [faceLockErr, setFaceLockErr] = useState<string | null>(null);
@@ -285,6 +295,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       );
       setFaceLockEnabled(settings.faceLockEnabled ?? true);
       setFaceLockStrength(settings.faceLockStrength ?? 0.65);
+      setMinimizeToTray(settings.minimizeToTray ?? true);
+      setGdriveSyncEnabled(settings.gdriveSyncEnabled ?? false);
+      setGdriveSyncMode(settings.gdriveSyncMode === "oauth" ? "oauth" : "folder");
+      setGdriveSyncFolder(settings.gdriveSyncFolder || "");
+      setGdriveSyncIntervalMins(settings.gdriveSyncIntervalMins || 5);
+      setGdriveOauthClientId(settings.gdriveOauthClientId || "");
+      setGdriveOauthClientSecret(settings.gdriveOauthClientSecret || "");
+      setGdriveAccountEmail(settings.gdriveAccountEmail || "");
+      setGdriveLastSyncedAt(settings.gdriveLastSyncedAt || "");
       setFaceLockErr(null);
       void api
         .getFaceLockStatus()
@@ -418,48 +437,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const buildSettingsPayload = (): SaveSettingsInput => ({
+    agyPath,
+    defaultModel,
+    defaultEffort,
+    playerGender,
+    playerName: playerName.trim(),
+    playerPersona: playerPersona.trim(),
+    savedPersonas,
+    chatProvider,
+    llmBaseUrl,
+    llmApiKey,
+    llmModel,
+    llmTemperature,
+    embeddedChatModel,
+    embeddedLlmGpu,
+    geminiSupportEnabled,
+    llmModelsDir: llmModelsDir.trim(),
+    imagePromptProvider,
+    imagePromptBaseUrl,
+    imagePromptApiKey,
+    imagePromptModel,
+    imageProvider,
+    comfyuiUrl,
+    comfyuiCheckpoint,
+    comfyuiLora,
+    comfyuiLoraStrength,
+    comfyuiWidth,
+    comfyuiHeight,
+    comfyuiSteps,
+    comfyuiCfg,
+    comfyuiNegativePrompt,
+    setupCompleted: settings?.setupCompleted ?? true,
+    blurMedia: settings?.blurMedia ?? false,
+    useImageBackground: settings?.useImageBackground ?? false,
+    performancePreset,
+    faceLockEnabled,
+    faceLockStrength,
+    minimizeToTray,
+    gdriveSyncEnabled,
+    gdriveSyncMode,
+    gdriveSyncFolder: gdriveSyncFolder.trim(),
+    gdriveSyncIntervalMins,
+    gdriveOauthClientId: gdriveOauthClientId.trim(),
+    gdriveOauthClientSecret: gdriveOauthClientSecret.trim(),
+  });
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
-      await onSave({
-        agyPath,
-        defaultModel,
-        defaultEffort,
-        playerGender,
-        playerName: playerName.trim(),
-        playerPersona: playerPersona.trim(),
-        savedPersonas,
-        chatProvider,
-        llmBaseUrl,
-        llmApiKey,
-        llmModel,
-        llmTemperature,
-        embeddedChatModel,
-        embeddedLlmGpu,
-        geminiSupportEnabled,
-        llmModelsDir: llmModelsDir.trim(),
-        imagePromptProvider,
-        imagePromptBaseUrl,
-        imagePromptApiKey,
-        imagePromptModel,
-        imageProvider,
-        comfyuiUrl,
-        comfyuiCheckpoint,
-        comfyuiLora,
-        comfyuiLoraStrength,
-        comfyuiWidth,
-        comfyuiHeight,
-        comfyuiSteps,
-        comfyuiCfg,
-        comfyuiNegativePrompt,
-        setupCompleted: settings?.setupCompleted ?? true,
-        blurMedia: settings?.blurMedia ?? false,
-        useImageBackground: settings?.useImageBackground ?? false,
-        performancePreset,
-        faceLockEnabled,
-        faceLockStrength,
-      });
+      await onSave(buildSettingsPayload());
       await onRecheckAgy();
       onClose();
     } finally {
@@ -720,7 +748,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="text-[12.5px] font-semibold text-zinc-100 flex items-center gap-2">
                       <span>StoryChat 버전</span>
                       <Badge variant="default">
-                        v{updateInfo?.currentVersion || "0.7.3"}
+                        v{updateInfo?.currentVersion || "0.7.4"}
                       </Badge>
                     </div>
                     <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
@@ -753,6 +781,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className={cn("w-3 h-3", checkingUpdate && "animate-spin")}
                       />
                       <span>업데이트 확인</span>
+                    </Button>
+                  </div>
+                </div>
+
+                {/* System Tray / Background Work Retention */}
+                <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12.5px] font-semibold text-zinc-100">
+                      창 닫기(X) 시 시스템 트레이로 숨기기
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">
+                      켜두면 창을 닫아도 이미지 생성·다운로드·자동 진행이 백그라운드에서 계속 유지돼요. 트레이 아이콘 클릭으로 다시 열거나 우클릭 → 완전히 종료할 수 있어요.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Switch
+                      checked={minimizeToTray}
+                      onCheckedChange={setMinimizeToTray}
+                    />
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void api.quitApp()}
+                      className="h-7 px-2.5 text-zinc-400 hover:text-rose-200 hover:border-rose-500/35"
+                    >
+                      <span>앱 완전히 종료</span>
                     </Button>
                   </div>
                 </div>
@@ -913,6 +968,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* Google Drive Auto-Sync */}
+                <GoogleDriveSyncCard
+                  settings={settings}
+                  enabled={gdriveSyncEnabled}
+                  mode={gdriveSyncMode}
+                  folder={gdriveSyncFolder}
+                  intervalMins={gdriveSyncIntervalMins}
+                  clientId={gdriveOauthClientId}
+                  clientSecret={gdriveOauthClientSecret}
+                  accountEmail={gdriveAccountEmail}
+                  lastSyncedAt={gdriveLastSyncedAt}
+                  onChangeEnabled={setGdriveSyncEnabled}
+                  onChangeMode={setGdriveSyncMode}
+                  onChangeFolder={setGdriveSyncFolder}
+                  onChangeIntervalMins={setGdriveSyncIntervalMins}
+                  onChangeClientId={setGdriveOauthClientId}
+                  onChangeClientSecret={setGdriveOauthClientSecret}
+                  onReloadSettings={onReloadSettings}
+                  onDataRestored={onDataRestored}
+                  onSaveBeforeSync={async () => {
+                    await onSave(buildSettingsPayload());
+                  }}
+                />
 
                 {/* Full Data Backup & Restore (ZIP) */}
                 <div className="p-4 rounded-xl bg-[#111114] border border-white/[0.08] space-y-3">

@@ -375,6 +375,16 @@ impl Database {
             face_lock_strength: get_val("face_lock_strength", "0.65")
                 .parse()
                 .unwrap_or(0.65),
+            minimize_to_tray: get_val("minimize_to_tray", "1") != "0",
+            gdrive_sync_enabled: false,
+            gdrive_sync_mode: "folder".to_string(),
+            gdrive_sync_folder: String::new(),
+            gdrive_sync_interval_mins: 5,
+            gdrive_oauth_client_id: String::new(),
+            gdrive_oauth_client_secret: String::new(),
+            gdrive_oauth_refresh_token: String::new(),
+            gdrive_account_email: String::new(),
+            gdrive_last_synced_at: String::new(),
         }
     }
 
@@ -564,6 +574,55 @@ impl Database {
                 .face_lock_strength
                 .unwrap_or(current.face_lock_strength)
                 .clamp(0.15, 1.0),
+            minimize_to_tray: input.minimize_to_tray.unwrap_or(current.minimize_to_tray),
+            gdrive_sync_enabled: input
+                .gdrive_sync_enabled
+                .unwrap_or(current.gdrive_sync_enabled),
+            gdrive_sync_mode: match input
+                .gdrive_sync_mode
+                .as_deref()
+                .unwrap_or(&current.gdrive_sync_mode)
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
+                "oauth" => "oauth".to_string(),
+                _ => "folder".to_string(),
+            },
+            gdrive_sync_folder: input
+                .gdrive_sync_folder
+                .unwrap_or(current.gdrive_sync_folder)
+                .trim()
+                .to_string(),
+            gdrive_sync_interval_mins: input
+                .gdrive_sync_interval_mins
+                .unwrap_or(current.gdrive_sync_interval_mins)
+                .clamp(1, 120),
+            gdrive_oauth_client_id: input
+                .gdrive_oauth_client_id
+                .unwrap_or(current.gdrive_oauth_client_id)
+                .trim()
+                .to_string(),
+            gdrive_oauth_client_secret: input
+                .gdrive_oauth_client_secret
+                .unwrap_or(current.gdrive_oauth_client_secret)
+                .trim()
+                .to_string(),
+            gdrive_oauth_refresh_token: input
+                .gdrive_oauth_refresh_token
+                .unwrap_or(current.gdrive_oauth_refresh_token)
+                .trim()
+                .to_string(),
+            gdrive_account_email: input
+                .gdrive_account_email
+                .unwrap_or(current.gdrive_account_email)
+                .trim()
+                .to_string(),
+            gdrive_last_synced_at: input
+                .gdrive_last_synced_at
+                .unwrap_or(current.gdrive_last_synced_at)
+                .trim()
+                .to_string(),
         };
 
         self.write_settings_json(&next)?;
@@ -572,9 +631,11 @@ impl Database {
 
     pub fn export_settings_backup(&self) -> Result<String, String> {
         let mut s = self.get_settings()?;
-        // Strip sensitive API keys from backup file for safety
+        // Strip sensitive API keys & OAuth tokens from backup file for safety
         s.llm_api_key.clear();
         s.image_prompt_api_key.clear();
+        s.gdrive_oauth_client_secret.clear();
+        s.gdrive_oauth_refresh_token.clear();
 
         let exports_dir = self.data_dir.join("exports");
         fs::create_dir_all(&exports_dir)
@@ -598,6 +659,12 @@ impl Database {
         }
         if imported.image_prompt_api_key.trim().is_empty() {
             imported.image_prompt_api_key = current.image_prompt_api_key;
+        }
+        if imported.gdrive_oauth_client_secret.trim().is_empty() {
+            imported.gdrive_oauth_client_secret = current.gdrive_oauth_client_secret;
+        }
+        if imported.gdrive_oauth_refresh_token.trim().is_empty() {
+            imported.gdrive_oauth_refresh_token = current.gdrive_oauth_refresh_token;
         }
         imported.data_dir = self.data_dir.to_string_lossy().to_string();
         imported.player_gender = Self::normalize_gender(&imported.player_gender);
@@ -2593,6 +2660,16 @@ mod tests {
                 performance_preset: Some("balanced".to_string()),
                 face_lock_enabled: None,
                 face_lock_strength: None,
+                minimize_to_tray: None,
+                gdrive_sync_enabled: None,
+                gdrive_sync_mode: None,
+                gdrive_sync_folder: None,
+                gdrive_sync_interval_mins: None,
+                gdrive_oauth_client_id: None,
+                gdrive_oauth_client_secret: None,
+                gdrive_oauth_refresh_token: None,
+                gdrive_account_email: None,
+                gdrive_last_synced_at: None,
             })
             .expect("save settings");
 

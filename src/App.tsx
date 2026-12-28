@@ -574,6 +574,7 @@ export const App: React.FC = () => {
     let unlistenEmbLlm: (() => void) | undefined;
     let unlistenChars: (() => void) | undefined;
     let unlistenChoices: (() => void) | undefined;
+    let unlistenGdrive: (() => void) | undefined;
 
     void api
       .onModelDownloadProgress((p) => {
@@ -678,11 +679,33 @@ export const App: React.FC = () => {
         unlistenChoices = fn;
       });
 
+    void api
+      .onGdriveSyncStatus((payload) => {
+        if (payload.status === "ok" && payload.lastSyncedAt) {
+          setSettings((prev) =>
+            prev ? { ...prev, gdriveLastSyncedAt: payload.lastSyncedAt } : prev
+          );
+        }
+        if (payload.reloaded) {
+          void Promise.all([api.getSettings(), api.listBooks(), api.listStudioImages()])
+            .then(([freshSettings, freshBooks, freshStudio]) => {
+              setSettings(freshSettings);
+              setBooks(freshBooks);
+              setStudioImages(freshStudio);
+            })
+            .catch(() => {});
+        }
+      })
+      .then((fn) => {
+        unlistenGdrive = fn;
+      });
+
     return () => {
       unlistenModel?.();
       unlistenArtEng?.();
       unlistenEmbLlm?.();
       unlistenChars?.();
+      unlistenGdrive?.();
       unlistenChoices?.();
     };
   }, []);

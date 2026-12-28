@@ -23,6 +23,9 @@ import type {
   ExportResult,
   FaceLockStatus,
   GenerateStudioImageInput,
+  GoogleDriveDetectedFolder,
+  GoogleDriveOAuthResult,
+  GoogleDriveSyncResult,
   HardwareProfile,
   ImageProgressPayload,
   LibraryImage,
@@ -268,7 +271,21 @@ export const api = {
   pickBackupZip: () => invoke<string | null>("pick_backup_zip"),
   restoreFullBackup: (zipPath: string) =>
     invoke<RestoreResult>("restore_full_backup", { zipPath }),
+  detectGdriveFolders: () =>
+    invoke<GoogleDriveDetectedFolder[]>("detect_gdrive_folders"),
+  pickGdriveSyncFolder: () =>
+    invoke<string | null>("pick_gdrive_sync_folder"),
+  startGdriveOauthLogin: (clientId: string, clientSecret?: string) =>
+    invoke<GoogleDriveOAuthResult>("start_gdrive_oauth_login", {
+      clientId,
+      clientSecret: clientSecret || null,
+    }),
+  disconnectGdriveOauth: () =>
+    invoke<AppSettings>("disconnect_gdrive_oauth"),
+  syncGdriveNow: (direction: "auto" | "push" | "pull" = "auto") =>
+    invoke<GoogleDriveSyncResult>("sync_gdrive_now", { direction }),
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
+  quitApp: () => invoke<void>("quit_app"),
 
   onChatStream: (cb: (payload: ChatStreamPayload) => void): Promise<UnlistenFn> =>
     listen<ChatStreamPayload>("chat-stream", (e) => cb(e.payload)),
@@ -302,4 +319,8 @@ export const api = {
     cb: (payload: MessageChoicesUpdatedPayload) => void
   ): Promise<UnlistenFn> =>
     listen<MessageChoicesUpdatedPayload>("message-choices-updated", (e) => cb(e.payload)),
+  onGdriveSyncStatus: (
+    cb: (payload: GoogleDriveSyncResult) => void
+  ): Promise<UnlistenFn> =>
+    listen<GoogleDriveSyncResult>("gdrive-sync-status", (e) => cb(e.payload)),
 };

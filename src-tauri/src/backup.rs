@@ -11,7 +11,7 @@ use uuid::Uuid;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.exists() {
         return Ok(());
     }
@@ -113,7 +113,7 @@ fn extract_zip_to_dir(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn count_db_stats(conn: &Connection) -> (usize, usize, usize, usize) {
+pub(crate) fn count_db_stats(conn: &Connection) -> (usize, usize, usize, usize) {
     let books = conn
         .query_row("SELECT COUNT(*) FROM books", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0)
@@ -341,7 +341,7 @@ fn rebase_path_for_data_dir(old_path: &str, data_dir: &Path) -> Option<String> {
     None
 }
 
-fn rebase_db_file_paths(conn: &Connection, data_dir: &Path) {
+pub(crate) fn rebase_db_file_paths(conn: &Connection, data_dir: &Path) {
     // Rebase images.file_path
     if let Ok(mut stmt) = conn.prepare("SELECT id, file_path FROM images") {
         let rows: Vec<(String, String)> = stmt

@@ -250,7 +250,7 @@ export const TitleBar = React.memo<TitleBarProps>(({
           <button
             type="button"
             onClick={handleClose}
-            title="닫기"
+            title="시스템 트레이로 숨기기 (백그라운드 작업 유지)"
             className="w-11 h-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-rose-600 transition cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />

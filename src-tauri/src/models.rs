@@ -182,6 +182,12 @@ fn default_negative_prompt() -> String {
 fn default_auto() -> String {
     "auto".to_string()
 }
+fn default_sync_mode() -> String {
+    "folder".to_string()
+}
+fn default_sync_interval() -> i64 {
+    5
+}
 fn default_face_lock_strength() -> f64 {
     0.65
 }
@@ -274,6 +280,26 @@ pub struct AppSettings {
     pub face_lock_enabled: bool,
     #[serde(default = "default_face_lock_strength")]
     pub face_lock_strength: f64,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub gdrive_sync_enabled: bool,
+    #[serde(default = "default_sync_mode")]
+    pub gdrive_sync_mode: String,
+    #[serde(default)]
+    pub gdrive_sync_folder: String,
+    #[serde(default = "default_sync_interval")]
+    pub gdrive_sync_interval_mins: i64,
+    #[serde(default)]
+    pub gdrive_oauth_client_id: String,
+    #[serde(default)]
+    pub gdrive_oauth_client_secret: String,
+    #[serde(default)]
+    pub gdrive_oauth_refresh_token: String,
+    #[serde(default)]
+    pub gdrive_account_email: String,
+    #[serde(default)]
+    pub gdrive_last_synced_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -315,6 +341,16 @@ pub struct SaveSettingsInput {
     pub performance_preset: Option<String>,
     pub face_lock_enabled: Option<bool>,
     pub face_lock_strength: Option<f64>,
+    pub minimize_to_tray: Option<bool>,
+    pub gdrive_sync_enabled: Option<bool>,
+    pub gdrive_sync_mode: Option<String>,
+    pub gdrive_sync_folder: Option<String>,
+    pub gdrive_sync_interval_mins: Option<i64>,
+    pub gdrive_oauth_client_id: Option<String>,
+    pub gdrive_oauth_client_secret: Option<String>,
+    pub gdrive_oauth_refresh_token: Option<String>,
+    pub gdrive_account_email: Option<String>,
+    pub gdrive_last_synced_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -735,4 +771,32 @@ pub struct EditImageResult {
     pub source_type: String,
     pub library_image: Option<LibraryImage>,
     pub studio_image: Option<StudioImage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleDriveSyncResult {
+    pub status: String,
+    pub mode: String,
+    pub direction: String,
+    pub detail: String,
+    pub last_synced_at: String,
+    pub reloaded: bool,
+    pub book_count: usize,
+    pub message_count: usize,
+    pub image_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleDriveDetectedFolder {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleDriveOAuthResult {
+    pub email: String,
+    pub message: String,
 }

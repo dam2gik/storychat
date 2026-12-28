@@ -4,6 +4,7 @@ mod comfyui;
 mod comfyui_ext;
 mod db;
 mod export;
+mod gdrive_sync;
 mod llm;
 mod local_llm;
 mod lorebook;
@@ -16,7 +17,8 @@ use models::{
     AgyStatus, AnimateImageInput, AnimateImageResult, AppSettings, BackupEntry, BackupResult,
     Book, CharacterProfile, ChatTurnResult, ComfyUiStatus, CreateBookInput, EditImageInput,
     EditImageResult, EmbeddedPromptEngineStatus, EngineDiagnostics, EnhancedStudioPrompt, ExportImagesResult,
-    ExportResult, FaceLockStatus, GenerateStudioImageInput, LibraryImage, LlmStatus, LocalArtEngineStatus,
+    ExportResult, FaceLockStatus, GenerateStudioImageInput, GoogleDriveDetectedFolder,
+    GoogleDriveOAuthResult, GoogleDriveSyncResult, LibraryImage, LlmStatus, LocalArtEngineStatus,
     LorebookEntry, Message, RestoreResult, SaveSettingsInput, StoryIdea, StudioImage,
     ThemeSuggestion, UpdateBookInput, UpdateInfo, UpsertCharacterInput, UpsertLorebookEntryInput,
     Work,
@@ -833,6 +835,8 @@ async fn send_chat_message(
         );
     }
 
+    gdrive_sync::trigger_background_sync();
+
     Ok(ChatTurnResult {
         user_message,
         assistant_message,
@@ -1279,7 +1283,7 @@ async fn generate_scene_image(
         .unwrap_or_else(|| final_scene_title.clone());
 
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    db.insert_image(
+    let inserted = db.insert_image(
         &image_id,
         &book_id,
         message_id.as_deref(),
@@ -1289,7 +1293,9 @@ async fn generate_scene_image(
         &effective_prompt,
         &book.art_style,
         turn_index.unwrap_or(0),
-    )
+    )?;
+    gdrive_sync::trigger_background_sync();
+    Ok(inserted)
 }
 
 #[tauri::command]
@@ -1814,7 +1820,7 @@ async fn generate_studio_image(
     };
 
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    db.insert_studio_image(
+    let inserted = db.insert_studio_image(
         &image_id,
         &saved_path.to_string_lossy(),
         &prompt_trimmed,
@@ -1823,7 +1829,9 @@ async fn generate_studio_image(
         &model_name,
         width,
         height,
-    )
+    )?;
+    gdrive_sync::trigger_background_sync();
+    Ok(inserted)
 }
 
 #[tauri::command]
@@ -2631,8 +2639,108 @@ fn restore_full_backup(
 }
 
 #[tauri::command]
+fn detect_gdrive_folders() -> Vec<GoogleDriveDetectedFolder> {
+    gdrive_sync::detect_google_drive_folders()
+}
+
+#[tauri::command]
+async fn pick_gdrive_sync_folder() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(gdrive_sync::pick_sync_folder_dialog)
+        .await
+        .map_err(|_| "폴더 선택 작업이 중단되었어요.".to_string())?
+}
+
+#[tauri::command]
+async fn start_gdrive_oauth_login(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: Option<String>,
+) -> Result<GoogleDriveOAuthResult, String> {
+    gdrive_sync::start_gdrive_oauth_login(
+        &state.db,
+        &client_id,
+        client_secret.as_deref().unwrap_or(""),
+    )
+    .await
+}
+
+#[tauri::command]
+fn disconnect_gdrive_oauth(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let mut s = db.get_settings()?;
+    s.gdrive_oauth_refresh_token.clear();
+    s.gdrive_account_email.clear();
+    if s.gdrive_sync_mode == "oauth" {
+        s.gdrive_sync_enabled = false;
+    }
+    if let Ok(payload) = serde_json::to_string_pretty(&s) {
+        let _ = std::fs::write(db.settings_json_path(), payload.as_bytes());
+    }
+    Ok(s)
+}
+
+#[tauri::command]
+async fn sync_gdrive_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    direction: Option<String>,
+) -> Result<GoogleDriveSyncResult, String> {
+    let dir = direction.as_deref().unwrap_or("auto");
+    let _ = app.emit(
+        "gdrive-sync-status",
+        GoogleDriveSyncResult {
+            status: "syncing".to_string(),
+            mode: String::new(),
+            direction: dir.to_string(),
+            detail: "Google Drive와 동기화하고 있어요...".to_string(),
+            last_synced_at: String::new(),
+            reloaded: false,
+            book_count: 0,
+            message_count: 0,
+            image_count: 0,
+        },
+    );
+    match gdrive_sync::run_gdrive_sync(&state.db, dir).await {
+        Ok(res) => {
+            let _ = app.emit("gdrive-sync-status", &res);
+            Ok(res)
+        }
+        Err(err) => {
+            let _ = app.emit(
+                "gdrive-sync-status",
+                GoogleDriveSyncResult {
+                    status: "error".to_string(),
+                    mode: String::new(),
+                    direction: dir.to_string(),
+                    detail: err.clone(),
+                    last_synced_at: String::new(),
+                    reloaded: false,
+                    book_count: 0,
+                    message_count: 0,
+                    image_count: 0,
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
 fn open_in_explorer(path: String) -> Result<(), String> {
     export::open_path_in_explorer(&path)
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+fn show_and_focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2650,6 +2758,70 @@ pub fn run() {
                 db: Mutex::new(database),
             });
 
+            // Build native system tray icon so closing the window keeps background work alive
+            {
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+                let show_item =
+                    MenuItem::with_id(app, "tray_show", "StoryChat 열기", true, None::<&str>)?;
+                let stop_free_item = MenuItem::with_id(
+                    app,
+                    "tray_stop_free",
+                    "작업 중지 · GPU 메모리 비우기",
+                    true,
+                    None::<&str>,
+                )?;
+                let sep = PredefinedMenuItem::separator(app)?;
+                let quit_item =
+                    MenuItem::with_id(app, "tray_quit", "완전히 종료", true, None::<&str>)?;
+                let menu =
+                    Menu::with_items(app, &[&show_item, &stop_free_item, &sep, &quit_item])?;
+
+                let mut tray_builder = TrayIconBuilder::with_id("storychat-tray")
+                    .tooltip("StoryChat — 클릭해서 창 열기 (백그라운드 실행 중)")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "tray_show" => show_and_focus_main_window(app_handle),
+                        "tray_stop_free" => {
+                            let url = app_handle
+                                .try_state::<AppState>()
+                                .and_then(|s| {
+                                    let db = s.db.lock().ok()?;
+                                    db.get_settings().ok().map(|cfg| cfg.comfyui_url)
+                                })
+                                .unwrap_or_else(|| "http://127.0.0.1:8188".to_string());
+                            tauri::async_runtime::spawn(async move {
+                                let _ = comfyui::cancel_all_comfyui_jobs(&url).await;
+                            });
+                        }
+                        "tray_quit" => {
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            show_and_focus_main_window(tray.app_handle());
+                        }
+                        _ => {}
+                    });
+
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                let _ = tray_builder.build(app);
+            }
+
             // Auto-start local art engine (ComfyUI) silently in the background when installed
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -2660,7 +2832,60 @@ pub fn run() {
                     }
                 }
             });
+
+            // Background Google Drive Auto-Sync scheduler (runs on startup, on data changes, and periodically)
+            let sync_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                loop {
+                    let (enabled, interval_mins) = sync_app
+                        .try_state::<AppState>()
+                        .and_then(|s| {
+                            let db = s.db.lock().ok()?;
+                            let cfg = db.get_settings().ok()?;
+                            Some((cfg.gdrive_sync_enabled, cfg.gdrive_sync_interval_mins.clamp(1, 120)))
+                        })
+                        .unwrap_or((false, 5));
+
+                    if enabled {
+                        if let Some(state) = sync_app.try_state::<AppState>() {
+                            if let Ok(res) = gdrive_sync::run_gdrive_sync(&state.db, "auto").await {
+                                let _ = sync_app.emit("gdrive-sync-status", &res);
+                            }
+                        }
+                    }
+
+                    let wait_secs = (interval_mins.max(1) as u64) * 60;
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {}
+                        _ = gdrive_sync::sync_notify().notified() => {
+                            // Debounce rapid turns/images so they sync cleanly together
+                            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                        }
+                    }
+                }
+            });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let minimize_to_tray = window
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .and_then(|s| {
+                        let db = s.db.lock().ok()?;
+                        db.get_settings().ok().map(|cfg| cfg.minimize_to_tray)
+                    })
+                    .unwrap_or(true);
+                if minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    local_llm::push_engine_log(
+                        "System",
+                        "창을 시스템 트레이로 숨겼어요. 백그라운드 작업이 계속 유지돼요.",
+                    );
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             check_agy_status,
@@ -2743,7 +2968,13 @@ pub fn run() {
             list_backups,
             pick_backup_zip,
             restore_full_backup,
+            detect_gdrive_folders,
+            pick_gdrive_sync_folder,
+            start_gdrive_oauth_login,
+            disconnect_gdrive_oauth,
+            sync_gdrive_now,
             open_in_explorer,
+            quit_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building StoryChat")
