@@ -388,17 +388,7 @@ async fn download_and_install_update(
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("열 수 없는 주소예요.".to_string());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-            .map_err(|_| "브라우저를 열지 못했어요.".to_string())?;
-    }
-    Ok(())
+    gdrive_sync::open_browser_url(&url)
 }
 
 #[tauri::command]

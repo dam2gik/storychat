@@ -489,15 +489,44 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-fn open_browser_url(url: &str) -> Result<(), String> {
+pub fn open_browser_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("열 수 없는 주소예요.".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("브라우저를 열지 못했어요: {e}"))?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        // Direct Win32 ShellExecuteW avoids cmd.exe `start` splitting the URL at `&` query separators!
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if res <= 32 {
+            return Err(format!("브라우저를 열지 못했어요 (Win32 code: {res})."));
+        }
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
@@ -573,33 +602,61 @@ pub async fn start_gdrive_oauth_login(
     );
     open_browser_url(&auth_url)?;
 
-    // Wait up to 3 minutes for Google OAuth redirect
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(180), listener.accept())
-        .await
-        .map_err(|_| "구글 로그인 대기 시간(3분)이 초과되었어요. 다시 시도해 주세요.".to_string())?
-        .map_err(|e| format!("인증 응답 수신 실패: {e}"))?;
+    // Wait up to 3 minutes for Google OAuth redirect on /callback (ignoring browser /favicon.ico or empty preconnects)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let (code, returned_state, err_param) = loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| {
+                "구글 로그인 대기 시간(3분)이 초과되었어요. 다시 시도해 주세요.".to_string()
+            })?;
+        let (mut socket, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| {
+                "구글 로그인 대기 시간(3분)이 초과되었어요. 다시 시도해 주세요.".to_string()
+            })?
+            .map_err(|e| format!("인증 응답 수신 실패: {e}"))?;
 
-    let mut buf = vec![0u8; 8192];
-    let n = socket.read(&mut buf).await.unwrap_or(0);
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
+        let mut buf = vec![0u8; 8192];
+        let n = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req_str.lines().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+        if !path.starts_with("/callback") {
+            let not_found =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(not_found.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            continue;
+        }
 
-    let code = parse_query_param(first_line, "code");
-    let returned_state = parse_query_param(first_line, "state");
-    let err_param = parse_query_param(first_line, "error");
+        let code = parse_query_param(first_line, "code");
+        let returned_state = parse_query_param(first_line, "state");
+        let err_param = parse_query_param(first_line, "error");
 
-    let html_body = if code.is_some() && returned_state.as_deref() == Some(state_token.as_str()) {
-        "<!doctype html><html lang='ko'><meta charset='utf-8'><body style='background:#0f0f12;color:#f4f4f5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div style='text-align:center;padding:32px;border:1px solid #27272a;border-radius:16px;background:#18181b'><h2>StoryChat × Google Drive 연동 완료!</h2><p style='color:#a1a1aa'>이제 이 브라우저 탭을 닫고 StoryChat으로 돌아가셔도 됩니다.</p></div></body></html>"
-    } else {
-        "<!doctype html><html lang='ko'><meta charset='utf-8'><body style='background:#0f0f12;color:#fca5a5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div style='text-align:center;padding:32px;border:1px solid #3f3f46;border-radius:16px;background:#18181b'><h2>Google Drive 연동이 취소되었거나 실패했습니다.</h2><p style='color:#a1a1aa'>StoryChat으로 돌아가 다시 시도해 주세요.</p></div></body></html>"
+        let html_body = if code.is_some()
+            && returned_state.as_deref() == Some(state_token.as_str())
+        {
+            "<!doctype html><html lang='ko'><meta charset='utf-8'><body style='background:#0f0f12;color:#f4f4f5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div style='text-align:center;padding:32px;border:1px solid #27272a;border-radius:16px;background:#18181b'><h2>StoryChat × Google Drive 연동 완료!</h2><p style='color:#a1a1aa'>이제 이 브라우저 탭을 닫고 StoryChat으로 돌아가셔도 됩니다.</p></div></body></html>"
+        } else {
+            "<!doctype html><html lang='ko'><meta charset='utf-8'><body style='background:#0f0f12;color:#fca5a5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div style='text-align:center;padding:32px;border:1px solid #3f3f46;border-radius:16px;background:#18181b'><h2>Google Drive 연동이 취소되었거나 실패했습니다.</h2><p style='color:#a1a1aa'>StoryChat으로 돌아가 다시 시도해 주세요.</p></div></body></html>"
+        };
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html_body.len(),
+            html_body
+        );
+        let _ = socket.write_all(http_resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+        break (code, returned_state, err_param);
     };
-    let http_resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        html_body.len(),
-        html_body
-    );
-    let _ = socket.write_all(http_resp.as_bytes()).await;
-    let _ = socket.shutdown().await;
 
     if let Some(err) = err_param {
         return Err(format!("구글 로그인이 거부되었어요 ({err})."));
