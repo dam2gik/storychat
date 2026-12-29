@@ -143,6 +143,14 @@ impl Database {
                 FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS gdrive_uploaded_files (
+                file_path TEXT PRIMARY KEY,
+                drive_file_id TEXT NOT NULL,
+                drive_file_name TEXT NOT NULL,
+                folder_id TEXT NOT NULL DEFAULT '',
+                uploaded_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_book_characters_book
                 ON book_characters(book_id, created_at);
 
@@ -2580,6 +2588,66 @@ impl Database {
             .execute("DELETE FROM lorebook_entries WHERE id = ?1", [entry_id])
             .map_err(|e| format!("로어북 삭제에 실패했어요: {e}"))?;
         Ok(())
+    }
+
+    pub fn upsert_gdrive_uploaded_file(
+        &self,
+        file_path: &str,
+        drive_file_id: &str,
+        drive_file_name: &str,
+        folder_id: &str,
+        uploaded_at: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO gdrive_uploaded_files (file_path, drive_file_id, drive_file_name, folder_id, uploaded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(file_path) DO UPDATE SET
+                   drive_file_id = excluded.drive_file_id,
+                   drive_file_name = excluded.drive_file_name,
+                   folder_id = excluded.folder_id,
+                   uploaded_at = excluded.uploaded_at",
+                params![file_path, drive_file_id, drive_file_name, folder_id, uploaded_at],
+            )
+            .map_err(|e| format!("Drive 업로드 기록 저장 실패: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_gdrive_uploaded_record(&self, file_path: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM gdrive_uploaded_files WHERE file_path = ?1",
+                [file_path],
+            )
+            .map_err(|e| format!("Drive 업로드 기록 삭제 실패: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_gdrive_uploaded_paths(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path FROM gdrive_uploaded_files")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for fp in rows.flatten() {
+            if std::path::Path::new(&fp).is_file() {
+                out.push(fp);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_gdrive_uploaded_file_id(&self, file_path: &str) -> Option<(String, String)> {
+        self.conn
+            .query_row(
+                "SELECT drive_file_id, drive_file_name FROM gdrive_uploaded_files WHERE file_path = ?1",
+                [file_path],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
     }
 
     fn delete_character_internal(

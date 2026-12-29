@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import {
   BookUp,
   Check,
   CheckSquare,
+  Cloud,
+  CloudOff,
   CloudUpload,
   Copy,
   Eye,
@@ -17,6 +19,7 @@ import {
   Paintbrush,
   Palette,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   ShieldOff,
@@ -33,6 +36,7 @@ import { FieldHelp } from "./FieldHelp";
 import { ThumbImg } from "./ThumbImg";
 import { ModelGalleryPicker } from "./ModelGalleryPicker";
 import { LoraPicker } from "./LoraPicker";
+import { DriveDeleteDialog } from "./DriveDeleteDialog";
 import {
   isAnimatedImagePath,
   type AppSettings,
@@ -123,6 +127,42 @@ const QUICK_TAG_CHIPS = [
   { label: "다크 판타지", tag: "dark fantasy illustration, cold silver moonlight, dramatic composition" },
 ];
 
+const STUDIO_STATE_STORAGE_KEY = "storychat_image_studio_state_v1";
+const DEFAULT_STUDIO_NEGATIVE =
+  "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality";
+
+interface StudioSavedState {
+  provider?: "agy" | "comfyui";
+  modelName?: string;
+  loraName?: string;
+  loraStrength?: number;
+  prompt?: string;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  cfg?: number;
+  advancedOpen?: boolean;
+  seed?: string;
+  sampler?: string;
+  scheduler?: string;
+  refiner?: string;
+  refinerSwitch?: number;
+  safeMode?: boolean;
+}
+
+function loadStudioSavedState(): StudioSavedState | null {
+  try {
+    const raw = localStorage.getItem(STUDIO_STATE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return parsed as StudioSavedState;
+    }
+  } catch {}
+  return null;
+}
+
 export const ImageStudio: React.FC<ImageStudioProps> = ({
   settings,
   books,
@@ -142,26 +182,50 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   onExportSelected,
   onOpenInExplorer,
 }) => {
-  const [provider, setProvider] = useState<"agy" | "comfyui">("comfyui");
-  const [modelName, setModelName] = useState("");
-  const [loraName, setLoraName] = useState("");
-  const [loraStrength, setLoraStrength] = useState(0.75);
-  const [prompt, setPrompt] = useState("");
-  const [negativePrompt, setNegativePrompt] = useState(
-    "lowres, bad anatomy, bad hands, text, watermark, signature, blurry, worst quality, low quality"
+  const initialSavedRef = useRef<StudioSavedState | null>(undefined as unknown as StudioSavedState | null);
+  if (initialSavedRef.current === undefined) {
+    initialSavedRef.current = loadStudioSavedState();
+  }
+  const initialSaved = initialSavedRef.current;
+  const seededFromSettingsRef = useRef<boolean>(initialSaved !== null);
+
+  const [provider, setProvider] = useState<"agy" | "comfyui">(
+    initialSaved?.provider === "agy" ? "agy" : "comfyui"
   );
-  const [width, setWidth] = useState(768);
-  const [height, setHeight] = useState(1024);
-  const [steps, setSteps] = useState(24);
-  const [cfg, setCfg] = useState(6.5);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [seed, setSeed] = useState("");
-  const [sampler, setSampler] = useState("");
-  const [scheduler, setScheduler] = useState("");
+  const [modelName, setModelName] = useState(initialSaved?.modelName ?? "");
+  const [loraName, setLoraName] = useState(initialSaved?.loraName ?? "");
+  const [loraStrength, setLoraStrength] = useState(
+    typeof initialSaved?.loraStrength === "number" ? initialSaved.loraStrength : 0.75
+  );
+  const [prompt, setPrompt] = useState(initialSaved?.prompt ?? "");
+  const [negativePrompt, setNegativePrompt] = useState(
+    typeof initialSaved?.negativePrompt === "string"
+      ? initialSaved.negativePrompt
+      : DEFAULT_STUDIO_NEGATIVE
+  );
+  const [width, setWidth] = useState(
+    typeof initialSaved?.width === "number" && initialSaved.width >= 512 ? initialSaved.width : 768
+  );
+  const [height, setHeight] = useState(
+    typeof initialSaved?.height === "number" && initialSaved.height >= 512 ? initialSaved.height : 1024
+  );
+  const [steps, setSteps] = useState(
+    typeof initialSaved?.steps === "number" && initialSaved.steps >= 4 ? initialSaved.steps : 24
+  );
+  const [cfg, setCfg] = useState(
+    typeof initialSaved?.cfg === "number" && initialSaved.cfg >= 1 ? initialSaved.cfg : 6.5
+  );
+  const [advancedOpen, setAdvancedOpen] = useState(Boolean(initialSaved?.advancedOpen));
+  const [seed, setSeed] = useState(initialSaved?.seed ?? "");
+  const [sampler, setSampler] = useState(initialSaved?.sampler ?? "");
+  const [scheduler, setScheduler] = useState(initialSaved?.scheduler ?? "");
   const [refiners, setRefiners] = useState<string[]>([]);
-  const [refiner, setRefiner] = useState("");
-  const [refinerSwitch, setRefinerSwitch] = useState(80);
+  const [refiner, setRefiner] = useState(initialSaved?.refiner ?? "");
+  const [refinerSwitch, setRefinerSwitch] = useState(
+    typeof initialSaved?.refinerSwitch === "number" ? initialSaved.refinerSwitch : 80
+  );
   const [safeMode, setSafeMode] = useState<boolean>(() => {
+    if (typeof initialSaved?.safeMode === "boolean") return initialSaved.safeMode;
     try {
       const saved = localStorage.getItem("storychat_studio_safe_mode");
       return saved === null ? true : saved === "1";
@@ -169,6 +233,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       return true;
     }
   });
+  const [resetFlash, setResetFlash] = useState(false);
   const [enhancingPrompt, setEnhancingPrompt] = useState(false);
   const [enhanceNotice, setEnhanceNotice] = useState<string | null>(null);
   const isKrea = /krea[ _-]*2|gonzalomo/i.test(modelName);
@@ -181,6 +246,79 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       localStorage.setItem("storychat_studio_safe_mode", safeMode ? "1" : "0");
     } catch {}
   }, [safeMode]);
+
+  useEffect(() => {
+    try {
+      const snapshot: StudioSavedState = {
+        provider,
+        modelName,
+        loraName,
+        loraStrength,
+        prompt,
+        negativePrompt,
+        width,
+        height,
+        steps,
+        cfg,
+        advancedOpen,
+        seed,
+        sampler,
+        scheduler,
+        refiner,
+        refinerSwitch,
+        safeMode,
+      };
+      localStorage.setItem(STUDIO_STATE_STORAGE_KEY, JSON.stringify(snapshot));
+    } catch {}
+  }, [
+    provider,
+    modelName,
+    loraName,
+    loraStrength,
+    prompt,
+    negativePrompt,
+    width,
+    height,
+    steps,
+    cfg,
+    advancedOpen,
+    seed,
+    sampler,
+    scheduler,
+    refiner,
+    refinerSwitch,
+    safeMode,
+  ]);
+
+  const handleResetStudioSettings = () => {
+    try {
+      localStorage.removeItem(STUDIO_STATE_STORAGE_KEY);
+      localStorage.removeItem("storychat_studio_safe_mode");
+    } catch {}
+    const defProvider = settings?.imageProvider === "agy" ? "agy" : "comfyui";
+    const defModel = settings?.comfyuiCheckpoint || "";
+    const defKrea = /krea[ _-]*2|gonzalomo/i.test(defModel);
+    setProvider(defProvider);
+    setModelName(defModel);
+    setLoraName(settings?.comfyuiLora || "");
+    setLoraStrength(settings?.comfyuiLoraStrength ?? 0.75);
+    setPrompt("");
+    setNegativePrompt(settings?.comfyuiNegativePrompt || DEFAULT_STUDIO_NEGATIVE);
+    setWidth(settings?.comfyuiWidth || 768);
+    setHeight(settings?.comfyuiHeight || 1024);
+    setSteps(defKrea ? 8 : settings?.comfyuiSteps || 24);
+    setCfg(defKrea ? 1.0 : settings?.comfyuiCfg || 6.5);
+    setSeed("");
+    setSampler("");
+    setScheduler("");
+    setRefiner("");
+    setRefinerSwitch(80);
+    setSafeMode(true);
+    setAdvancedOpen(false);
+    setEnhanceNotice(null);
+    setResetFlash(true);
+    window.setTimeout(() => setResetFlash(false), 1500);
+  };
 
   const handleEnhancePrompt = async () => {
     if (!prompt.trim() || enhancingPrompt) return;
@@ -217,6 +355,37 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [exportNotice, setExportNotice] = useState<ExportImagesResult | null>(null);
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [driveNotice, setDriveNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [driveSyncedPaths, setDriveSyncedPaths] = useState<string[]>([]);
+  const [pendingDelete, setPendingDelete] = useState<{
+    mode: "single" | "bulk" | "all";
+    ids: string[];
+    drivePaths: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void api
+        .listGdriveUploadedPaths()
+        .then((paths) => {
+          if (active) setDriveSyncedPaths(paths);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    let unlisten: (() => void) | null = null;
+    void api.onGdriveSyncedFilesUpdated(refresh).then((u) => {
+      if (active) unlisten = u;
+      else u();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const driveSyncedSet = useMemo(() => new Set(driveSyncedPaths), [driveSyncedPaths]);
   const [filterMode, setFilterMode] = useState<"all" | "favorites" | "motion">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [sendTargetImg, setSendTargetImg] = useState<StudioImage | null>(null);
@@ -338,11 +507,14 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     }
   };
 
-  const handleBulkDelete = async () => {
-    if (selectedIds.length === 0 || deletingBulk) return;
+  const executeLocalDelete = async (mode: "single" | "bulk" | "all", ids: string[]) => {
+    if (mode === "single") {
+      if (ids[0]) await onDelete(ids[0]);
+      return;
+    }
     setDeletingBulk(true);
     try {
-      const ok = await onDeleteSelected(selectedIds);
+      const ok = mode === "all" ? await onDeleteAll() : await onDeleteSelected(ids);
       if (ok) {
         setSelectedIds([]);
         setSelectMode(false);
@@ -353,19 +525,28 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     }
   };
 
-  const handleDeleteAll = async () => {
-    if (images.length === 0 || deletingBulk) return;
-    setDeletingBulk(true);
-    try {
-      const ok = await onDeleteAll();
-      if (ok) {
-        setSelectedIds([]);
-        setSelectMode(false);
-        setLastAnchorIdx(null);
-      }
-    } finally {
-      setDeletingBulk(false);
+  const requestSmartDelete = (mode: "single" | "bulk" | "all", targetImages: StudioImage[]) => {
+    if (targetImages.length === 0) return;
+    const ids = targetImages.map((i) => i.id);
+    const synced = targetImages
+      .map((i) => i.filePath)
+      .filter((p) => driveSyncedSet.has(p));
+    if (synced.length > 0) {
+      setPendingDelete({ mode, ids, drivePaths: synced });
+    } else {
+      void executeLocalDelete(mode, ids);
     }
+  };
+
+  const handleBulkDelete = () => {
+    if (selectedIds.length === 0 || deletingBulk) return;
+    const targets = images.filter((i) => selectedSet.has(i.id));
+    requestSmartDelete("bulk", targets);
+  };
+
+  const handleDeleteAll = () => {
+    if (images.length === 0 || deletingBulk) return;
+    requestSmartDelete("all", images);
   };
 
   const handleBulkExport = async (format: "folder" | "zip") => {
@@ -399,8 +580,26 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     }
   };
 
+  const handleDeleteFromDriveOnly = async (filePaths: string[]) => {
+    if (filePaths.length === 0 || uploadingDrive) return;
+    setUploadingDrive(true);
+    setDriveNotice(null);
+    try {
+      const res = await api.deleteImagesFromGdrive(filePaths);
+      setDriveNotice({ kind: "ok", text: res.detail });
+    } catch (e) {
+      setDriveNotice({
+        kind: "err",
+        text: typeof e === "string" ? e : "Google Drive 파일 삭제에 실패했어요.",
+      });
+    } finally {
+      setUploadingDrive(false);
+    }
+  };
+
   useEffect(() => {
-    if (!settings) return;
+    if (!settings || seededFromSettingsRef.current) return;
+    seededFromSettingsRef.current = true;
     setProvider(settings.imageProvider === "comfyui" ? "comfyui" : "agy");
     setModelName(settings.comfyuiCheckpoint || "");
     setLoraName(settings.comfyuiLora || "");
@@ -497,10 +696,30 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
           className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4"
         >
           <div>
-            <h2 className="text-[15px] font-semibold text-zinc-100 flex items-center gap-1.5">
-              <Palette className="w-4 h-4 text-amber-300" />
-              <span>이미지 스튜디오</span>
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[15px] font-semibold text-zinc-100 flex items-center gap-1.5">
+                <Palette className="w-4 h-4 text-amber-300" />
+                <span>이미지 스튜디오</span>
+              </h2>
+              <button
+                type="button"
+                onClick={handleResetStudioSettings}
+                title="모델·프롬프트·해상도·고급 설정을 기본값으로 초기화해요"
+                className="inline-flex items-center gap-1 h-6 px-2 rounded-md border border-white/[0.08] bg-[#17171B] hover:bg-white/[0.07] text-[10.5px] text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
+              >
+                {resetFlash ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    <span className="text-emerald-300">초기화됨</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="w-3 h-3" />
+                    <span>초기화</span>
+                  </>
+                )}
+              </button>
+            </div>
             <p className="text-[11.5px] text-zinc-400 mt-0.5">
               이야기 없이도 원하는 모델과 설명으로 자유롭게 이미지를 만들어 보세요.
             </p>
@@ -1205,14 +1424,23 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                           <span>모션</span>
                         </span>
                       )}
+                      {driveSyncedSet.has(img.filePath) && (
+                        <span
+                          title="Google Drive에 업로드됨"
+                          className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-full bg-sky-400/90 text-zinc-950 font-semibold text-[9.5px] flex items-center gap-0.5 shadow"
+                        >
+                          <Cloud className="w-2.5 h-2.5 stroke-[2.5]" />
+                          <span>Drive</span>
+                        </span>
+                      )}
                     </div>
-                    <div className="p-3 flex items-center justify-between gap-1.5">
-                      <p className="text-[11.5px] text-zinc-300 line-clamp-2 flex-1 leading-snug">
+                    <div className="p-3 flex-1 flex flex-col justify-between gap-2.5">
+                      <p className="text-[11.5px] text-zinc-300 line-clamp-2 leading-relaxed">
                         {img.prompt}
                       </p>
-                      <div className="flex items-center gap-0.5 shrink-0">
+                      <div className="flex items-center justify-between pt-2 border-t border-white/[0.05]">
                         <Button
-                          size="icon-sm"
+                          size="icon-xs"
                           variant="ghost"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1220,6 +1448,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                           }}
                           title={img.isFavorite ? "즐겨찾기 해제" : "즐겨찾기"}
                           className={cn(
+                            "h-6 w-6",
                             img.isFavorite
                               ? "text-amber-300 hover:text-amber-200"
                               : "text-zinc-500 hover:text-amber-300"
@@ -1229,59 +1458,62 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                             className={cn("w-3.5 h-3.5", img.isFavorite && "fill-current")}
                           />
                         </Button>
-                        {books.length > 0 && (
+                        <div className="flex items-center gap-0.5">
+                          {books.length > 0 && (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSendTargetImg(img);
+                              }}
+                              title="책으로 보내기"
+                              className="h-6 w-6 text-zinc-400 hover:text-sky-300"
+                            >
+                              <BookUp className="w-3.5 h-3.5" />
+                            </Button>
+                          )}
+                          {!isAnimatedImagePath(img.filePath) && (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onEditImage(img);
+                              }}
+                              title="편집 · 업스케일"
+                              className="h-6 w-6 text-zinc-400 hover:text-violet-300"
+                            >
+                              <Paintbrush className="w-3.5 h-3.5" />
+                            </Button>
+                          )}
+                          {!isAnimatedImagePath(img.filePath) && (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onAnimateImage(img);
+                              }}
+                              title="움직이게 만들기"
+                              className="h-6 w-6 text-zinc-400 hover:text-amber-300"
+                            >
+                              <Film className="w-3.5 h-3.5" />
+                            </Button>
+                          )}
                           <Button
-                            size="icon-sm"
-                            variant="ghost"
+                            size="icon-xs"
+                            variant="destructive-ghost"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSendTargetImg(img);
+                              requestSmartDelete("single", [img]);
                             }}
-                            title="책 표지 · 보관함 · 캐릭터 프로필로 보내기"
-                            className="text-sky-300 hover:text-sky-200"
+                            title="삭제"
+                            className="h-6 w-6"
                           >
-                            <BookUp className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3.5 h-3.5" />
                           </Button>
-                        )}
-                        {!isAnimatedImagePath(img.filePath) && (
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onEditImage(img);
-                            }}
-                            title="Img2Img · 브러시 부분 수정 · 2배 업스케일"
-                            className="text-violet-300 hover:text-violet-200"
-                          >
-                            <Paintbrush className="w-3.5 h-3.5" />
-                          </Button>
-                        )}
-                        {!isAnimatedImagePath(img.filePath) && (
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onAnimateImage(img);
-                            }}
-                            title="움직이는 이미지로 만들기"
-                            className="text-amber-300 hover:text-amber-200"
-                          >
-                            <Film className="w-3.5 h-3.5" />
-                          </Button>
-                        )}
-                        <Button
-                          size="icon-sm"
-                          variant="destructive-ghost"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void onDelete(img.id);
-                          }}
-                          title="삭제"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </Button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1307,6 +1539,15 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                 <Badge variant="secondary" className="shrink-0 font-normal">
                   {preview.width}×{preview.height}
                 </Badge>
+                {driveSyncedSet.has(preview.filePath) && (
+                  <Badge
+                    variant="secondary"
+                    className="shrink-0 font-normal text-sky-300 border-sky-400/30 bg-sky-500/10 gap-1"
+                  >
+                    <Cloud className="w-3 h-3" />
+                    <span>Drive 업로드됨</span>
+                  </Badge>
+                )}
               </DialogTitle>
             </DialogHeader>
 
@@ -1315,52 +1556,47 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                 <img
                   src={toAssetUrl(preview.filePath)!}
                   alt={preview.prompt}
-                  className="max-h-[58vh] rounded-lg object-contain"
+                  className="max-h-[54vh] rounded-lg object-contain"
                 />
               )}
-              <div className="w-full p-3 rounded-lg bg-[#101012] border border-white/[0.06] text-[12px] text-zinc-300 leading-relaxed">
-                <div className="text-[10px] text-zinc-500 mb-0.5">그림 설명</div>
-                {preview.prompt}
+              <div className="w-full p-3 rounded-xl bg-[#101012] border border-white/[0.06] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-medium text-zinc-500">그림 설명</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(preview.prompt);
+                      setCopiedPrompt(true);
+                      window.setTimeout(() => setCopiedPrompt(false), 1500);
+                    }}
+                    className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-100 transition cursor-pointer"
+                  >
+                    {copiedPrompt ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        <span className="text-emerald-300">복사됨</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>설명 복사</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-[12px] text-zinc-300 leading-relaxed max-h-24 overflow-y-auto whitespace-pre-wrap">
+                  {preview.prompt}
+                </p>
               </div>
             </div>
 
-            <DialogFooter className="justify-between">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {!isAnimatedImagePath(preview.filePath) && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      const target = preview;
-                      setPreview(null);
-                      onEditImage(target);
-                    }}
-                  >
-                    <Paintbrush className="w-3.5 h-3.5 text-violet-300" />
-                    <span>편집 · 업스케일</span>
-                  </Button>
-                )}
-                {!isAnimatedImagePath(preview.filePath) && (
-                  <Button
-                    size="sm"
-                    variant="amber"
-                    onClick={() => {
-                      const target = preview;
-                      setPreview(null);
-                      onAnimateImage(target);
-                    }}
-                  >
-                    <Film className="w-3.5 h-3.5" />
-                    <span>움직이게 만들기</span>
-                  </Button>
-                )}
-                <Button size="sm" onClick={() => loadFromImage(preview)}>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>이 설정 불러오기</span>
-                </Button>
+            <div className="px-5 py-3.5 border-t border-white/[0.07] bg-[#131316] space-y-2.5">
+              {/* Row 1: Primary Creation & Editing Actions */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                 <Button
                   size="sm"
-                  variant="secondary"
+                  variant="amber"
+                  className="w-full justify-center"
                   onClick={() => {
                     const target = preview;
                     setPreview(null);
@@ -1379,55 +1615,122 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>다시 그리기</span>
                 </Button>
-                {books.length > 0 && (
+                {!isAnimatedImagePath(preview.filePath) && (
                   <Button
                     size="sm"
                     variant="secondary"
+                    className="w-full justify-center"
                     onClick={() => {
                       const target = preview;
                       setPreview(null);
-                      setSendTargetImg(target);
+                      onEditImage(target);
                     }}
                   >
-                    <BookUp className="w-3.5 h-3.5 text-sky-300" />
-                    <span>책으로 보내기</span>
+                    <Paintbrush className="w-3.5 h-3.5 text-violet-300" />
+                    <span>편집 · 업스케일</span>
+                  </Button>
+                )}
+                {!isAnimatedImagePath(preview.filePath) && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="w-full justify-center"
+                    onClick={() => {
+                      const target = preview;
+                      setPreview(null);
+                      onAnimateImage(target);
+                    }}
+                  >
+                    <Film className="w-3.5 h-3.5 text-amber-300" />
+                    <span>움직이게 만들기</span>
                   </Button>
                 )}
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={uploadingDrive}
-                  onClick={() => void handleUploadToDrive([preview.filePath])}
+                  className="w-full justify-center"
+                  onClick={() => loadFromImage(preview)}
                 >
-                  {uploadingDrive ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
-                  ) : (
-                    <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
-                  )}
-                  <span>Drive 올리기</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => void onOpenInExplorer(preview.filePath)}
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  <span>폴더에서 보기</span>
+                  <Copy className="w-3.5 h-3.5 text-zinc-300" />
+                  <span>설정 불러오기</span>
                 </Button>
               </div>
-              <Button
-                size="sm"
-                variant="destructive-ghost"
-                onClick={() => {
-                  const id = preview.id;
-                  setPreview(null);
-                  void onDelete(id);
-                }}
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>삭제</span>
-              </Button>
-            </DialogFooter>
+
+              {/* Row 2: Share / Storage Utilities & Delete */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                <div className="flex flex-wrap items-center gap-1">
+                  {books.length > 0 && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-7 px-2.5 text-zinc-300 hover:text-zinc-100"
+                      onClick={() => {
+                        const target = preview;
+                        setPreview(null);
+                        setSendTargetImg(target);
+                      }}
+                    >
+                      <BookUp className="w-3.5 h-3.5 text-sky-300" />
+                      <span>책으로 보내기</span>
+                    </Button>
+                  )}
+                  {driveSyncedSet.has(preview.filePath) ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-7 px-2.5 text-sky-300 hover:text-rose-200"
+                      disabled={uploadingDrive}
+                      onClick={() => void handleDeleteFromDriveOnly([preview.filePath])}
+                      title="PC 파일은 유지하고 Google Drive에서만 삭제해요"
+                    >
+                      {uploadingDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CloudOff className="w-3.5 h-3.5" />
+                      )}
+                      <span>Drive에서 삭제</span>
+                    </Button>
+                  ) : (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-7 px-2.5 text-zinc-300 hover:text-zinc-100"
+                      disabled={uploadingDrive}
+                      onClick={() => void handleUploadToDrive([preview.filePath])}
+                    >
+                      {uploadingDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                      ) : (
+                        <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                      )}
+                      <span>Drive 올리기</span>
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="h-7 px-2.5 text-zinc-300 hover:text-zinc-100"
+                    onClick={() => void onOpenInExplorer(preview.filePath)}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>폴더 열기</span>
+                  </Button>
+                </div>
+                <Button
+                  size="xs"
+                  variant="destructive-ghost"
+                  className="h-7 px-2.5"
+                  onClick={() => {
+                    const target = preview;
+                    setPreview(null);
+                    requestSmartDelete("single", [target]);
+                  }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>삭제</span>
+                </Button>
+              </div>
+            </div>
           </DialogContent>
         )}
       </Dialog>
@@ -1548,6 +1851,32 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
           </DialogContent>
         )}
       </Dialog>
+      <DriveDeleteDialog
+        open={Boolean(pendingDelete)}
+        totalCount={pendingDelete?.ids.length ?? 0}
+        driveSyncedCount={pendingDelete?.drivePaths.length ?? 0}
+        onClose={() => setPendingDelete(null)}
+        onDeleteLocalOnly={async () => {
+          if (!pendingDelete) return;
+          await executeLocalDelete(pendingDelete.mode, pendingDelete.ids);
+        }}
+        onDeleteLocalAndDrive={async () => {
+          if (!pendingDelete) return;
+          try {
+            const res = await api.deleteImagesFromGdrive(pendingDelete.drivePaths);
+            setDriveNotice({ kind: "ok", text: res.detail });
+          } catch (e) {
+            setDriveNotice({
+              kind: "err",
+              text:
+                typeof e === "string"
+                  ? e
+                  : "Google Drive 삭제 중 오류가 발생했어요.",
+            });
+          }
+          await executeLocalDelete(pendingDelete.mode, pendingDelete.ids);
+        }}
+      />
     </div>
     </Tooltip.Provider>
   );

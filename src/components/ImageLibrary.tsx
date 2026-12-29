@@ -3,7 +3,10 @@ import {
   BookmarkCheck,
   Check,
   CheckSquare,
+  Cloud,
+  CloudOff,
   CloudUpload,
+  Copy,
   FileArchive,
   Film,
   FolderDown,
@@ -28,6 +31,7 @@ import {
 } from "../types";
 import { api, toAssetUrl } from "../api";
 import { ThumbImg } from "./ThumbImg";
+import { DriveDeleteDialog } from "./DriveDeleteDialog";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -36,7 +40,6 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -97,6 +100,37 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   const [exportNotice, setExportNotice] = useState<ExportImagesResult | null>(null);
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [driveNotice, setDriveNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [driveSyncedPaths, setDriveSyncedPaths] = useState<string[]>([]);
+  const [pendingDelete, setPendingDelete] = useState<{
+    mode: "single" | "bulk" | "all";
+    ids: string[];
+    drivePaths: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void api
+        .listGdriveUploadedPaths()
+        .then((paths) => {
+          if (active) setDriveSyncedPaths(paths);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    let unlisten: (() => void) | null = null;
+    void api.onGdriveSyncedFilesUpdated(refresh).then((u) => {
+      if (active) unlisten = u;
+      else u();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const driveSyncedSet = useMemo(() => new Set(driveSyncedPaths), [driveSyncedPaths]);
   const [filterMode, setFilterMode] = useState<"all" | "favorites" | "motion">("all");
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -171,11 +205,14 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     }
   };
 
-  const handleBulkDelete = async () => {
-    if (selectedIds.length === 0 || deletingBulk) return;
+  const executeLocalDelete = async (mode: "single" | "bulk" | "all", ids: string[]) => {
+    if (mode === "single") {
+      if (ids[0]) await onDeleteImage(ids[0]);
+      return;
+    }
     setDeletingBulk(true);
     try {
-      const ok = await onDeleteImages(selectedIds);
+      const ok = mode === "all" ? await onDeleteAllImages() : await onDeleteImages(ids);
       if (ok) {
         setSelectedIds([]);
         setSelectMode(false);
@@ -186,19 +223,28 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     }
   };
 
-  const handleDeleteAll = async () => {
-    if (images.length === 0 || deletingBulk) return;
-    setDeletingBulk(true);
-    try {
-      const ok = await onDeleteAllImages();
-      if (ok) {
-        setSelectedIds([]);
-        setSelectMode(false);
-        setLastAnchorIdx(null);
-      }
-    } finally {
-      setDeletingBulk(false);
+  const requestSmartDelete = (mode: "single" | "bulk" | "all", targetImages: LibraryImage[]) => {
+    if (targetImages.length === 0) return;
+    const ids = targetImages.map((i) => i.id);
+    const synced = targetImages
+      .map((i) => i.filePath)
+      .filter((p) => driveSyncedSet.has(p));
+    if (synced.length > 0) {
+      setPendingDelete({ mode, ids, drivePaths: synced });
+    } else {
+      void executeLocalDelete(mode, ids);
     }
+  };
+
+  const handleBulkDelete = () => {
+    if (selectedIds.length === 0 || deletingBulk) return;
+    const targets = images.filter((i) => selectedSet.has(i.id));
+    requestSmartDelete("bulk", targets);
+  };
+
+  const handleDeleteAll = () => {
+    if (images.length === 0 || deletingBulk) return;
+    requestSmartDelete("all", images);
   };
 
   const handleBulkExport = async (format: "folder" | "zip") => {
@@ -226,6 +272,23 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
       setDriveNotice({
         kind: "err",
         text: typeof e === "string" ? e : "Google Drive 업로드에 실패했어요.",
+      });
+    } finally {
+      setUploadingDrive(false);
+    }
+  };
+
+  const handleDeleteFromDriveOnly = async (filePaths: string[]) => {
+    if (filePaths.length === 0 || uploadingDrive) return;
+    setUploadingDrive(true);
+    setDriveNotice(null);
+    try {
+      const res = await api.deleteImagesFromGdrive(filePaths);
+      setDriveNotice({ kind: "ok", text: res.detail });
+    } catch (e) {
+      setDriveNotice({
+        kind: "err",
+        text: typeof e === "string" ? e : "Google Drive 파일 삭제에 실패했어요.",
       });
     } finally {
       setUploadingDrive(false);
@@ -658,6 +721,15 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                           장면 {img.turnIndex}
                         </span>
                       )}
+                      {driveSyncedSet.has(img.filePath) && (
+                        <span
+                          title="Google Drive에 업로드됨"
+                          className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-full bg-sky-400/90 text-zinc-950 font-semibold text-[9.5px] flex items-center gap-0.5 shadow"
+                        >
+                          <Cloud className="w-2.5 h-2.5 stroke-[2.5]" />
+                          <span>Drive</span>
+                        </span>
+                      )}
                     </div>
 
                     <div className="p-3 flex-1 flex flex-col justify-between gap-2">
@@ -734,7 +806,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                             variant="destructive-ghost"
                             onClick={(e) => {
                               e.stopPropagation();
-                              void onDeleteImage(img.id);
+                              requestSmartDelete("single", [img]);
                             }}
                             title="삭제"
                           >
@@ -759,7 +831,18 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
         {previewImage && (
           <DialogContent className="max-w-3xl">
             <DialogHeader>
-              <DialogTitle>{previewImage.sceneTitle || "장면 일러스트"}</DialogTitle>
+              <DialogTitle className="flex items-center gap-2 min-w-0">
+                <span className="truncate">{previewImage.sceneTitle || "장면 일러스트"}</span>
+                {driveSyncedSet.has(previewImage.filePath) && (
+                  <Badge
+                    variant="secondary"
+                    className="shrink-0 font-normal text-sky-300 border-sky-400/30 bg-sky-500/10 gap-1"
+                  >
+                    <Cloud className="w-3 h-3" />
+                    <span>Drive 업로드됨</span>
+                  </Badge>
+                )}
+              </DialogTitle>
               <DialogDescription>
                 {previewImage.turnIndex > 0 ? `장면 ${previewImage.turnIndex} · ` : ""}
                 {new Date(previewImage.createdAt).toLocaleString("ko-KR")}
@@ -771,41 +854,70 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                 <img
                   src={toAssetUrl(previewImage.filePath)!}
                   alt={previewImage.caption}
-                  className="max-h-[56vh] rounded-lg object-contain"
+                  className="max-h-[54vh] rounded-lg object-contain"
                 />
               )}
-              <div className="w-full p-3 rounded-lg bg-[#101012] border border-white/[0.06] text-[12px] text-zinc-400 leading-relaxed">
-                <span className="text-[10px] font-medium text-zinc-500 block mb-0.5">
-                  그림 설명
-                </span>
-                {previewImage.prompt}
+              <div className="w-full p-3 rounded-xl bg-[#101012] border border-white/[0.06] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-medium text-zinc-500">그림 설명</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(previewImage.prompt);
+                      setCopiedPrompt(true);
+                      window.setTimeout(() => setCopiedPrompt(false), 1500);
+                    }}
+                    className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-100 transition cursor-pointer"
+                  >
+                    {copiedPrompt ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        <span className="text-emerald-300">복사됨</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>설명 복사</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-[12px] text-zinc-300 leading-relaxed max-h-24 overflow-y-auto whitespace-pre-wrap">
+                  {previewImage.prompt}
+                </p>
               </div>
             </div>
 
-            <DialogFooter className="justify-between">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button size="sm" onClick={() => void onSetBookCover(previewImage.id)}>
+            <div className="px-5 py-3.5 border-t border-white/[0.07] bg-[#131316] space-y-2.5">
+              {/* Row 1: Primary Book & Image Actions */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                <Button
+                  size="sm"
+                  variant="amber"
+                  className="w-full justify-center"
+                  onClick={() => void onSetBookCover(previewImage.id)}
+                >
                   <BookmarkCheck className="w-3.5 h-3.5" />
-                  <span>책 표지로 지정</span>
+                  <span>책 표지 지정</span>
                 </Button>
                 <Button
                   size="sm"
                   variant={
-                    pinnedBackgroundImageId === previewImage.id ? "amber" : "secondary"
+                    pinnedBackgroundImageId === previewImage.id ? "default" : "secondary"
                   }
+                  className="w-full justify-center"
                   onClick={() => onUseAsBackground(previewImage.id)}
                 >
                   <Wallpaper className="w-3.5 h-3.5" />
                   <span>
-                    {pinnedBackgroundImageId === previewImage.id
-                      ? "채팅 배경 적용됨"
-                      : "채팅 배경으로 사용"}
+                    {pinnedBackgroundImageId === previewImage.id ? "배경 적용됨" : "채팅 배경"}
                   </span>
                 </Button>
                 {!isAnimatedImagePath(previewImage.filePath) && (
                   <Button
                     size="sm"
                     variant="secondary"
+                    className="w-full justify-center"
                     onClick={() => {
                       const target = previewImage;
                       onSetPreview(null);
@@ -819,66 +931,121 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                 {!isAnimatedImagePath(previewImage.filePath) && (
                   <Button
                     size="sm"
-                    variant="amber"
+                    variant="secondary"
+                    className="w-full justify-center"
                     onClick={() => {
                       const target = previewImage;
                       onSetPreview(null);
                       onAnimateImage(target);
                     }}
                   >
-                    <Film className="w-3.5 h-3.5" />
+                    <Film className="w-3.5 h-3.5 text-amber-300" />
                     <span>움직이게 만들기</span>
                   </Button>
                 )}
+              </div>
+
+              {/* Row 2: Regenerate / Drive / Folder & Delete */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="h-7 px-2.5 text-zinc-300 hover:text-zinc-100"
+                    onClick={() => {
+                      onSetPreview(null);
+                      void onRegenerateImage(previewImage);
+                    }}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-zinc-300" />
+                    <span>다시 그리기</span>
+                  </Button>
+                  {driveSyncedSet.has(previewImage.filePath) ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-7 px-2.5 text-sky-300 hover:text-rose-200"
+                      disabled={uploadingDrive}
+                      onClick={() => void handleDeleteFromDriveOnly([previewImage.filePath])}
+                      title="PC 파일은 유지하고 Google Drive에서만 삭제해요"
+                    >
+                      {uploadingDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <CloudOff className="w-3.5 h-3.5" />
+                      )}
+                      <span>Drive에서 삭제</span>
+                    </Button>
+                  ) : (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-7 px-2.5 text-zinc-300 hover:text-zinc-100"
+                      disabled={uploadingDrive}
+                      onClick={() => void handleUploadToDrive([previewImage.filePath])}
+                    >
+                      {uploadingDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                      ) : (
+                        <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                      )}
+                      <span>Drive 올리기</span>
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="h-7 px-2.5 text-zinc-300 hover:text-zinc-100"
+                    onClick={() => void onOpenInExplorer(previewImage.filePath)}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>폴더 열기</span>
+                  </Button>
+                </div>
                 <Button
-                  size="sm"
-                  variant="secondary"
+                  size="xs"
+                  variant="destructive-ghost"
+                  className="h-7 px-2.5"
                   onClick={() => {
+                    const target = previewImage;
                     onSetPreview(null);
-                    void onRegenerateImage(previewImage);
+                    requestSmartDelete("single", [target]);
                   }}
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>다시 그리기</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={uploadingDrive}
-                  onClick={() => void handleUploadToDrive([previewImage.filePath])}
-                >
-                  {uploadingDrive ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
-                  ) : (
-                    <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
-                  )}
-                  <span>Drive 올리기</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => void onOpenInExplorer(previewImage.filePath)}
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  <span>폴더에서 보기</span>
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>삭제</span>
                 </Button>
               </div>
-              <Button
-                size="sm"
-                variant="destructive-ghost"
-                onClick={() => {
-                  const id = previewImage.id;
-                  onSetPreview(null);
-                  void onDeleteImage(id);
-                }}
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>삭제</span>
-              </Button>
-            </DialogFooter>
+            </div>
           </DialogContent>
         )}
       </Dialog>
+      <DriveDeleteDialog
+        open={Boolean(pendingDelete)}
+        totalCount={pendingDelete?.ids.length ?? 0}
+        driveSyncedCount={pendingDelete?.drivePaths.length ?? 0}
+        onClose={() => setPendingDelete(null)}
+        onDeleteLocalOnly={async () => {
+          if (!pendingDelete) return;
+          await executeLocalDelete(pendingDelete.mode, pendingDelete.ids);
+        }}
+        onDeleteLocalAndDrive={async () => {
+          if (!pendingDelete) return;
+          try {
+            const res = await api.deleteImagesFromGdrive(pendingDelete.drivePaths);
+            setDriveNotice({ kind: "ok", text: res.detail });
+          } catch (e) {
+            setDriveNotice({
+              kind: "err",
+              text:
+                typeof e === "string"
+                  ? e
+                  : "Google Drive 삭제 중 오류가 발생했어요.",
+            });
+          }
+          await executeLocalDelete(pendingDelete.mode, pendingDelete.ids);
+        }}
+      />
     </div>
   );
 };

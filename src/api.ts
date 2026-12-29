@@ -296,6 +296,10 @@ export const api = {
     invoke<GoogleDriveSyncResult>("upload_images_to_gdrive", {
       filePaths: filePaths && filePaths.length > 0 ? filePaths : null,
     }),
+  listGdriveUploadedPaths: () =>
+    invoke<string[]>("list_gdrive_uploaded_paths"),
+  deleteImagesFromGdrive: (filePaths: string[]) =>
+    invoke<GoogleDriveSyncResult>("delete_images_from_gdrive", { filePaths }),
   syncGdriveNow: (direction: "auto" | "push" | "pull" = "auto") =>
     invoke<GoogleDriveSyncResult>("sync_gdrive_now", { direction }),
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
@@ -337,4 +341,6 @@ export const api = {
     cb: (payload: GoogleDriveSyncResult) => void
   ): Promise<UnlistenFn> =>
     listen<GoogleDriveSyncResult>("gdrive-sync-status", (e) => cb(e.payload)),
+  onGdriveSyncedFilesUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("gdrive-synced-files-updated", () => cb()),
 };

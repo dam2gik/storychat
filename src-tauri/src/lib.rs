@@ -2698,6 +2698,27 @@ async fn upload_images_to_gdrive(
     let res = gdrive_sync::upload_images_to_gdrive(&state.db, file_paths).await;
     if let Ok(ref ok) = res {
         let _ = app.emit("gdrive-sync-status", ok);
+        let _ = app.emit("gdrive-synced-files-updated", ());
+    }
+    res
+}
+
+#[tauri::command]
+fn list_gdrive_uploaded_paths(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.list_gdrive_uploaded_paths()
+}
+
+#[tauri::command]
+async fn delete_images_from_gdrive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_paths: Vec<String>,
+) -> Result<GoogleDriveSyncResult, String> {
+    let res = gdrive_sync::delete_images_from_gdrive(&state.db, file_paths).await;
+    if let Ok(ref ok) = res {
+        let _ = app.emit("gdrive-sync-status", ok);
+        let _ = app.emit("gdrive-synced-files-updated", ());
     }
     res
 }
@@ -2726,6 +2747,7 @@ async fn sync_gdrive_now(
     match gdrive_sync::run_gdrive_sync(&state.db, dir).await {
         Ok(res) => {
             let _ = app.emit("gdrive-sync-status", &res);
+            let _ = app.emit("gdrive-synced-files-updated", ());
             Ok(res)
         }
         Err(err) => {
@@ -2874,6 +2896,7 @@ pub fn run() {
                         if let Some(state) = sync_app.try_state::<AppState>() {
                             if let Ok(res) = gdrive_sync::run_gdrive_sync(&state.db, "auto").await {
                                 let _ = sync_app.emit("gdrive-sync-status", &res);
+                                let _ = sync_app.emit("gdrive-synced-files-updated", ());
                             }
                         }
                     }
@@ -2998,6 +3021,8 @@ pub fn run() {
             list_gdrive_folders,
             create_gdrive_folder,
             upload_images_to_gdrive,
+            list_gdrive_uploaded_paths,
+            delete_images_from_gdrive,
             sync_gdrive_now,
             open_in_explorer,
             quit_app,

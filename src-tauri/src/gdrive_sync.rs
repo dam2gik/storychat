@@ -1147,12 +1147,12 @@ async fn gdrive_upload_file_bytes(
     content_type: &str,
     bytes: Vec<u8>,
     existing_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let client = gdrive_http_client();
     if let Some(eid) = existing_id {
         let resp = client
             .patch(format!(
-                "https://www.googleapis.com/upload/drive/v3/files/{eid}?uploadType=media"
+                "https://www.googleapis.com/upload/drive/v3/files/{eid}?uploadType=media&fields=id"
             ))
             .bearer_auth(token)
             .header("Content-Type", content_type)
@@ -1165,7 +1165,7 @@ async fn gdrive_upload_file_bytes(
             let body = resp.text().await.unwrap_or_default();
             return Err(format_gdrive_api_error("Google Drive 파일 갱신", status, &body));
         }
-        return Ok(());
+        return Ok(eid.to_string());
     }
 
     let boundary = format!("storychat_boundary_{}", Uuid::new_v4().simple());
@@ -1185,7 +1185,7 @@ async fn gdrive_upload_file_bytes(
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let resp = client
-        .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+        .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
         .bearer_auth(token)
         .header(
             "Content-Type",
@@ -1200,7 +1200,28 @@ async fn gdrive_upload_file_bytes(
         let body = resp.text().await.unwrap_or_default();
         return Err(format_gdrive_api_error("Google Drive 이미지 업로드", status, &body));
     }
-    Ok(())
+    let val: Value = resp.json().await.unwrap_or(json!({}));
+    Ok(val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
+async fn gdrive_delete_file(token: &str, file_id: &str) -> Result<(), String> {
+    let resp = gdrive_http_client()
+        .delete(format!("https://www.googleapis.com/drive/v3/files/{file_id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive 파일 삭제 실패: {e}"))?;
+    let status = resp.status();
+    // 200, 204, or 404 (already deleted on Drive) are all cleanly handled
+    if status.is_success() || status.as_u16() == 404 {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format_gdrive_api_error("Google Drive 파일 삭제", status, &body))
 }
 
 async fn gdrive_download_file(token: &str, file_id: &str) -> Result<Vec<u8>, String> {
@@ -1259,9 +1280,35 @@ fn collect_local_images_for_upload(
     };
 
     if let Some(paths) = specific_paths {
+        // Build deterministic lookup from DB so single-file uploads match full-sync filenames!
+        let mut book_prefix_by_path: HashMap<String, String> = HashMap::new();
+        if let Ok(mut stmt) = db.conn.prepare(
+            "SELECT i.file_path, b.title FROM images i LEFT JOIN books b ON b.id = i.book_id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            }) {
+                for (fp, title) in rows.flatten() {
+                    if let Some(pref) = title
+                        .as_deref()
+                        .map(sanitize_drive_filename_prefix)
+                        .filter(|s| !s.is_empty())
+                    {
+                        book_prefix_by_path.insert(fp, pref);
+                    }
+                }
+            }
+        }
+        let studio_root = db.data_dir.join("studio_images");
         for raw in paths {
-            let p = PathBuf::from(raw.trim());
-            push_file(p, None);
+            let trimmed = raw.trim();
+            let p = PathBuf::from(trimmed);
+            let prefix = if p.starts_with(&studio_root) {
+                Some("studio".to_string())
+            } else {
+                book_prefix_by_path.get(trimmed).cloned()
+            };
+            push_file(p, prefix.as_deref());
         }
         return items;
     }
@@ -1333,12 +1380,15 @@ async fn upload_images_via_oauth(
     let existing_map = gdrive_list_existing_files(&token, &folder_id).await?;
     let mut uploaded = 0usize;
     let mut skipped = 0usize;
+    let mut tracked_updates: Vec<(String, String, String)> = Vec::new();
 
     for (local_path, remote_name) in &items {
+        let local_path_str = local_path.to_string_lossy().to_string();
         let local_size = fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
         let existing_id = match existing_map.get(remote_name) {
-            Some((_, remote_size)) if *remote_size == local_size && local_size > 0 => {
+            Some((id, remote_size)) if *remote_size == local_size && local_size > 0 => {
                 skipped += 1;
+                tracked_updates.push((local_path_str, id.clone(), remote_name.clone()));
                 continue;
             }
             Some((id, _)) => Some(id.as_str()),
@@ -1347,12 +1397,20 @@ async fn upload_images_via_oauth(
         let bytes = fs::read(local_path)
             .map_err(|e| format!("이미지 파일 읽기 실패 ({}): {e}", local_path.display()))?;
         let mime = image_mime_type(local_path);
-        gdrive_upload_file_bytes(&token, &folder_id, remote_name, mime, bytes, existing_id).await?;
+        let drive_id =
+            gdrive_upload_file_bytes(&token, &folder_id, remote_name, mime, bytes, existing_id)
+                .await?;
+        if !drive_id.is_empty() {
+            tracked_updates.push((local_path_str, drive_id, remote_name.clone()));
+        }
         uploaded += 1;
     }
 
     let now = Utc::now().to_rfc3339();
     if let Ok(db) = db_mutex.lock() {
+        for (lp, did, rname) in &tracked_updates {
+            let _ = db.upsert_gdrive_uploaded_file(lp, did, rname, &folder_id, &now);
+        }
         update_last_synced_in_settings(&db, &now);
     }
 
@@ -1464,6 +1522,20 @@ pub async fn upload_images_to_gdrive(
                 }
             }
             let now = Utc::now().to_rfc3339();
+            if let Ok(db) = db_mutex.lock() {
+                for raw in paths {
+                    let p = PathBuf::from(raw.trim());
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let _ = db.upsert_gdrive_uploaded_file(
+                            raw.trim(),
+                            &target_dir.join(name).to_string_lossy(),
+                            name,
+                            &folder,
+                            &now,
+                        );
+                    }
+                }
+            }
             Ok(GoogleDriveSyncResult {
                 status: "ok".to_string(),
                 mode: "folder".to_string(),
@@ -1486,6 +1558,150 @@ pub async fn upload_images_to_gdrive(
         crate::local_llm::push_engine_log("GoogleDrive", format!("업로드 실패: {err}"));
     }
     res
+}
+
+/// Delete specific images from Google Drive (leaves local files untouched; caller deletes local separately if desired).
+pub async fn delete_images_from_gdrive(
+    db_mutex: &Mutex<Database>,
+    file_paths: Vec<String>,
+) -> Result<GoogleDriveSyncResult, String> {
+    if file_paths.is_empty() {
+        return Err("삭제할 이미지를 선택해 주세요.".to_string());
+    }
+    let _guard = sync_lock().lock().await;
+    let settings = {
+        let db = db_mutex.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?
+    };
+
+    let mut deleted = 0usize;
+    let now = Utc::now().to_rfc3339();
+
+    if settings.gdrive_sync_mode == "oauth"
+        || !settings.gdrive_oauth_refresh_token.trim().is_empty()
+    {
+        let token = refresh_oauth_access_token(&settings).await?;
+        let mut to_lookup_in_folder: Vec<(String, String)> = Vec::new();
+        let mut direct_targets: Vec<(String, String)> = Vec::new();
+
+        {
+            let db = db_mutex.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let resolved_items = collect_local_images_for_upload(&db, Some(&file_paths));
+            let name_by_path: HashMap<String, String> = resolved_items
+                .into_iter()
+                .map(|(p, n)| (p.to_string_lossy().to_string(), n))
+                .collect();
+
+            for raw in &file_paths {
+                let fp = raw.trim().to_string();
+                if let Some((did, _)) = db.get_gdrive_uploaded_file_id(&fp) {
+                    if !did.is_empty() && !did.contains('\\') && !did.contains('/') {
+                        direct_targets.push((fp, did));
+                        continue;
+                    }
+                }
+                if let Some(rname) = name_by_path.get(&fp) {
+                    to_lookup_in_folder.push((fp, rname.clone()));
+                } else if let Some(fname) = Path::new(&fp)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                {
+                    to_lookup_in_folder.push((fp, fname));
+                }
+            }
+        }
+
+        for (fp, did) in &direct_targets {
+            gdrive_delete_file(&token, did).await?;
+            deleted += 1;
+            if let Ok(db) = db_mutex.lock() {
+                let _ = db.delete_gdrive_uploaded_record(fp);
+            }
+        }
+
+        if !to_lookup_in_folder.is_empty() && !settings.gdrive_remote_folder_id.trim().is_empty() {
+            let existing =
+                gdrive_list_existing_files(&token, settings.gdrive_remote_folder_id.trim()).await?;
+            for (fp, rname) in &to_lookup_in_folder {
+                let fallback_orig = Path::new(fp)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let matched_id = existing
+                    .get(rname)
+                    .or_else(|| existing.get(fallback_orig))
+                    .map(|(id, _)| id.clone());
+                if let Some(did) = matched_id {
+                    gdrive_delete_file(&token, &did).await?;
+                    deleted += 1;
+                }
+                if let Ok(db) = db_mutex.lock() {
+                    let _ = db.delete_gdrive_uploaded_record(fp);
+                }
+            }
+        }
+
+        let detail = if deleted > 0 {
+            format!("Google Drive에서 이미지 {deleted}장 삭제 완료!")
+        } else {
+            "Google Drive에 해당 이미지가 이미 없어요.".to_string()
+        };
+        crate::local_llm::push_engine_log("GoogleDrive", detail.clone());
+        return Ok(GoogleDriveSyncResult {
+            status: "ok".to_string(),
+            mode: "oauth".to_string(),
+            direction: "delete".to_string(),
+            detail,
+            last_synced_at: now,
+            reloaded: false,
+            book_count: 0,
+            message_count: 0,
+            image_count: deleted,
+        });
+    }
+
+    // Folder sync mode
+    let folder = settings.gdrive_sync_folder.trim().to_string();
+    if folder.is_empty() {
+        return Err("Google Drive가 아직 연결되지 않았어요.".to_string());
+    }
+    let sync_root = PathBuf::from(&folder);
+    for raw in &file_paths {
+        let fp = raw.trim();
+        let name = Path::new(fp).file_name();
+        if let Some(fname) = name {
+            for candidate in [
+                sync_root.join("images").join(fname),
+                sync_root.join("studio_images").join(fname),
+            ] {
+                if candidate.is_file() && fs::remove_file(&candidate).is_ok() {
+                    deleted += 1;
+                }
+            }
+        }
+        if let Ok(db) = db_mutex.lock() {
+            if let Some((tracked_path, _)) = db.get_gdrive_uploaded_file_id(fp) {
+                let tp = PathBuf::from(&tracked_path);
+                if tp.is_file() && fs::remove_file(&tp).is_ok() {
+                    deleted += 1;
+                }
+            }
+            let _ = db.delete_gdrive_uploaded_record(fp);
+        }
+    }
+
+    Ok(GoogleDriveSyncResult {
+        status: "ok".to_string(),
+        mode: "folder".to_string(),
+        direction: "delete".to_string(),
+        detail: format!("Google Drive 폴더에서 이미지 {deleted}장 삭제 완료!"),
+        last_synced_at: now,
+        reloaded: false,
+        book_count: 0,
+        message_count: 0,
+        image_count: deleted,
+    })
 }
 
 /// Unified entry point for both Folder and OAuth Google Drive sync (`direction`: "auto" | "push" | "pull").
