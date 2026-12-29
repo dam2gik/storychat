@@ -181,6 +181,16 @@ pub async fn download_and_install_update(
     fs::create_dir_all(updates_dir)
         .map_err(|_| "업데이트 파일을 저장할 폴더를 준비하지 못했어요.".to_string())?;
 
+    // Remove previously downloaded installer files so old .exe installers never pile up
+    if let Ok(entries) = fs::read_dir(updates_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
     let safe_name: String = asset_name
         .chars()
         .map(|c| {

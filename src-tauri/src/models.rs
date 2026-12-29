@@ -548,6 +548,31 @@ pub struct EngineInstallProgressPayload {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioGenerationParams {
+    #[serde(default)]
+    pub lora_name: String,
+    #[serde(default)]
+    pub lora_strength: f64,
+    #[serde(default)]
+    pub steps: i64,
+    #[serde(default)]
+    pub cfg: f64,
+    #[serde(default)]
+    pub seed: String,
+    #[serde(default)]
+    pub sampler: String,
+    #[serde(default)]
+    pub scheduler: String,
+    #[serde(default)]
+    pub refiner: String,
+    #[serde(default)]
+    pub refiner_switch: i64,
+    #[serde(default)]
+    pub safe_mode: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioImage {
@@ -561,6 +586,8 @@ pub struct StudioImage {
     pub height: i64,
     #[serde(default)]
     pub is_favorite: bool,
+    #[serde(default)]
+    pub generation_params: Option<StudioGenerationParams>,
     pub created_at: String,
 }
 

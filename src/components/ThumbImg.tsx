@@ -2,10 +2,21 @@ import React, { useEffect, useState } from "react";
 import { api, toAssetUrl } from "../api";
 import { isAnimatedImagePath } from "../types";
 
-// Module-level persistent cache & 25ms request batcher for ultra-fast thumbnail lookups
+// Module-level bounded LRU cache (max 600 entries) & 25ms request batcher for ultra-fast thumbnail lookups
+const MAX_THUMB_CACHE = 600;
 const thumbUrlCache = new Map<string, string>();
 const pendingCallbacks = new Map<string, Set<(url: string) => void>>();
 let flushTimer: number | null = null;
+
+function setThumbCache(key: string, value: string) {
+  if (thumbUrlCache.has(key)) {
+    thumbUrlCache.delete(key);
+  } else if (thumbUrlCache.size >= MAX_THUMB_CACHE) {
+    const oldest = thumbUrlCache.keys().next().value;
+    if (oldest !== undefined) thumbUrlCache.delete(oldest);
+  }
+  thumbUrlCache.set(key, value);
+}
 
 function requestThumbnailUrl(filePath: string, cb: (url: string) => void): () => void {
   const cached = thumbUrlCache.get(filePath);
@@ -37,7 +48,7 @@ function requestThumbnailUrl(filePath: string, cb: (url: string) => void): () =>
             const asset = toAssetUrl(thumbPath || origPath);
             if (!asset) continue;
             if (thumbPath) {
-              thumbUrlCache.set(origPath, asset);
+              setThumbCache(origPath, asset);
             }
             const listeners = callbacksSnapshot.get(origPath);
             if (listeners) {

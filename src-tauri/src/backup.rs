@@ -202,6 +202,37 @@ pub fn create_full_backup(
     let _ = fs::remove_dir_all(&stage_dir);
     pack_res?;
 
+    // Keep at most the 2 newest automatic pre_restore safety backups so backups/ never bloats
+    if prefix == Some("pre_restore") {
+        if let Ok(entries) = fs::read_dir(&target_dir) {
+            let mut pre_files: Vec<(std::time::SystemTime, PathBuf)> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                let l = n.to_ascii_lowercase();
+                                l.starts_with("pre_restore_") && l.ends_with(".zip")
+                            })
+                })
+                .map(|p| {
+                    let m = fs::metadata(&p)
+                        .and_then(|md| md.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    (m, p)
+                })
+                .collect();
+            if pre_files.len() > 2 {
+                pre_files.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, old) in pre_files.into_iter().skip(2) {
+                    let _ = fs::remove_file(&old);
+                }
+            }
+        }
+    }
+
     let size_bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
     Ok(BackupResult {
         path: zip_path.to_string_lossy().to_string(),

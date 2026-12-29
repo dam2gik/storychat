@@ -227,11 +227,13 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [safeMode, setSafeMode] = useState<boolean>(() => {
     if (typeof initialSaved?.safeMode === "boolean") return initialSaved.safeMode;
     try {
-      const saved = localStorage.getItem("storychat_studio_safe_mode");
-      return saved === null ? true : saved === "1";
-    } catch {
-      return true;
-    }
+      const legacy = localStorage.getItem("storychat_studio_safe_mode");
+      if (legacy !== null) {
+        localStorage.removeItem("storychat_studio_safe_mode");
+        return legacy === "1";
+      }
+    } catch {}
+    return true;
   });
   const [resetFlash, setResetFlash] = useState(false);
   const [enhancingPrompt, setEnhancingPrompt] = useState(false);
@@ -241,35 +243,35 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const availableRefiners = refiners.filter((file) => file !== modelName);
   const activeRefiner = !isKrea && availableRefiners.includes(refiner) ? refiner : "";
 
-  useEffect(() => {
-    try {
-      localStorage.setItem("storychat_studio_safe_mode", safeMode ? "1" : "0");
-    } catch {}
-  }, [safeMode]);
+  const latestSnapshotRef = useRef<StudioSavedState | null>(null);
 
   useEffect(() => {
-    try {
-      const snapshot: StudioSavedState = {
-        provider,
-        modelName,
-        loraName,
-        loraStrength,
-        prompt,
-        negativePrompt,
-        width,
-        height,
-        steps,
-        cfg,
-        advancedOpen,
-        seed,
-        sampler,
-        scheduler,
-        refiner,
-        refinerSwitch,
-        safeMode,
-      };
-      localStorage.setItem(STUDIO_STATE_STORAGE_KEY, JSON.stringify(snapshot));
-    } catch {}
+    const snapshot: StudioSavedState = {
+      provider,
+      modelName,
+      loraName,
+      loraStrength,
+      prompt,
+      negativePrompt,
+      width,
+      height,
+      steps,
+      cfg,
+      advancedOpen,
+      seed,
+      sampler,
+      scheduler,
+      refiner,
+      refinerSwitch,
+      safeMode,
+    };
+    latestSnapshotRef.current = snapshot;
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(STUDIO_STATE_STORAGE_KEY, JSON.stringify(snapshot));
+      } catch {}
+    }, 250);
+    return () => window.clearTimeout(timer);
   }, [
     provider,
     modelName,
@@ -289,6 +291,20 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     refinerSwitch,
     safeMode,
   ]);
+
+  // Flush the latest Studio state synchronously on unmount so quick tab switches never lose edits
+  useEffect(() => {
+    return () => {
+      if (latestSnapshotRef.current) {
+        try {
+          localStorage.setItem(
+            STUDIO_STATE_STORAGE_KEY,
+            JSON.stringify(latestSnapshotRef.current)
+          );
+        } catch {}
+      }
+    };
+  }, []);
 
   const handleResetStudioSettings = () => {
     try {
@@ -477,7 +493,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
     setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
   }, [images]);
 
-  const selectedSet = new Set(selectedIds);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allSelected =
     filteredImages.length > 0 && filteredImages.every((i) => selectedSet.has(i.id));
 
@@ -666,17 +682,60 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   };
 
   const loadFromImage = (img: StudioImage) => {
+    const p = img.generationParams;
     setPrompt(img.prompt);
-    if (img.negativePrompt) setNegativePrompt(img.negativePrompt);
-    setProvider(img.provider === "comfyui" ? "comfyui" : "agy");
-    if (img.provider === "comfyui" && img.modelName) {
+    setNegativePrompt(img.negativePrompt || DEFAULT_STUDIO_NEGATIVE);
+    const nextProvider = img.provider === "comfyui" ? "comfyui" : "agy";
+    setProvider(nextProvider);
+    if (nextProvider === "comfyui" && img.modelName) {
       setModelName(img.modelName);
     }
     if (img.width && img.height) {
       setWidth(img.width);
       setHeight(img.height);
     }
+    if (p) {
+      setLoraName(p.loraName || "");
+      setLoraStrength(typeof p.loraStrength === "number" ? p.loraStrength : 0.75);
+      if (p.steps && p.steps >= 4) setSteps(p.steps);
+      if (p.cfg && p.cfg >= 1) setCfg(p.cfg);
+      setSeed(p.seed || "");
+      setSampler(p.sampler || "");
+      setScheduler(p.scheduler || "");
+      setRefiner(p.refiner || "");
+      setRefinerSwitch(
+        typeof p.refinerSwitch === "number" && p.refinerSwitch >= 10
+          ? p.refinerSwitch
+          : 80
+      );
+      if (typeof p.safeMode === "boolean") {
+        setSafeMode(p.safeMode);
+      }
+      if (p.seed || p.sampler || p.scheduler || p.refiner) {
+        setAdvancedOpen(true);
+      }
+    } else {
+      const krea = /krea[ _-]*2|gonzalomo/i.test(img.modelName || "");
+      setLoraName("");
+      setLoraStrength(0.75);
+      setSteps(krea ? 8 : settings?.comfyuiSteps || 24);
+      setCfg(krea ? 1.0 : settings?.comfyuiCfg || 6.5);
+      setSeed("");
+      setSampler("");
+      setScheduler("");
+      setRefiner("");
+      setRefinerSwitch(80);
+    }
     setPreview(null);
+    const modelShort = img.modelName
+      ? img.modelName.replace(/\.(safetensors|ckpt)$/i, "")
+      : "기본 일러스트";
+    const summaryBits = [modelShort, `${img.width}×${img.height}`];
+    if (p?.steps) summaryBits.push(`${p.steps}단계`);
+    if (p?.cfg) summaryBits.push(`CFG ${p.cfg.toFixed(1)}`);
+    if (p?.seed) summaryBits.push(`Seed ${p.seed}`);
+    setSendToast(`세팅 불러옴 · ${summaryBits.join(" · ")}`);
+    window.setTimeout(() => setSendToast(null), 3500);
   };
 
   const activeModelLabel =
@@ -1384,7 +1443,7 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                       }
                     }}
                     className={cn(
-                      "group rounded-xl overflow-hidden bg-[#151518] border transition cursor-pointer flex flex-col",
+                      "group rounded-xl overflow-hidden bg-[#151518] border transition cursor-pointer flex flex-col [content-visibility:auto] [contain-intrinsic-size:auto_320px]",
                       selectMode && isSelected
                         ? "border-amber-400 ring-2 ring-amber-400/35"
                         : "border-white/[0.08] hover:border-white/[0.22]"
@@ -1459,6 +1518,18 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                           />
                         </Button>
                         <div className="flex items-center gap-0.5">
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              loadFromImage(img);
+                            }}
+                            title="이 이미지의 생성 세팅 그대로 다시 세팅"
+                            className="h-6 w-6 text-zinc-400 hover:text-emerald-300"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                          </Button>
                           {books.length > 0 && (
                             <Button
                               size="icon-xs"
@@ -1587,6 +1658,49 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                 <p className="text-[12px] text-zinc-300 leading-relaxed max-h-24 overflow-y-auto whitespace-pre-wrap">
                   {preview.prompt}
                 </p>
+                {preview.generationParams && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/[0.06]">
+                    {preview.generationParams.steps > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10.5px] text-zinc-300 tabular-nums">
+                        Steps {preview.generationParams.steps}
+                      </span>
+                    )}
+                    {preview.generationParams.cfg > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10.5px] text-zinc-300 tabular-nums">
+                        CFG {preview.generationParams.cfg.toFixed(1)}
+                      </span>
+                    )}
+                    {preview.generationParams.seed && (
+                      <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10.5px] text-amber-200/90 tabular-nums">
+                        Seed {preview.generationParams.seed}
+                      </span>
+                    )}
+                    {preview.generationParams.loraName && (
+                      <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10.5px] text-violet-200/90 truncate max-w-[200px]">
+                        LoRA {preview.generationParams.loraName.replace(/\.safetensors$/i, "")} (
+                        {preview.generationParams.loraStrength.toFixed(2)})
+                      </span>
+                    )}
+                    {preview.generationParams.sampler && (
+                      <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10.5px] text-zinc-300">
+                        {preview.generationParams.sampler}
+                        {preview.generationParams.scheduler
+                          ? ` / ${preview.generationParams.scheduler}`
+                          : ""}
+                      </span>
+                    )}
+                    {preview.generationParams.refiner && (
+                      <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10.5px] text-zinc-300">
+                        Refiner {preview.generationParams.refinerSwitch}%
+                      </span>
+                    )}
+                    {typeof preview.generationParams.safeMode === "boolean" && (
+                      <span className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.07] text-[10.5px] text-zinc-400">
+                        {preview.generationParams.safeMode ? "안전 모드" : "19+ 자유"}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1599,16 +1713,29 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                   className="w-full justify-center"
                   onClick={() => {
                     const target = preview;
+                    const gp = target.generationParams;
                     setPreview(null);
                     void onGenerate({
                       prompt: target.prompt,
                       negativePrompt: target.negativePrompt,
                       provider: target.provider === "comfyui" ? "comfyui" : "agy",
                       modelName: target.modelName,
+                      loraName: gp?.loraName || undefined,
+                      loraStrength: gp?.loraName ? gp.loraStrength : undefined,
                       width: target.width,
                       height: target.height,
-                      steps,
-                      cfg,
+                      steps: gp?.steps && gp.steps >= 4 ? gp.steps : steps,
+                      cfg: gp?.cfg && gp.cfg >= 1 ? gp.cfg : cfg,
+                      safeMode: typeof gp?.safeMode === "boolean" ? gp.safeMode : safeMode,
+                      sampling:
+                        target.provider === "comfyui" && gp
+                          ? {
+                              sampler: gp.sampler || undefined,
+                              scheduler: gp.scheduler || undefined,
+                              refiner: gp.refiner || undefined,
+                              refinerSwitch: gp.refiner ? gp.refinerSwitch / 100 : undefined,
+                            }
+                          : undefined,
                     });
                   }}
                 >
@@ -1651,8 +1778,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                   className="w-full justify-center"
                   onClick={() => loadFromImage(preview)}
                 >
-                  <Copy className="w-3.5 h-3.5 text-zinc-300" />
-                  <span>설정 불러오기</span>
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>이 세팅 적용</span>
                 </Button>
               </div>
 

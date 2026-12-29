@@ -612,6 +612,19 @@ export interface EngineInstallProgressPayload {
   detail: string;
 }
 
+export interface StudioGenerationParams {
+  loraName: string;
+  loraStrength: number;
+  steps: number;
+  cfg: number;
+  seed: string;
+  sampler: string;
+  scheduler: string;
+  refiner: string;
+  refinerSwitch: number;
+  safeMode?: boolean | null;
+}
+
 export interface StudioImage {
   id: string;
   filePath: string;
@@ -622,6 +635,7 @@ export interface StudioImage {
   width: number;
   height: number;
   isFavorite?: boolean;
+  generationParams?: StudioGenerationParams | null;
   createdAt: string;
 }
 

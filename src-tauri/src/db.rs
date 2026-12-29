@@ -1,7 +1,7 @@
 use crate::models::{
     AppSettings, Book, CharacterProfile, CreateBookInput, LibraryImage, LorebookEntry, Message,
-    SaveSettingsInput, StudioImage, UpdateBookInput, UpsertCharacterInput, UpsertLorebookEntryInput,
-    Work,
+    SaveSettingsInput, StudioGenerationParams, StudioImage, UpdateBookInput, UpsertCharacterInput,
+    UpsertLorebookEntryInput, Work,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -128,6 +128,9 @@ impl Database {
                 created_at TEXT NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS idx_studio_images_created
+                ON studio_images(created_at DESC);
+
             CREATE TABLE IF NOT EXISTS book_characters (
                 id TEXT PRIMARY KEY,
                 book_id TEXT NOT NULL,
@@ -206,6 +209,10 @@ impl Database {
         let _ = conn.execute("ALTER TABLE books ADD COLUMN chat_model TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE books ADD COLUMN story_memory TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE studio_images ADD COLUMN generation_params TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -1542,24 +1549,216 @@ impl Database {
         }
         let p = Path::new(trimmed);
         if p.is_file() {
-            // Compute the same FNV-1a thumbnail cache key before deleting the source file
-            let mtime_secs = fs::metadata(p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in trimmed.as_bytes().iter().chain(mtime_secs.to_le_bytes().iter()) {
-                h ^= *b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            let thumb_path = self.data_dir.join("thumbs").join(format!("{h:016x}.jpg"));
-            if thumb_path.is_file() {
-                let _ = fs::remove_file(&thumb_path);
+            if let Some(thumb_name) = Self::compute_thumb_filename(trimmed) {
+                let thumb_path = self.data_dir.join("thumbs").join(thumb_name);
+                if thumb_path.is_file() {
+                    let _ = fs::remove_file(&thumb_path);
+                }
             }
             let _ = fs::remove_file(p);
         }
+        let _ = self.conn.execute(
+            "DELETE FROM gdrive_uploaded_files WHERE file_path = ?1",
+            [trimmed],
+        );
+    }
+
+    pub fn compute_thumb_filename(file_path: &str) -> Option<String> {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = Path::new(trimmed);
+        let mtime_secs = fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in trimmed.as_bytes().iter().chain(mtime_secs.to_le_bytes().iter()) {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        Some(format!("{h:016x}.jpg"))
+    }
+
+    pub fn checkpoint_and_optimize(&self) {
+        let _ = self.conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA optimize;",
+        );
+    }
+
+    /// Automatic storage hygiene: prevents old installers, orphan thumbnails, stale backup stages,
+    /// orphan book directories, OS temp leftovers, and SQLite WAL files from accumulating on disk.
+    pub fn run_storage_hygiene(&self) -> usize {
+        use std::collections::HashSet;
+        use std::time::{Duration, SystemTime};
+
+        let mut removed = 0usize;
+
+        // 1. Delete old update installers inside updates/ (no longer needed once app boots)
+        let updates_dir = self.data_dir.join("updates");
+        if let Ok(entries) = fs::read_dir(&updates_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Clean backups/: delete stale gdrive_stage_*.zip & keep only the 2 newest pre_restore_*.zip
+        let backups_dir = self.data_dir.join("backups");
+        if let Ok(entries) = fs::read_dir(&backups_dir) {
+            let mut pre_restores: Vec<(SystemTime, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if name.starts_with("gdrive_stage_") || name.ends_with(".tmp") {
+                    if fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                } else if name.starts_with("pre_restore_") && name.ends_with(".zip") {
+                    let mtime = fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    pre_restores.push((mtime, p));
+                }
+            }
+            if pre_restores.len() > 2 {
+                pre_restores.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, old_path) in pre_restores.into_iter().skip(2) {
+                    if fs::remove_file(&old_path).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Garbage-collect orphan thumbnails and *.tmp.jpg in thumbs/
+        let thumbs_dir = self.data_dir.join("thumbs");
+        if thumbs_dir.is_dir() {
+            let mut live_thumbs: HashSet<String> = HashSet::new();
+            for sql in [
+                "SELECT file_path FROM images",
+                "SELECT file_path FROM studio_images",
+                "SELECT avatar_image_path FROM book_characters WHERE avatar_image_path IS NOT NULL AND avatar_image_path != ''",
+            ] {
+                if let Ok(mut stmt) = self.conn.prepare(sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        for fp in rows.flatten() {
+                            if let Some(tname) = Self::compute_thumb_filename(&fp) {
+                                live_thumbs.insert(tname);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(entries) = fs::read_dir(&thumbs_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if name.ends_with(".tmp.jpg") || !live_thumbs.contains(&name) {
+                        if fs::remove_file(&p).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Remove orphan book folders under data_dir/books/ that no longer exist in SQLite
+        let books_dir = self.data_dir.join("books");
+        if books_dir.is_dir() {
+            let mut live_book_ids: HashSet<String> = HashSet::new();
+            if let Ok(mut stmt) = self.conn.prepare("SELECT id FROM books") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        live_book_ids.insert(id);
+                    }
+                }
+            }
+            if let Ok(entries) = fs::read_dir(&books_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if let Some(dir_name) = p.file_name().and_then(|n| n.to_str()) {
+                            if !live_book_ids.contains(dir_name) && fs::remove_dir_all(&p).is_ok() {
+                                removed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Remove stale StoryChat temporary folders/files in OS %TEMP% older than 1 hour
+        let one_hour = Duration::from_secs(3600);
+        if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+            let now = SystemTime::now();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_storychat_tmp = name.starts_with("storychat_backup_")
+                    || name.starts_with("storychat_restore_")
+                    || name.starts_with("storychat_gdrive_pull_")
+                    || name.starts_with("storychat_mask_")
+                    || name.starts_with("storychat_comfy_");
+                if !is_storychat_tmp {
+                    continue;
+                }
+                let is_old = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= one_hour);
+                if is_old {
+                    let ok = if p.is_dir() {
+                        fs::remove_dir_all(&p).is_ok()
+                    } else {
+                        fs::remove_file(&p).is_ok()
+                    };
+                    if ok {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+
+        // 6. Clean orphan gdrive_uploaded_files records pointing to deleted files
+        if let Ok(paths) = self.list_gdrive_uploaded_paths() {
+            for fp in paths {
+                if !Path::new(&fp).is_file() {
+                    let _ = self.delete_gdrive_uploaded_record(&fp);
+                }
+            }
+        }
+
+        // 7. Truncate SQLite WAL and optimize query planner stats
+        self.checkpoint_and_optimize();
+        removed
     }
 
     pub fn delete_image(&self, image_id: &str) -> Result<(), String> {
@@ -1744,7 +1943,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, COALESCE(is_favorite, 0), created_at
+                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, COALESCE(is_favorite, 0), COALESCE(generation_params, ''), created_at
                  FROM studio_images
                  ORDER BY created_at DESC",
             )
@@ -1752,6 +1951,12 @@ impl Database {
 
         let rows = stmt
             .query_map([], |row| {
+                let raw_params: String = row.get(9)?;
+                let generation_params = if raw_params.trim().is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<StudioGenerationParams>(&raw_params).ok()
+                };
                 Ok(StudioImage {
                     id: row.get(0)?,
                     file_path: row.get(1)?,
@@ -1762,7 +1967,8 @@ impl Database {
                     width: row.get(6)?,
                     height: row.get(7)?,
                     is_favorite: row.get::<_, i64>(8)? != 0,
-                    created_at: row.get(9)?,
+                    generation_params,
+                    created_at: row.get(10)?,
                 })
             })
             .map_err(|e| format!("Failed to query studio_images: {e}"))?;
@@ -1785,12 +1991,40 @@ impl Database {
         width: i64,
         height: i64,
     ) -> Result<StudioImage, String> {
+        self.insert_studio_image_with_params(
+            id,
+            file_path,
+            prompt,
+            negative_prompt,
+            provider,
+            model_name,
+            width,
+            height,
+            None,
+        )
+    }
+
+    pub fn insert_studio_image_with_params(
+        &self,
+        id: &str,
+        file_path: &str,
+        prompt: &str,
+        negative_prompt: &str,
+        provider: &str,
+        model_name: &str,
+        width: i64,
+        height: i64,
+        generation_params: Option<&StudioGenerationParams>,
+    ) -> Result<StudioImage, String> {
         let now = Utc::now().to_rfc3339();
+        let params_json = generation_params
+            .and_then(|p| serde_json::to_string(p).ok())
+            .unwrap_or_default();
         self.conn
             .execute(
                 "INSERT INTO studio_images (
-                    id, file_path, prompt, negative_prompt, provider, model_name, width, height, is_favorite, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+                    id, file_path, prompt, negative_prompt, provider, model_name, width, height, is_favorite, generation_params, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)",
                 params![
                     id,
                     file_path,
@@ -1800,6 +2034,7 @@ impl Database {
                     model_name,
                     width,
                     height,
+                    params_json,
                     now
                 ],
             )
@@ -1815,6 +2050,7 @@ impl Database {
             width,
             height,
             is_favorite: false,
+            generation_params: generation_params.cloned(),
             created_at: now,
         })
     }
@@ -1822,10 +2058,16 @@ impl Database {
     pub fn get_studio_image(&self, image_id: &str) -> Result<StudioImage, String> {
         self.conn
             .query_row(
-                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, COALESCE(is_favorite, 0), created_at
+                "SELECT id, file_path, prompt, negative_prompt, provider, model_name, width, height, COALESCE(is_favorite, 0), COALESCE(generation_params, ''), created_at
                  FROM studio_images WHERE id = ?1",
                 [image_id],
                 |row| {
+                    let raw_params: String = row.get(9)?;
+                    let generation_params = if raw_params.trim().is_empty() {
+                        None
+                    } else {
+                        serde_json::from_str::<StudioGenerationParams>(&raw_params).ok()
+                    };
                     Ok(StudioImage {
                         id: row.get(0)?,
                         file_path: row.get(1)?,
@@ -1836,7 +2078,8 @@ impl Database {
                         width: row.get(6)?,
                         height: row.get(7)?,
                         is_favorite: row.get::<_, i64>(8)? != 0,
-                        created_at: row.get(9)?,
+                        generation_params,
+                        created_at: row.get(10)?,
                     })
                 },
             )
@@ -2613,6 +2856,51 @@ impl Database {
         Ok(())
     }
 
+    pub fn upsert_gdrive_uploaded_files_batch(
+        &self,
+        rows: &[(String, String, String)],
+        folder_id: &str,
+        uploaded_at: &str,
+    ) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Drive 업로드 트랜잭션 시작 실패: {e}"))?;
+        let res = (|| -> Result<(), String> {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "INSERT INTO gdrive_uploaded_files (file_path, drive_file_id, drive_file_name, folder_id, uploaded_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(file_path) DO UPDATE SET
+                       drive_file_id = excluded.drive_file_id,
+                       drive_file_name = excluded.drive_file_name,
+                       folder_id = excluded.folder_id,
+                       uploaded_at = excluded.uploaded_at",
+                )
+                .map_err(|e| format!("Drive 업로드 기록 준비 실패: {e}"))?;
+            for (lp, did, rname) in rows {
+                stmt.execute(params![lp, did, rname, folder_id, uploaded_at])
+                    .map_err(|e| format!("Drive 업로드 기록 저장 실패: {e}"))?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| format!("Drive 업로드 트랜잭션 커밋 실패: {e}"))?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
     pub fn delete_gdrive_uploaded_record(&self, file_path: &str) -> Result<(), String> {
         self.conn
             .execute(
@@ -2626,18 +2914,12 @@ impl Database {
     pub fn list_gdrive_uploaded_paths(&self) -> Result<Vec<String>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT file_path FROM gdrive_uploaded_files")
+            .prepare_cached("SELECT file_path FROM gdrive_uploaded_files")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for fp in rows.flatten() {
-            if std::path::Path::new(&fp).is_file() {
-                out.push(fp);
-            }
-        }
-        Ok(out)
+        Ok(rows.flatten().collect())
     }
 
     pub fn get_gdrive_uploaded_file_id(&self, file_path: &str) -> Option<(String, String)> {
@@ -2913,6 +3195,68 @@ mod tests {
         assert!(db.get_image("fav1").unwrap().is_favorite);
         assert!(!db.toggle_image_favorite("fav1").unwrap());
         assert!(!db.get_image("fav1").unwrap().is_favorite);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_hygiene_cleans_junk_and_keeps_live_data() {
+        let dir = std::env::temp_dir().join(format!("storychat_hygiene_{}", Uuid::new_v4()));
+        let db = Database::init(dir.clone()).unwrap();
+
+        // Live studio image + its valid thumbnail
+        let studio_file = db.studio_images_dir().unwrap().join("live.png");
+        fs::write(&studio_file, b"live-img").unwrap();
+        let studio_path = studio_file.to_string_lossy().to_string();
+        db.insert_studio_image("s1", &studio_path, "p", "", "comfyui", "m", 768, 1024)
+            .unwrap();
+        let thumbs_dir = dir.join("thumbs");
+        fs::create_dir_all(&thumbs_dir).unwrap();
+        let live_thumb = thumbs_dir.join(Database::compute_thumb_filename(&studio_path).unwrap());
+        let orphan_thumb = thumbs_dir.join("deadbeef00000000.jpg");
+        let tmp_thumb = thumbs_dir.join("deadbeef00000001.tmp.jpg");
+        fs::write(&live_thumb, b"t").unwrap();
+        fs::write(&orphan_thumb, b"o").unwrap();
+        fs::write(&tmp_thumb, b"tmp").unwrap();
+
+        // Old update installer
+        let updates_dir = dir.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let old_exe = updates_dir.join("StoryChat_0.7.0_x64-setup.exe");
+        fs::write(&old_exe, b"exe").unwrap();
+
+        // Backups: 1 gdrive_stage + 3 pre_restore + 1 user backup
+        let backups_dir = dir.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+        let stage_zip = backups_dir.join("gdrive_stage_123.zip");
+        let user_zip = backups_dir.join("StoryChat_Backup_2026.zip");
+        fs::write(&stage_zip, b"s").unwrap();
+        fs::write(&user_zip, b"u").unwrap();
+        for name in ["pre_restore_1.zip", "pre_restore_2.zip", "pre_restore_3.zip"] {
+            fs::write(backups_dir.join(name), b"p").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        // Orphan book dir
+        let orphan_book = dir.join("books").join("deleted-book-id");
+        fs::create_dir_all(&orphan_book).unwrap();
+
+        let cleaned = db.run_storage_hygiene();
+        assert!(cleaned >= 5);
+        assert!(!old_exe.exists());
+        assert!(!orphan_thumb.exists());
+        assert!(!tmp_thumb.exists());
+        assert!(live_thumb.exists());
+        assert!(!stage_zip.exists());
+        assert!(user_zip.exists());
+        assert!(!orphan_book.exists());
+
+        let remaining_pre = fs::read_dir(&backups_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pre_restore_"))
+            .count();
+        assert_eq!(remaining_pre, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

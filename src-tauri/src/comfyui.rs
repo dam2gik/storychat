@@ -2389,6 +2389,48 @@ pub(crate) fn cleanup_comfyui_temp_file(folder_type: &str, subfolder: &str, file
     let _ = cleanup_comfyui_temp_file_in_roots(&roots, folder_type, subfolder, filename);
 }
 
+/// Sweep stale StoryChat-prefixed temp outputs/inputs left behind in ComfyUI folders
+/// (e.g., from cancelled/errored/timed-out generations). Skips files modified within 5 minutes
+/// so any in-flight generation is never affected.
+pub fn sweep_stale_comfyui_storychat_temp_files() -> usize {
+    use std::time::{Duration, SystemTime};
+    let min_age = Duration::from_secs(300);
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+
+    for root in comfyui_candidate_roots() {
+        for (sub, prefix) in [("output", "storychat_"), ("input", "storychat_")] {
+            let dir = root.join(sub);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let lower = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !lower.starts_with(prefix) {
+                    continue;
+                }
+                let is_stale = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= min_age);
+                if is_stale && fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 pub(crate) async fn delete_comfyui_history_entry(client: &reqwest::Client, base: &str, prompt_id: &str) {
     let _ = client
         .post(format!("{base}/history"))

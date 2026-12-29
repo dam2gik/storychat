@@ -175,7 +175,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
     setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
   }, [images]);
 
-  const selectedSet = new Set(selectedIds);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allSelected =
     filteredImages.length > 0 && filteredImages.every((i) => selectedSet.has(i.id));
 
@@ -667,7 +667,7 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                       }
                     }}
                     className={cn(
-                      "group rounded-xl overflow-hidden bg-[#151518] border transition cursor-pointer flex flex-col",
+                      "group rounded-xl overflow-hidden bg-[#151518] border transition cursor-pointer flex flex-col [content-visibility:auto] [contain-intrinsic-size:auto_290px]",
                       selectMode && isSelected
                         ? "border-amber-400 ring-2 ring-amber-400/35"
                         : "border-white/[0.07] hover:border-white/[0.18]"

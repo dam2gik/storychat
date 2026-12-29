@@ -20,9 +20,9 @@ use models::{
     ExportResult, FaceLockStatus, GenerateStudioImageInput, GoogleDriveDetectedFolder,
     GoogleDriveOAuthResult, GoogleDriveRemoteFolder, GoogleDriveSyncResult, LibraryImage,
     LlmStatus, LocalArtEngineStatus,
-    LorebookEntry, Message, RestoreResult, SaveSettingsInput, StoryIdea, StudioImage,
-    ThemeSuggestion, UpdateBookInput, UpdateInfo, UpsertCharacterInput, UpsertLorebookEntryInput,
-    Work,
+    LorebookEntry, Message, RestoreResult, SaveSettingsInput, StoryIdea, StudioGenerationParams,
+    StudioImage, ThemeSuggestion, UpdateBookInput, UpdateInfo, UpsertCharacterInput,
+    UpsertLorebookEntryInput, Work,
 };
 use story_helpers::{
     build_scene_character_consistency, character_matches_text, enrich_book_with_character_sheets,
@@ -1783,6 +1783,21 @@ async fn generate_studio_image(
         prompt_trimmed.clone()
     };
 
+    // Resolve an explicit seed up front so even random-seed images record their exact reproducible seed!
+    let mut resolved_sampling = input.sampling.clone().unwrap_or_default();
+    if provider == "comfyui" {
+        let seed_empty = resolved_sampling
+            .seed
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if seed_empty {
+            let auto_seed = (uuid::Uuid::new_v4().as_u128() as u64) % 900_000_000_000_000
+                + 100_000_000_000_000;
+            resolved_sampling.seed = Some(auto_seed.to_string());
+        }
+    }
+
     let (image_id, saved_path) = if provider == "comfyui" {
         comfyui::generate_image_via_comfyui_with_options(
             Some(&app),
@@ -1795,7 +1810,7 @@ async fn generate_studio_image(
             None,
             None,
             None,
-            input.sampling.as_ref(),
+            Some(&resolved_sampling),
         )
         .await?
     } else {
@@ -1810,8 +1825,24 @@ async fn generate_studio_image(
         .await?
     };
 
+    let saved_params = StudioGenerationParams {
+        lora_name: virtual_book.lora_name.clone().unwrap_or_default(),
+        lora_strength,
+        steps,
+        cfg,
+        seed: resolved_sampling.seed.clone().unwrap_or_default(),
+        sampler: resolved_sampling.sampler.clone().unwrap_or_default(),
+        scheduler: resolved_sampling.scheduler.clone().unwrap_or_default(),
+        refiner: resolved_sampling.refiner.clone().unwrap_or_default(),
+        refiner_switch: resolved_sampling
+            .refiner_switch
+            .map(|v| (v * 100.0).round() as i64)
+            .unwrap_or(80),
+        safe_mode: Some(safe_mode),
+    };
+
     let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-    let inserted = db.insert_studio_image(
+    let inserted = db.insert_studio_image_with_params(
         &image_id,
         &saved_path.to_string_lossy(),
         &prompt_trimmed,
@@ -1820,6 +1851,7 @@ async fn generate_studio_image(
         &model_name,
         width,
         height,
+        Some(&saved_params),
     )?;
     gdrive_sync::trigger_background_sync();
     Ok(inserted)
@@ -2878,6 +2910,28 @@ pub fn run() {
                 }
             });
 
+            // Background storage hygiene: clean old installers, orphan thumbnails, ComfyUI leftovers, and truncate WAL
+            let hygiene_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut total_cleaned = 0usize;
+                    if let Some(state) = hygiene_app.try_state::<AppState>() {
+                        if let Ok(db) = state.db.lock() {
+                            total_cleaned += db.run_storage_hygiene();
+                        }
+                    }
+                    total_cleaned += comfyui::sweep_stale_comfyui_storychat_temp_files();
+                    if total_cleaned > 0 {
+                        local_llm::push_engine_log(
+                            "StorageHygiene",
+                            format!("불필요한 임시·캐시 파일 {total_cleaned}개를 자동 정리했어요."),
+                        );
+                    }
+                })
+                .await;
+            });
+
             // Background Google Drive Auto-Sync scheduler (runs on startup, on data changes, and periodically)
             let sync_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -3029,8 +3083,13 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building StoryChat")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if let Ok(db) = state.db.lock() {
+                        db.checkpoint_and_optimize();
+                    }
+                }
                 comfyui::shutdown_cleanup_comfyui_on_exit();
                 local_llm::shutdown_embedded_llm();
             }
