@@ -385,6 +385,8 @@ impl Database {
             gdrive_oauth_refresh_token: String::new(),
             gdrive_account_email: String::new(),
             gdrive_last_synced_at: String::new(),
+            gdrive_remote_folder_id: String::new(),
+            gdrive_remote_folder_name: String::new(),
         }
     }
 
@@ -621,6 +623,16 @@ impl Database {
             gdrive_last_synced_at: input
                 .gdrive_last_synced_at
                 .unwrap_or(current.gdrive_last_synced_at)
+                .trim()
+                .to_string(),
+            gdrive_remote_folder_id: input
+                .gdrive_remote_folder_id
+                .unwrap_or(current.gdrive_remote_folder_id)
+                .trim()
+                .to_string(),
+            gdrive_remote_folder_name: input
+                .gdrive_remote_folder_name
+                .unwrap_or(current.gdrive_remote_folder_name)
                 .trim()
                 .to_string(),
         };
@@ -2670,6 +2682,8 @@ mod tests {
                 gdrive_oauth_refresh_token: None,
                 gdrive_account_email: None,
                 gdrive_last_synced_at: None,
+                gdrive_remote_folder_id: None,
+                gdrive_remote_folder_name: None,
             })
             .expect("save settings");
 

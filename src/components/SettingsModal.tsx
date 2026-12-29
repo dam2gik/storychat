@@ -203,6 +203,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [gdriveSyncEnabled, setGdriveSyncEnabled] = useState(false);
   const [gdriveSyncMode, setGdriveSyncMode] = useState<"folder" | "oauth">("folder");
   const [gdriveSyncFolder, setGdriveSyncFolder] = useState("");
+  const [gdriveRemoteFolderId, setGdriveRemoteFolderId] = useState("");
+  const [gdriveRemoteFolderName, setGdriveRemoteFolderName] = useState("");
   const [gdriveSyncIntervalMins, setGdriveSyncIntervalMins] = useState(5);
   const [gdriveOauthClientId, setGdriveOauthClientId] = useState("");
   const [gdriveOauthClientSecret, setGdriveOauthClientSecret] = useState("");
@@ -299,6 +301,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setGdriveSyncEnabled(settings.gdriveSyncEnabled ?? false);
       setGdriveSyncMode(settings.gdriveSyncMode === "oauth" ? "oauth" : "folder");
       setGdriveSyncFolder(settings.gdriveSyncFolder || "");
+      setGdriveRemoteFolderId(settings.gdriveRemoteFolderId || "");
+      setGdriveRemoteFolderName(settings.gdriveRemoteFolderName || "");
       setGdriveSyncIntervalMins(settings.gdriveSyncIntervalMins || 5);
       setGdriveOauthClientId(settings.gdriveOauthClientId || "");
       setGdriveOauthClientSecret(settings.gdriveOauthClientSecret || "");
@@ -478,6 +482,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     gdriveSyncEnabled,
     gdriveSyncMode,
     gdriveSyncFolder: gdriveSyncFolder.trim(),
+    gdriveRemoteFolderId: gdriveRemoteFolderId.trim(),
+    gdriveRemoteFolderName: gdriveRemoteFolderName.trim(),
     gdriveSyncIntervalMins,
     gdriveOauthClientId: gdriveOauthClientId.trim(),
     gdriveOauthClientSecret: gdriveOauthClientSecret.trim(),
@@ -975,6 +981,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   enabled={gdriveSyncEnabled}
                   mode={gdriveSyncMode}
                   folder={gdriveSyncFolder}
+                  remoteFolderId={gdriveRemoteFolderId}
+                  remoteFolderName={gdriveRemoteFolderName}
                   intervalMins={gdriveSyncIntervalMins}
                   clientId={gdriveOauthClientId}
                   clientSecret={gdriveOauthClientSecret}
@@ -983,6 +991,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onChangeEnabled={setGdriveSyncEnabled}
                   onChangeMode={setGdriveSyncMode}
                   onChangeFolder={setGdriveSyncFolder}
+                  onChangeRemoteFolder={(id, name) => {
+                    setGdriveRemoteFolderId(id);
+                    setGdriveRemoteFolderName(name);
+                  }}
                   onChangeIntervalMins={setGdriveSyncIntervalMins}
                   onChangeClientId={setGdriveOauthClientId}
                   onChangeClientSecret={setGdriveOauthClientSecret}

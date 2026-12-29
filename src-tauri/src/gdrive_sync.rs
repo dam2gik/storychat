@@ -1,12 +1,14 @@
 use crate::backup::{count_db_stats, create_full_backup, rebase_db_file_paths, restore_full_backup};
 use crate::db::Database;
 use crate::models::{
-    AppSettings, GoogleDriveDetectedFolder, GoogleDriveOAuthResult, GoogleDriveSyncResult,
+    AppSettings, GoogleDriveDetectedFolder, GoogleDriveOAuthResult, GoogleDriveRemoteFolder,
+    GoogleDriveSyncResult,
 };
 use chrono::Utc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -234,6 +236,8 @@ fn preserve_local_cloud_settings_after_restore(
         s.gdrive_oauth_refresh_token = prev_settings.gdrive_oauth_refresh_token.clone();
         s.gdrive_account_email = prev_settings.gdrive_account_email.clone();
         s.gdrive_last_synced_at = synced_at.to_string();
+        s.gdrive_remote_folder_id = prev_settings.gdrive_remote_folder_id.clone();
+        s.gdrive_remote_folder_name = prev_settings.gdrive_remote_folder_name.clone();
         // Also preserve local API keys if restored settings had them stripped
         if s.llm_api_key.is_empty() {
             s.llm_api_key = prev_settings.llm_api_key.clone();
@@ -592,7 +596,9 @@ pub async fn start_gdrive_oauth_login(
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     let state_token = Uuid::new_v4().to_string();
 
-    let scope = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
+    // Request full `drive` scope so users can browse/select ANY existing folder in their Google Drive,
+    // create subfolders, and upload individual PNG/JPG images directly into their chosen folder.
+    let scope = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email";
     let auth_url = format!(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}",
         url_encode(cid),
@@ -704,11 +710,29 @@ pub async fn start_gdrive_oauth_login(
         .get("access_token")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "액세스 토큰이 응답에 없어요.".to_string())?;
-    let refresh_token = token_json
+    let granted_scope = token_json
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !granted_scope.is_empty() && !granted_scope.contains("drive") {
+        return Err("구글 로그인 동의 화면에서 Google Drive 접근 권한이 체크되지 않았어요. 다시 로그인할 때 Google Drive 권한 체크박스를 꼭 선택해 주세요.".to_string());
+    }
+    let mut refresh_token = token_json
         .get("refresh_token")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    if refresh_token.is_empty() {
+        if let Ok(db) = db_mutex.lock() {
+            if let Ok(prev) = db.get_settings() {
+                if prev.gdrive_oauth_client_id.trim() == cid
+                    && !prev.gdrive_oauth_refresh_token.trim().is_empty()
+                {
+                    refresh_token = prev.gdrive_oauth_refresh_token;
+                }
+            }
+        }
+    }
 
     if refresh_token.is_empty() {
         return Err("구글 리프레시 토큰을 받지 못했어요. Google 계정 권한 설정에서 StoryChat을 해제한 뒤 다시 로그인해 주세요.".to_string());
@@ -785,6 +809,79 @@ async fn refresh_oauth_access_token(settings: &AppSettings) -> Result<String, St
         .ok_or_else(|| "액세스 토큰을 받지 못했어요.".to_string())
 }
 
+fn format_gdrive_api_error(action: &str, status: reqwest::StatusCode, body: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let reason = parsed
+        .as_ref()
+        .and_then(|v| v.pointer("/error/errors/0/reason"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let lower_msg = message.to_lowercase();
+
+    if reason == "accessNotConfigured"
+        || lower_msg.contains("has not been used in project")
+        || lower_msg.contains("is disabled")
+    {
+        return format!(
+            "{action} 실패 (403): Google Cloud 프로젝트에서 'Google Drive API'가 아직 사용 설정되지 않았어요. Google Cloud Console → API 및 서비스 → 라이브러리에서 'Google Drive API'를 [사용]으로 켠 뒤 1분 후 다시 시도해 주세요."
+        );
+    }
+    if reason == "insufficientPermissions"
+        || lower_msg.contains("insufficient authentication scopes")
+    {
+        return format!(
+            "{action} 실패 (403): Google Drive 폴더 조회·업로드 권한이 부족해요. [연결 해제] 후 다시 로그인하면서 Google Drive 권한 체크박스를 모두 허용해 주세요."
+        );
+    }
+    if reason == "storageQuotaExceeded" {
+        return format!("{action} 실패 (403): Google Drive 저장 공간이 부족해요.");
+    }
+    if status.as_u16() == 404 || reason == "notFound" {
+        return format!(
+            "{action} 실패 (404): 지정한 Google Drive 폴더를 찾을 수 없어요. 폴더를 다시 선택해 주세요."
+        );
+    }
+    if !message.is_empty() {
+        return format!("{action} 오류 (HTTP {}): {message}", status);
+    }
+    format!("{action} 오류 (HTTP {})", status)
+}
+
+fn image_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("mp4") => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+fn sanitize_drive_filename_prefix(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.trim().chars().take(28).collect()
+}
+
 async fn gdrive_find_file(
     token: &str,
     name: &str,
@@ -805,8 +902,10 @@ async fn gdrive_find_file(
         .send()
         .await
         .map_err(|e| format!("Google Drive 조회 실패: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Google Drive 조회 오류 (HTTP {})", resp.status()));
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_gdrive_api_error("Google Drive 조회", status, &body));
     }
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
     Ok(val
@@ -815,42 +914,245 @@ async fn gdrive_find_file(
         .map(|s| s.to_string()))
 }
 
-async fn gdrive_ensure_sync_folder(token: &str) -> Result<String, String> {
-    if let Some(id) = gdrive_find_file(token, "StoryChat_Sync", None, true).await? {
-        return Ok(id);
+async fn gdrive_create_folder_raw(
+    token: &str,
+    name: &str,
+    parent_id: Option<&str>,
+) -> Result<GoogleDriveRemoteFolder, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("만들 폴더 이름을 입력해 주세요.".to_string());
+    }
+    let mut payload = json!({
+        "name": trimmed,
+        "mimeType": "application/vnd.google-apps.folder"
+    });
+    if let Some(pid) = parent_id.filter(|s| !s.trim().is_empty() && *s != "root") {
+        payload["parents"] = json!([pid]);
     }
     let resp = gdrive_http_client()
         .post("https://www.googleapis.com/drive/v3/files")
         .bearer_auth(token)
-        .json(&json!({
-            "name": "StoryChat_Sync",
-            "mimeType": "application/vnd.google-apps.folder"
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|e| format!("Google Drive 폴더 생성 실패: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Google Drive 폴더 생성 오류 (HTTP {})", resp.status()));
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_gdrive_api_error("Google Drive 폴더 생성", status, &body));
     }
     let val: Value = resp.json().await.map_err(|e| e.to_string())?;
-    val.get("id")
+    let id = val
+        .get("id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| "Google Drive 폴더 ID를 받지 못했어요.".to_string())
+        .ok_or_else(|| "Google Drive 폴더 ID를 받지 못했어요.".to_string())?;
+    let created_name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(trimmed)
+        .to_string();
+    Ok(GoogleDriveRemoteFolder {
+        id,
+        name: created_name,
+    })
 }
 
-async fn gdrive_upload_or_update_file(
+pub async fn list_remote_folders(
+    db_mutex: &Mutex<Database>,
+    parent_id: Option<&str>,
+) -> Result<Vec<GoogleDriveRemoteFolder>, String> {
+    let settings = {
+        let db = db_mutex.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?
+    };
+    let token = refresh_oauth_access_token(&settings).await?;
+    let parent = parent_id
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("root");
+    let q = format!(
+        "'{}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+        parent.replace('\'', "\\'")
+    );
+    let resp = gdrive_http_client()
+        .get("https://www.googleapis.com/drive/v3/files")
+        .bearer_auth(&token)
+        .query(&[
+            ("q", q.as_str()),
+            ("orderBy", "name"),
+            ("pageSize", "100"),
+            ("fields", "files(id,name)"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive 폴더 목록 조회 실패: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_gdrive_api_error("Google Drive 폴더 목록 조회", status, &body));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let mut folders = Vec::new();
+    if let Some(arr) = val.get("files").and_then(|f| f.as_array()) {
+        for item in arr {
+            if let (Some(id), Some(name)) = (
+                item.get("id").and_then(|v| v.as_str()),
+                item.get("name").and_then(|v| v.as_str()),
+            ) {
+                folders.push(GoogleDriveRemoteFolder {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                });
+            }
+        }
+    }
+    Ok(folders)
+}
+
+pub async fn create_remote_folder(
+    db_mutex: &Mutex<Database>,
+    name: &str,
+    parent_id: Option<&str>,
+) -> Result<GoogleDriveRemoteFolder, String> {
+    let settings = {
+        let db = db_mutex.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?
+    };
+    let token = refresh_oauth_access_token(&settings).await?;
+    gdrive_create_folder_raw(&token, name, parent_id).await
+}
+
+async fn gdrive_list_existing_files(
+    token: &str,
+    folder_id: &str,
+) -> Result<HashMap<String, (String, u64)>, String> {
+    let mut map: HashMap<String, (String, u64)> = HashMap::new();
+    let mut page_token: Option<String> = None;
+    let q = format!(
+        "'{}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+        folder_id.replace('\'', "\\'")
+    );
+    loop {
+        let mut params = vec![
+            ("q", q.clone()),
+            ("pageSize", "1000".to_string()),
+            ("fields", "nextPageToken,files(id,name,size)".to_string()),
+        ];
+        if let Some(ref pt) = page_token {
+            params.push(("pageToken", pt.clone()));
+        }
+        let resp = gdrive_http_client()
+            .get("https://www.googleapis.com/drive/v3/files")
+            .bearer_auth(token)
+            .query(&params)
+            .send()
+            .await
+            .map_err(|e| format!("Google Drive 파일 목록 조회 실패: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format_gdrive_api_error("Google Drive 파일 목록 조회", status, &body));
+        }
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(arr) = val.get("files").and_then(|f| f.as_array()) {
+            for item in arr {
+                if let (Some(id), Some(name)) = (
+                    item.get("id").and_then(|v| v.as_str()),
+                    item.get("name").and_then(|v| v.as_str()),
+                ) {
+                    let size = item
+                        .get("size")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    map.insert(name.to_string(), (id.to_string(), size));
+                }
+            }
+        }
+        match val.get("nextPageToken").and_then(|v| v.as_str()) {
+            Some(next) if !next.is_empty() => page_token = Some(next.to_string()),
+            _ => break,
+        }
+    }
+    Ok(map)
+}
+
+async fn gdrive_ensure_target_image_folder(
+    db_mutex: &Mutex<Database>,
+    token: &str,
+    settings: &AppSettings,
+) -> Result<(String, String), String> {
+    let saved_id = settings.gdrive_remote_folder_id.trim();
+    if !saved_id.is_empty() {
+        let resp = gdrive_http_client()
+            .get(format!("https://www.googleapis.com/drive/v3/files/{saved_id}"))
+            .bearer_auth(token)
+            .query(&[("fields", "id,name,trashed")])
+            .send()
+            .await
+            .map_err(|e| format!("Google Drive 폴더 확인 실패: {e}"))?;
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                let trashed = val.get("trashed").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !trashed {
+                    let label = if !settings.gdrive_remote_folder_name.trim().is_empty() {
+                        settings.gdrive_remote_folder_name.trim().to_string()
+                    } else {
+                        val.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("StoryChat_Images")
+                            .to_string()
+                    };
+                    return Ok((saved_id.to_string(), label));
+                }
+            }
+        } else {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 403 {
+                return Err(format_gdrive_api_error("Google Drive 폴더 확인", status, &body));
+            }
+        }
+    }
+
+    // Default folder: StoryChat_Images in root
+    let folder_id = if let Some(existing) =
+        gdrive_find_file(token, "StoryChat_Images", Some("root"), true).await?
+    {
+        existing
+    } else {
+        gdrive_create_folder_raw(token, "StoryChat_Images", Some("root"))
+            .await?
+            .id
+    };
+    let folder_label = "내 드라이브 / StoryChat_Images".to_string();
+    if let Ok(db) = db_mutex.lock() {
+        if let Ok(mut s) = db.get_settings() {
+            s.gdrive_remote_folder_id = folder_id.clone();
+            s.gdrive_remote_folder_name = folder_label.clone();
+            if let Ok(payload) = serde_json::to_string_pretty(&s) {
+                let _ = fs::write(db.settings_json_path(), payload.as_bytes());
+            }
+        }
+    }
+    Ok((folder_id, folder_label))
+}
+
+async fn gdrive_upload_file_bytes(
     token: &str,
     folder_id: &str,
     file_name: &str,
     content_type: &str,
     bytes: Vec<u8>,
+    existing_id: Option<&str>,
 ) -> Result<(), String> {
     let client = gdrive_http_client();
-    if let Some(existing_id) = gdrive_find_file(token, file_name, Some(folder_id), false).await? {
+    if let Some(eid) = existing_id {
         let resp = client
             .patch(format!(
-                "https://www.googleapis.com/upload/drive/v3/files/{existing_id}?uploadType=media"
+                "https://www.googleapis.com/upload/drive/v3/files/{eid}?uploadType=media"
             ))
             .bearer_auth(token)
             .header("Content-Type", content_type)
@@ -858,8 +1160,10 @@ async fn gdrive_upload_or_update_file(
             .send()
             .await
             .map_err(|e| format!("Google Drive 업로드 실패: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Google Drive 파일 갱신 오류 (HTTP {})", resp.status()));
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format_gdrive_api_error("Google Drive 파일 갱신", status, &body));
         }
         return Ok(());
     }
@@ -890,9 +1194,11 @@ async fn gdrive_upload_or_update_file(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("Google Drive 파일 생성 실패: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Google Drive 업로드 오류 (HTTP {})", resp.status()));
+        .map_err(|e| format!("Google Drive 파일 업로드 실패: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_gdrive_api_error("Google Drive 이미지 업로드", status, &body));
     }
     Ok(())
 }
@@ -906,8 +1212,10 @@ async fn gdrive_download_file(token: &str, file_id: &str) -> Result<Vec<u8>, Str
         .send()
         .await
         .map_err(|e| format!("Google Drive 다운로드 실패: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Google Drive 다운로드 오류 (HTTP {})", resp.status()));
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_gdrive_api_error("Google Drive 다운로드", status, &body));
     }
     resp.bytes()
         .await
@@ -915,40 +1223,174 @@ async fn gdrive_download_file(token: &str, file_id: &str) -> Result<Vec<u8>, Str
         .map_err(|e| format!("Google Drive 파일 읽기 실패: {e}"))
 }
 
+fn collect_local_images_for_upload(
+    db: &Database,
+    specific_paths: Option<&[String]>,
+) -> Vec<(PathBuf, String)> {
+    let mut items: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_names: HashMap<String, usize> = HashMap::new();
+    let mut push_file = |path: PathBuf, prefix: Option<&str>| {
+        if !path.is_file() {
+            return;
+        }
+        let Some(orig_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let base_name = match prefix {
+            Some(p) if !p.is_empty() && !orig_name.starts_with(p) => format!("{p}_{orig_name}"),
+            _ => orig_name.to_string(),
+        };
+        let final_name = if let Some(count) = seen_names.get_mut(&base_name) {
+            *count += 1;
+            let stem = Path::new(&base_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image");
+            let ext = Path::new(&base_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("png");
+            format!("{stem}_{count}.{ext}")
+        } else {
+            seen_names.insert(base_name.clone(), 0);
+            base_name
+        };
+        items.push((path, final_name));
+    };
+
+    if let Some(paths) = specific_paths {
+        for raw in paths {
+            let p = PathBuf::from(raw.trim());
+            push_file(p, None);
+        }
+        return items;
+    }
+
+    // 1. Studio images
+    if let Ok(mut stmt) = db
+        .conn
+        .prepare("SELECT file_path FROM studio_images ORDER BY created_at ASC")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for fp in rows.flatten() {
+                push_file(PathBuf::from(fp), Some("studio"));
+            }
+        }
+    }
+
+    // 2. Book images (prefix with book title for easy browsing in Google Drive)
+    if let Ok(mut stmt) = db.conn.prepare(
+        "SELECT i.file_path, b.title FROM images i LEFT JOIN books b ON b.id = i.book_id ORDER BY i.created_at ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        }) {
+            for row in rows.flatten() {
+                let prefix = row
+                    .1
+                    .as_deref()
+                    .map(sanitize_drive_filename_prefix)
+                    .filter(|s| !s.is_empty());
+                push_file(PathBuf::from(row.0), prefix.as_deref());
+            }
+        }
+    }
+
+    items
+}
+
+async fn upload_images_via_oauth(
+    db_mutex: &Mutex<Database>,
+    settings: &AppSettings,
+    specific_paths: Option<&[String]>,
+) -> Result<GoogleDriveSyncResult, String> {
+    let token = refresh_oauth_access_token(settings).await?;
+    let (folder_id, folder_label) =
+        gdrive_ensure_target_image_folder(db_mutex, &token, settings).await?;
+
+    let (items, book_count, message_count, total_db_images) = {
+        let db = db_mutex.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let items = collect_local_images_for_upload(&db, specific_paths);
+        let (bc, mc, ic, sc) = count_db_stats(&db.conn);
+        (items, bc, mc, ic + sc)
+    };
+
+    if items.is_empty() {
+        let now = Utc::now().to_rfc3339();
+        return Ok(GoogleDriveSyncResult {
+            status: "ok".to_string(),
+            mode: "oauth".to_string(),
+            direction: "push".to_string(),
+            detail: "업로드할 이미지가 아직 없어요. 이미지를 먼저 생성해 주세요.".to_string(),
+            last_synced_at: now,
+            reloaded: false,
+            book_count,
+            message_count,
+            image_count: total_db_images,
+        });
+    }
+
+    let existing_map = gdrive_list_existing_files(&token, &folder_id).await?;
+    let mut uploaded = 0usize;
+    let mut skipped = 0usize;
+
+    for (local_path, remote_name) in &items {
+        let local_size = fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+        let existing_id = match existing_map.get(remote_name) {
+            Some((_, remote_size)) if *remote_size == local_size && local_size > 0 => {
+                skipped += 1;
+                continue;
+            }
+            Some((id, _)) => Some(id.as_str()),
+            None => None,
+        };
+        let bytes = fs::read(local_path)
+            .map_err(|e| format!("이미지 파일 읽기 실패 ({}): {e}", local_path.display()))?;
+        let mime = image_mime_type(local_path);
+        gdrive_upload_file_bytes(&token, &folder_id, remote_name, mime, bytes, existing_id).await?;
+        uploaded += 1;
+    }
+
+    let now = Utc::now().to_rfc3339();
+    if let Ok(db) = db_mutex.lock() {
+        update_last_synced_in_settings(&db, &now);
+    }
+
+    let detail = if uploaded > 0 {
+        if skipped > 0 {
+            format!(
+                "Google Drive 「{folder_label}」에 새 이미지 {uploaded}장 업로드 완료 (기존 {skipped}장 유지)"
+            )
+        } else {
+            format!("Google Drive 「{folder_label}」에 이미지 {uploaded}장 업로드 완료!")
+        }
+    } else {
+        format!("Google Drive 「{folder_label}」가 이미 최신 상태예요 (이미지 {skipped}장)")
+    };
+
+    Ok(GoogleDriveSyncResult {
+        status: "ok".to_string(),
+        mode: "oauth".to_string(),
+        direction: "push".to_string(),
+        detail,
+        last_synced_at: now,
+        reloaded: false,
+        book_count,
+        message_count,
+        image_count: uploaded + skipped,
+    })
+}
+
 async fn sync_oauth_smart(
     db_mutex: &Mutex<Database>,
     settings: &AppSettings,
     direction: &str,
 ) -> Result<GoogleDriveSyncResult, String> {
-    let token = refresh_oauth_access_token(settings).await?;
-    let folder_id = gdrive_ensure_sync_folder(&token).await?;
-
-    let remote_meta: Option<SyncMeta> =
-        if let Some(meta_id) = gdrive_find_file(&token, "sync_meta.json", Some(&folder_id), false).await? {
-            gdrive_download_file(&token, &meta_id)
-                .await
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-        } else {
-            None
+    if direction == "pull" {
+        let token = refresh_oauth_access_token(settings).await?;
+        let Some(folder_id) = gdrive_find_file(&token, "StoryChat_Sync", None, true).await? else {
+            return Err("Google Drive에 저장된 전체 백업(StoryChat_Sync)이 아직 없어요.".to_string());
         };
-
-    let chosen_dir = if direction == "push" || direction == "pull" {
-        direction
-    } else {
-        let local_latest_ts = {
-            let db = db_mutex.lock().map_err(|_| "DB lock poisoned".to_string())?;
-            latest_local_db_timestamp(&db.conn)
-        };
-        decide_auto_direction(
-            remote_meta.as_ref(),
-            &local_latest_ts,
-            &settings.gdrive_last_synced_at,
-            &current_device_id(),
-        )
-    };
-
-    if chosen_dir == "pull" {
         let Some(zip_id) =
             gdrive_find_file(&token, "storychat_sync_latest.zip", Some(&folder_id), false).await?
         else {
@@ -982,69 +1424,68 @@ async fn sync_oauth_smart(
         });
     }
 
-    // Push via ZIP backup
-    let (zip_path, book_count, message_count, image_count, studio_count) = {
+    // Default ("auto" or "push"): upload actual image files (PNG/JPG/WebP) directly into the user's chosen Drive folder!
+    upload_images_via_oauth(db_mutex, settings, None).await
+}
+
+/// Upload specific image files (or all local images when `file_paths` is None) straight to Google Drive.
+pub async fn upload_images_to_gdrive(
+    db_mutex: &Mutex<Database>,
+    file_paths: Option<Vec<String>>,
+) -> Result<GoogleDriveSyncResult, String> {
+    let _guard = sync_lock().lock().await;
+    let settings = {
         let db = db_mutex.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let bk = create_full_backup(&db, "backups", Some("gdrive_stage"))?;
-        (
-            PathBuf::from(bk.path),
-            bk.book_count,
-            bk.message_count,
-            bk.image_count,
-            bk.studio_image_count,
-        )
+        db.get_settings()?
     };
-    let zip_bytes = fs::read(&zip_path).map_err(|e| format!("동기화 ZIP 읽기 실패: {e}"))?;
-    let _ = fs::remove_file(&zip_path);
 
-    let now = Utc::now().to_rfc3339();
-    gdrive_upload_or_update_file(
-        &token,
-        &folder_id,
-        "storychat_sync_latest.zip",
-        "application/zip",
-        zip_bytes,
-    )
-    .await?;
-
-    let meta = SyncMeta {
-        schema_version: 1,
-        updated_at: now.clone(),
-        device_id: current_device_id(),
-        book_count,
-        message_count,
-        image_count,
-        studio_image_count: studio_count,
+    let res = if settings.gdrive_sync_mode == "oauth"
+        || !settings.gdrive_oauth_refresh_token.trim().is_empty()
+    {
+        upload_images_via_oauth(db_mutex, &settings, file_paths.as_deref()).await
+    } else {
+        let folder = settings.gdrive_sync_folder.trim().to_string();
+        if folder.is_empty() {
+            return Err("먼저 환경 설정 → 일반에서 Google 계정 로그인 또는 Google Drive 폴더를 설정해 주세요.".to_string());
+        }
+        if let Some(ref paths) = file_paths {
+            let target_dir = PathBuf::from(&folder).join("images");
+            fs::create_dir_all(&target_dir)
+                .map_err(|e| format!("Google Drive 이미지 폴더 생성 실패: {e}"))?;
+            let mut copied = 0usize;
+            for raw in paths {
+                let p = PathBuf::from(raw.trim());
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        fs::copy(&p, target_dir.join(name))
+                            .map_err(|e| format!("이미지 복사 실패: {e}"))?;
+                        copied += 1;
+                    }
+                }
+            }
+            let now = Utc::now().to_rfc3339();
+            Ok(GoogleDriveSyncResult {
+                status: "ok".to_string(),
+                mode: "folder".to_string(),
+                direction: "push".to_string(),
+                detail: format!("Google Drive 폴더에 이미지 {copied}장 저장 완료!"),
+                last_synced_at: now,
+                reloaded: false,
+                book_count: 0,
+                message_count: 0,
+                image_count: copied,
+            })
+        } else {
+            push_to_sync_folder(db_mutex, Path::new(&folder))
+        }
     };
-    let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap_or_default();
-    gdrive_upload_or_update_file(
-        &token,
-        &folder_id,
-        "sync_meta.json",
-        "application/json",
-        meta_bytes,
-    )
-    .await?;
 
-    if let Ok(db) = db_mutex.lock() {
-        update_last_synced_in_settings(&db, &now);
+    if let Ok(ref ok) = res {
+        crate::local_llm::push_engine_log("GoogleDrive", ok.detail.clone());
+    } else if let Err(ref err) = res {
+        crate::local_llm::push_engine_log("GoogleDrive", format!("업로드 실패: {err}"));
     }
-
-    Ok(GoogleDriveSyncResult {
-        status: "ok".to_string(),
-        mode: "oauth".to_string(),
-        direction: "push".to_string(),
-        detail: format!(
-            "Google Drive 클라우드 업로드 완료 (책 {}권 · 이미지 {}장)",
-            book_count,
-            image_count + studio_count
-        ),
-        last_synced_at: now,
-        reloaded: false,
-        book_count,
-        message_count,
-        image_count: image_count + studio_count,
-    })
+    res
 }
 
 /// Unified entry point for both Folder and OAuth Google Drive sync (`direction`: "auto" | "push" | "pull").
@@ -1191,5 +1632,30 @@ mod gdrive_tests {
             ),
             "push"
         );
+    }
+
+    #[test]
+    fn formats_google_drive_403_errors_and_detects_image_mimes() {
+        let disabled_body = r#"{"error":{"code":403,"message":"Google Drive API has not been used in project 123 before or it is disabled.","errors":[{"reason":"accessNotConfigured"}]}}"#;
+        let msg1 = format_gdrive_api_error(
+            "Google Drive 조회",
+            reqwest::StatusCode::FORBIDDEN,
+            disabled_body,
+        );
+        assert!(msg1.contains("Google Drive API"));
+        assert!(msg1.contains("사용"));
+
+        let scope_body = r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"reason":"insufficientPermissions"}]}}"#;
+        let msg2 = format_gdrive_api_error(
+            "Google Drive 폴더 목록 조회",
+            reqwest::StatusCode::FORBIDDEN,
+            scope_body,
+        );
+        assert!(msg2.contains("권한"));
+        assert!(msg2.contains("연결 해제"));
+
+        assert_eq!(image_mime_type(Path::new("a.png")), "image/png");
+        assert_eq!(image_mime_type(Path::new("b.JPG")), "image/jpeg");
+        assert_eq!(image_mime_type(Path::new("c.webp")), "image/webp");
     }
 }

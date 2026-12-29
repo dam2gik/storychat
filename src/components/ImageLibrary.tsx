@@ -3,6 +3,7 @@ import {
   BookmarkCheck,
   Check,
   CheckSquare,
+  CloudUpload,
   FileArchive,
   Film,
   FolderDown,
@@ -25,7 +26,7 @@ import {
   type ExportImagesResult,
   type LibraryImage,
 } from "../types";
-import { toAssetUrl } from "../api";
+import { api, toAssetUrl } from "../api";
 import { ThumbImg } from "./ThumbImg";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -94,6 +95,8 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
   const [deletingBulk, setDeletingBulk] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<"folder" | "zip" | null>(null);
   const [exportNotice, setExportNotice] = useState<ExportImagesResult | null>(null);
+  const [uploadingDrive, setUploadingDrive] = useState(false);
+  const [driveNotice, setDriveNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [filterMode, setFilterMode] = useState<"all" | "favorites" | "motion">("all");
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -209,6 +212,23 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
       }
     } finally {
       setExportingFormat(null);
+    }
+  };
+
+  const handleUploadToDrive = async (filePaths: string[]) => {
+    if (filePaths.length === 0 || uploadingDrive) return;
+    setUploadingDrive(true);
+    setDriveNotice(null);
+    try {
+      const res = await api.uploadImagesToGdrive(filePaths);
+      setDriveNotice({ kind: "ok", text: res.detail });
+    } catch (e) {
+      setDriveNotice({
+        kind: "err",
+        text: typeof e === "string" ? e : "Google Drive 업로드에 실패했어요.",
+      });
+    } finally {
+      setUploadingDrive(false);
     }
   };
 
@@ -328,6 +348,26 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                       )}
                       <span>ZIP 추출</span>
                     </Button>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={selectedIds.length === 0 || uploadingDrive}
+                      onClick={() => {
+                        const paths = images
+                          .filter((i) => selectedSet.has(i.id))
+                          .map((i) => i.filePath);
+                        void handleUploadToDrive(paths);
+                      }}
+                      title="선택한 이미지를 설정된 Google Drive 폴더에 PNG/JPG 그대로 업로드"
+                      className="h-7 px-2.5"
+                    >
+                      {uploadingDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                      ) : (
+                        <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                      )}
+                      <span>Drive 올리기</span>
+                    </Button>
                     {selectedIds.length === 1 && (
                       <>
                         <Button
@@ -391,6 +431,23 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                     <Button
                       size="xs"
                       variant="outline"
+                      disabled={uploadingDrive || images.length === 0}
+                      onClick={() =>
+                        void handleUploadToDrive(images.map((i) => i.filePath))
+                      }
+                      title="이 책의 이미지를 Google Drive 폴더에 업로드 (이미 올린 파일은 자동 건너뜀)"
+                      className="h-7 px-2.5"
+                    >
+                      {uploadingDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                      ) : (
+                        <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                      )}
+                      <span>Drive 올리기</span>
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
                       onClick={() => {
                         setSelectMode(true);
                         setSelectedIds([]);
@@ -414,6 +471,27 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                   </>
                 )}
               </div>
+            </div>
+          )}
+
+          {driveNotice && (
+            <div
+              className={cn(
+                "flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11.5px]",
+                driveNotice.kind === "ok"
+                  ? "bg-sky-950/35 border-sky-500/30 text-sky-100"
+                  : "bg-rose-950/40 border-rose-500/30 text-rose-200"
+              )}
+            >
+              <div className="min-w-0 break-words">{driveNotice.text}</div>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                onClick={() => setDriveNotice(null)}
+                className="h-6 w-6 shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </Button>
             </div>
           )}
 
@@ -762,6 +840,19 @@ export const ImageLibrary: React.FC<ImageLibraryProps> = ({
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>다시 그리기</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={uploadingDrive}
+                  onClick={() => void handleUploadToDrive([previewImage.filePath])}
+                >
+                  {uploadingDrive ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                  )}
+                  <span>Drive 올리기</span>
                 </Button>
                 <Button
                   size="sm"

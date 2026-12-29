@@ -4,6 +4,7 @@ import {
   BookUp,
   Check,
   CheckSquare,
+  CloudUpload,
   Copy,
   Eye,
   EyeOff,
@@ -214,6 +215,8 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
   const [deletingBulk, setDeletingBulk] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<"folder" | "zip" | null>(null);
   const [exportNotice, setExportNotice] = useState<ExportImagesResult | null>(null);
+  const [uploadingDrive, setUploadingDrive] = useState(false);
+  const [driveNotice, setDriveNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [filterMode, setFilterMode] = useState<"all" | "favorites" | "motion">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [sendTargetImg, setSendTargetImg] = useState<StudioImage | null>(null);
@@ -376,6 +379,23 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
       }
     } finally {
       setExportingFormat(null);
+    }
+  };
+
+  const handleUploadToDrive = async (filePaths: string[] | null) => {
+    if (uploadingDrive) return;
+    setUploadingDrive(true);
+    setDriveNotice(null);
+    try {
+      const res = await api.uploadImagesToGdrive(filePaths);
+      setDriveNotice({ kind: "ok", text: res.detail });
+    } catch (e) {
+      setDriveNotice({
+        kind: "err",
+        text: typeof e === "string" ? e : "Google Drive 업로드에 실패했어요.",
+      });
+    } finally {
+      setUploadingDrive(false);
     }
   };
 
@@ -879,6 +899,26 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                       </Button>
                       <Button
                         size="xs"
+                        variant="secondary"
+                        disabled={selectedIds.length === 0 || uploadingDrive}
+                        onClick={() => {
+                          const paths = images
+                            .filter((i) => selectedSet.has(i.id))
+                            .map((i) => i.filePath);
+                          void handleUploadToDrive(paths);
+                        }}
+                        title="선택한 이미지를 설정된 Google Drive 폴더에 PNG/JPG 그대로 업로드"
+                        className="h-7 px-2.5"
+                      >
+                        {uploadingDrive ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                        ) : (
+                          <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                        )}
+                        <span>Drive 올리기</span>
+                      </Button>
+                      <Button
+                        size="xs"
                         variant="destructive"
                         disabled={selectedIds.length === 0 || deletingBulk}
                         onClick={() => void handleBulkDelete()}
@@ -907,6 +947,23 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                     </>
                   ) : (
                     <>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={uploadingDrive}
+                        onClick={() =>
+                          void handleUploadToDrive(images.map((i) => i.filePath))
+                        }
+                        title="스튜디오 이미지를 Google Drive 폴더에 업로드 (이미 올린 파일은 자동 건너뜀)"
+                        className="h-7 px-2.5"
+                      >
+                        {uploadingDrive ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                        ) : (
+                          <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                        )}
+                        <span>Drive 올리기</span>
+                      </Button>
                       <Button
                         size="xs"
                         variant="outline"
@@ -946,6 +1003,27 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
               </div>
             </div>
           </div>
+
+          {driveNotice && (
+            <div
+              className={cn(
+                "flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11.5px]",
+                driveNotice.kind === "ok"
+                  ? "bg-sky-950/35 border-sky-500/30 text-sky-100"
+                  : "bg-rose-950/40 border-rose-500/30 text-rose-200"
+              )}
+            >
+              <div className="min-w-0 break-words">{driveNotice.text}</div>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                onClick={() => setDriveNotice(null)}
+                className="h-6 w-6 shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </Button>
+            </div>
+          )}
 
           {exportNotice && (
             <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-950/35 border border-emerald-500/30 text-[11.5px] text-emerald-100">
@@ -1315,6 +1393,19 @@ export const ImageStudio: React.FC<ImageStudioProps> = ({
                     <span>책으로 보내기</span>
                   </Button>
                 )}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={uploadingDrive}
+                  onClick={() => void handleUploadToDrive([preview.filePath])}
+                >
+                  {uploadingDrive ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-300" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5 text-sky-300" />
+                  )}
+                  <span>Drive 올리기</span>
+                </Button>
                 <Button
                   size="sm"
                   variant="secondary"

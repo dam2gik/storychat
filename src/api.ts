@@ -25,6 +25,7 @@ import type {
   GenerateStudioImageInput,
   GoogleDriveDetectedFolder,
   GoogleDriveOAuthResult,
+  GoogleDriveRemoteFolder,
   GoogleDriveSyncResult,
   HardwareProfile,
   ImageProgressPayload,
@@ -282,6 +283,19 @@ export const api = {
     }),
   disconnectGdriveOauth: () =>
     invoke<AppSettings>("disconnect_gdrive_oauth"),
+  listGdriveFolders: (parentId?: string | null) =>
+    invoke<GoogleDriveRemoteFolder[]>("list_gdrive_folders", {
+      parentId: parentId || null,
+    }),
+  createGdriveFolder: (name: string, parentId?: string | null) =>
+    invoke<GoogleDriveRemoteFolder>("create_gdrive_folder", {
+      name,
+      parentId: parentId || null,
+    }),
+  uploadImagesToGdrive: (filePaths?: string[] | null) =>
+    invoke<GoogleDriveSyncResult>("upload_images_to_gdrive", {
+      filePaths: filePaths && filePaths.length > 0 ? filePaths : null,
+    }),
   syncGdriveNow: (direction: "auto" | "push" | "pull" = "auto") =>
     invoke<GoogleDriveSyncResult>("sync_gdrive_now", { direction }),
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),

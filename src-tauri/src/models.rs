@@ -300,6 +300,10 @@ pub struct AppSettings {
     pub gdrive_account_email: String,
     #[serde(default)]
     pub gdrive_last_synced_at: String,
+    #[serde(default)]
+    pub gdrive_remote_folder_id: String,
+    #[serde(default)]
+    pub gdrive_remote_folder_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -351,6 +355,8 @@ pub struct SaveSettingsInput {
     pub gdrive_oauth_refresh_token: Option<String>,
     pub gdrive_account_email: Option<String>,
     pub gdrive_last_synced_at: Option<String>,
+    pub gdrive_remote_folder_id: Option<String>,
+    pub gdrive_remote_folder_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -799,4 +805,11 @@ pub struct GoogleDriveDetectedFolder {
 pub struct GoogleDriveOAuthResult {
     pub email: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleDriveRemoteFolder {
+    pub id: String,
+    pub name: String,
 }

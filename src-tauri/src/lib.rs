@@ -18,7 +18,8 @@ use models::{
     Book, CharacterProfile, ChatTurnResult, ComfyUiStatus, CreateBookInput, EditImageInput,
     EditImageResult, EmbeddedPromptEngineStatus, EngineDiagnostics, EnhancedStudioPrompt, ExportImagesResult,
     ExportResult, FaceLockStatus, GenerateStudioImageInput, GoogleDriveDetectedFolder,
-    GoogleDriveOAuthResult, GoogleDriveSyncResult, LibraryImage, LlmStatus, LocalArtEngineStatus,
+    GoogleDriveOAuthResult, GoogleDriveRemoteFolder, GoogleDriveSyncResult, LibraryImage,
+    LlmStatus, LocalArtEngineStatus,
     LorebookEntry, Message, RestoreResult, SaveSettingsInput, StoryIdea, StudioImage,
     ThemeSuggestion, UpdateBookInput, UpdateInfo, UpsertCharacterInput, UpsertLorebookEntryInput,
     Work,
@@ -2660,6 +2661,8 @@ fn disconnect_gdrive_oauth(state: State<'_, AppState>) -> Result<AppSettings, St
     let mut s = db.get_settings()?;
     s.gdrive_oauth_refresh_token.clear();
     s.gdrive_account_email.clear();
+    s.gdrive_remote_folder_id.clear();
+    s.gdrive_remote_folder_name.clear();
     if s.gdrive_sync_mode == "oauth" {
         s.gdrive_sync_enabled = false;
     }
@@ -2667,6 +2670,36 @@ fn disconnect_gdrive_oauth(state: State<'_, AppState>) -> Result<AppSettings, St
         let _ = std::fs::write(db.settings_json_path(), payload.as_bytes());
     }
     Ok(s)
+}
+
+#[tauri::command]
+async fn list_gdrive_folders(
+    state: State<'_, AppState>,
+    parent_id: Option<String>,
+) -> Result<Vec<GoogleDriveRemoteFolder>, String> {
+    gdrive_sync::list_remote_folders(&state.db, parent_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn create_gdrive_folder(
+    state: State<'_, AppState>,
+    name: String,
+    parent_id: Option<String>,
+) -> Result<GoogleDriveRemoteFolder, String> {
+    gdrive_sync::create_remote_folder(&state.db, &name, parent_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn upload_images_to_gdrive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_paths: Option<Vec<String>>,
+) -> Result<GoogleDriveSyncResult, String> {
+    let res = gdrive_sync::upload_images_to_gdrive(&state.db, file_paths).await;
+    if let Ok(ref ok) = res {
+        let _ = app.emit("gdrive-sync-status", ok);
+    }
+    res
 }
 
 #[tauri::command]
@@ -2962,6 +2995,9 @@ pub fn run() {
             pick_gdrive_sync_folder,
             start_gdrive_oauth_login,
             disconnect_gdrive_oauth,
+            list_gdrive_folders,
+            create_gdrive_folder,
+            upload_images_to_gdrive,
             sync_gdrive_now,
             open_in_explorer,
             quit_app,

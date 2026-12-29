@@ -258,6 +258,8 @@ export interface AppSettings {
   gdriveOauthRefreshToken?: string;
   gdriveAccountEmail?: string;
   gdriveLastSyncedAt?: string;
+  gdriveRemoteFolderId?: string;
+  gdriveRemoteFolderName?: string;
 }
 
 export interface SaveSettingsInput {
@@ -307,6 +309,8 @@ export interface SaveSettingsInput {
   gdriveOauthRefreshToken?: string;
   gdriveAccountEmail?: string;
   gdriveLastSyncedAt?: string;
+  gdriveRemoteFolderId?: string;
+  gdriveRemoteFolderName?: string;
 }
 
 export interface ComfyUiStatus {
@@ -1332,6 +1336,11 @@ export interface GoogleDriveDetectedFolder {
 export interface GoogleDriveOAuthResult {
   email: string;
   message: string;
+}
+
+export interface GoogleDriveRemoteFolder {
+  id: string;
+  name: string;
 }
 
 export interface GoogleDriveSyncResult {
