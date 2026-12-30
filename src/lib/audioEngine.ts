@@ -1,3 +1,4 @@
+import { api, toAssetUrl } from "@/api";
 import type { CharacterProfile } from "@/types";
 import { parseStorySegments } from "@/utils/storyParser";
 
@@ -446,16 +447,90 @@ function matchCharacterBySpeaker(
 
 class StoryTtsEngine {
   private activeToken = 0;
+  private activeAudio: HTMLAudioElement | null = null;
+  private aiClipCache = new Map<string, string>();
 
   public isSupported(): boolean {
-    return typeof window !== "undefined" && "speechSynthesis" in window;
+    return typeof window !== "undefined" && ("speechSynthesis" in window || typeof Audio !== "undefined");
   }
 
   public stop() {
     this.activeToken += 1;
-    if (this.isSupported()) {
+    if (this.activeAudio) {
+      try {
+        this.activeAudio.pause();
+        this.activeAudio.src = "";
+      } catch {}
+      this.activeAudio = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
+  }
+
+  private cacheClipUrl(key: string, url: string) {
+    if (this.aiClipCache.has(key)) this.aiClipCache.delete(key);
+    else if (this.aiClipCache.size >= 60) {
+      const oldest = this.aiClipCache.keys().next().value;
+      if (oldest !== undefined) this.aiClipCache.delete(oldest);
+    }
+    this.aiClipCache.set(key, url);
+  }
+
+  private async playAiVoiceSegment(
+    token: number,
+    sampleId: string,
+    text: string,
+    vol: number,
+    speed: number
+  ): Promise<boolean> {
+    const cacheKey = `${sampleId}|${text}`;
+    let url = this.aiClipCache.get(cacheKey) || null;
+    if (!url) {
+      try {
+        const clip = await api.generateVoice({
+          text,
+          mode: "clone",
+          sampleId,
+          language: "Korean",
+          saveToStudio: false,
+        });
+        if (this.activeToken !== token) return true;
+        url = toAssetUrl(clip.filePath);
+        if (url) this.cacheClipUrl(cacheKey, url);
+      } catch {
+        return false;
+      }
+    }
+    if (!url || this.activeToken !== token) return this.activeToken !== token;
+
+    return await new Promise<boolean>((resolve) => {
+      const audio = new Audio(url!);
+      audio.volume = vol;
+      audio.playbackRate = speed;
+      this.activeAudio = audio;
+      audio.onended = () => {
+        if (this.activeAudio === audio) this.activeAudio = null;
+        resolve(true);
+      };
+      audio.onerror = () => {
+        if (this.activeAudio === audio) this.activeAudio = null;
+        resolve(false);
+      };
+      void audio.play().catch(() => {
+        if (this.activeAudio === audio) this.activeAudio = null;
+        resolve(false);
+      });
+    });
+  }
+
+  public async previewAiVoice(
+    sampleId: string,
+    sampleText = "안녕하세요, 오늘 이야기도 함께 만들어 갈까요?"
+  ): Promise<boolean> {
+    this.stop();
+    const token = this.activeToken;
+    return this.playAiVoiceSegment(token, sampleId, sampleText, 0.95, 1.0);
   }
 
   public previewVoice(
@@ -464,7 +539,7 @@ class StoryTtsEngine {
     gender: string,
     sampleText = "안녕하세요, 오늘 이야기도 함께 만들어 갈까요?"
   ) {
-    if (!this.isSupported()) return;
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     this.stop();
     const { voice, pitch, rate } = pickVoiceForPreset(voiceId, gender);
     const u = new SpeechSynthesisUtterance(sampleText);
@@ -494,6 +569,7 @@ class StoryTtsEngine {
     const queue: Array<{
       text: string;
       voiceId?: string;
+      voiceSampleId?: string;
       pitchMul: number;
       gender?: string;
     }> = [];
@@ -509,6 +585,7 @@ class StoryTtsEngine {
         queue.push({
           text: cleaned,
           voiceId: ch?.voiceName || "auto",
+          voiceSampleId: ch?.voiceSampleId?.trim() || undefined,
           pitchMul: ch?.voicePitch || 1.0,
           gender: ch?.gender,
         });
@@ -531,13 +608,34 @@ class StoryTtsEngine {
     const speed = Math.max(0.7, Math.min(1.5, options.speed ?? 1.0));
 
     let idx = 0;
-    const speakNext = () => {
+    const speakNext = async () => {
       if (this.activeToken !== token) return;
       if (idx >= queue.length) {
         options.onEnd?.();
         return;
       }
       const item = queue[idx++];
+
+      // If this character has a cloned/designed local AI voice profile assigned, synthesize & play it!
+      if (item.voiceSampleId) {
+        const played = await this.playAiVoiceSegment(
+          token,
+          item.voiceSampleId,
+          item.text,
+          vol,
+          speed
+        );
+        if (this.activeToken !== token) return;
+        if (played) {
+          void speakNext();
+          return;
+        }
+      }
+
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        void speakNext();
+        return;
+      }
       const { voice, pitch, rate } = pickVoiceForPreset(item.voiceId, item.gender);
       const u = new SpeechSynthesisUtterance(item.text);
       u.lang = "ko-KR";
@@ -545,12 +643,12 @@ class StoryTtsEngine {
       u.volume = vol;
       u.pitch = Math.max(0.5, Math.min(2.0, pitch * item.pitchMul));
       u.rate = Math.max(0.6, Math.min(1.6, rate * speed));
-      u.onend = () => speakNext();
-      u.onerror = () => speakNext();
+      u.onend = () => void speakNext();
+      u.onerror = () => void speakNext();
       window.speechSynthesis.speak(u);
     };
 
-    speakNext();
+    void speakNext();
   }
 }
 

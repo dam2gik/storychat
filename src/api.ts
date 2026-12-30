@@ -13,6 +13,7 @@ import type {
   ChatTurnResult,
   ComfyUiStatus,
   CreateBookInput,
+  CreateVoiceSampleInput,
   EditImageInput,
   EditImageResult,
   EmbeddedPromptEngineStatus,
@@ -23,6 +24,7 @@ import type {
   ExportResult,
   FaceLockStatus,
   GenerateStudioImageInput,
+  GenerateVoiceInput,
   GoogleDriveDetectedFolder,
   GoogleDriveOAuthResult,
   GoogleDriveRemoteFolder,
@@ -40,12 +42,16 @@ import type {
   SaveSettingsInput,
   StoryIdea,
   StudioImage,
+  StudioVoice,
   ThemeSuggestion,
   UpdateBookInput,
   UpdateInfo,
   UpdateProgressPayload,
   UpsertCharacterInput,
   UpsertLorebookEntryInput,
+  VoiceEngineProgressPayload,
+  VoiceEngineStatus,
+  VoiceSample,
   Work,
   WorkStreamPayload,
 } from "./types";
@@ -305,6 +311,27 @@ export const api = {
   openInExplorer: (path: string) => invoke<void>("open_in_explorer", { path }),
   quitApp: () => invoke<void>("quit_app"),
 
+  // Local AI Voice Cloning & Studio (Qwen3-TTS)
+  getVoiceEngineStatus: () => invoke<VoiceEngineStatus>("get_voice_engine_status"),
+  installLocalVoiceEngine: () =>
+    invoke<VoiceEngineStatus>("install_local_voice_engine"),
+  startLocalVoiceEngine: () => invoke<VoiceEngineStatus>("start_local_voice_engine"),
+  freeVoiceEngineMemory: () => invoke<string>("free_voice_engine_memory"),
+  pickAudioFile: () => invoke<string | null>("pick_audio_file"),
+  listVoiceSamples: () => invoke<VoiceSample[]>("list_voice_samples"),
+  createVoiceSample: (input: CreateVoiceSampleInput) =>
+    invoke<VoiceSample>("create_voice_sample", { input }),
+  deleteVoiceSample: (sampleId: string) =>
+    invoke<void>("delete_voice_sample", { sampleId }),
+  listStudioVoices: () => invoke<StudioVoice[]>("list_studio_voices"),
+  generateVoice: (input: GenerateVoiceInput) =>
+    invoke<StudioVoice>("generate_voice", { input }),
+  toggleStudioVoiceFavorite: (voiceId: string) =>
+    invoke<boolean>("toggle_studio_voice_favorite", { voiceId }),
+  deleteStudioVoice: (voiceId: string) =>
+    invoke<void>("delete_studio_voice", { voiceId }),
+  deleteAllStudioVoices: () => invoke<number>("delete_all_studio_voices"),
+
   onChatStream: (cb: (payload: ChatStreamPayload) => void): Promise<UnlistenFn> =>
     listen<ChatStreamPayload>("chat-stream", (e) => cb(e.payload)),
   onWorkStream: (cb: (payload: WorkStreamPayload) => void): Promise<UnlistenFn> =>
@@ -343,4 +370,8 @@ export const api = {
     listen<GoogleDriveSyncResult>("gdrive-sync-status", (e) => cb(e.payload)),
   onGdriveSyncedFilesUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen<void>("gdrive-synced-files-updated", () => cb()),
+  onVoiceEngineProgress: (
+    cb: (payload: VoiceEngineProgressPayload) => void
+  ): Promise<UnlistenFn> =>
+    listen<VoiceEngineProgressPayload>("voice-engine-progress", (e) => cb(e.payload)),
 };

@@ -19,6 +19,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 interface TitleBarProps {
   selectedBook: Book | null;
   isImageStudioMode: boolean;
+  isVoiceStudioMode: boolean;
   activeTab: WorkspaceTab;
   imageCount: number;
   workCount: number;
@@ -31,6 +32,7 @@ interface TitleBarProps {
 export const TitleBar = React.memo<TitleBarProps>(({
   selectedBook,
   isImageStudioMode,
+  isVoiceStudioMode,
   activeTab,
   imageCount,
   workCount,
@@ -107,7 +109,7 @@ export const TitleBar = React.memo<TitleBarProps>(({
           </span>
         </button>
 
-        {isImageStudioMode ? (
+        {isImageStudioMode || isVoiceStudioMode ? (
           <>
             <span className="text-zinc-700 text-xs">/</span>
             <button
@@ -122,9 +124,13 @@ export const TitleBar = React.memo<TitleBarProps>(({
             <span className="text-zinc-700 text-xs">/</span>
             <span
               data-tauri-drag-region
-              className="text-[13px] font-medium text-amber-200 truncate"
+              className={
+                isVoiceStudioMode
+                  ? "text-[13px] font-medium text-emerald-200 truncate"
+                  : "text-[13px] font-medium text-amber-200 truncate"
+              }
             >
-              이미지 스튜디오
+              {isVoiceStudioMode ? "AI 음성 스튜디오" : "이미지 스튜디오"}
             </span>
           </>
         ) : selectedBook ? (
@@ -177,7 +183,7 @@ export const TitleBar = React.memo<TitleBarProps>(({
       </div>
 
       {/* Center: Compact Workspace Tabs */}
-      {!isImageStudioMode && selectedBook && (
+      {!isImageStudioMode && !isVoiceStudioMode && selectedBook && (
         <Tabs
           value={activeTab}
           onValueChange={(val) => onSelectTab(val as WorkspaceTab)}

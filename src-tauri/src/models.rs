@@ -188,6 +188,12 @@ fn default_sync_mode() -> String {
 fn default_sync_interval() -> i64 {
     5
 }
+fn default_voice_engine_url() -> String {
+    "http://127.0.0.1:8192".to_string()
+}
+fn default_voice_model_size() -> String {
+    "0.6b".to_string()
+}
 fn default_face_lock_strength() -> f64 {
     0.65
 }
@@ -304,6 +310,10 @@ pub struct AppSettings {
     pub gdrive_remote_folder_id: String,
     #[serde(default)]
     pub gdrive_remote_folder_name: String,
+    #[serde(default = "default_voice_engine_url")]
+    pub voice_engine_url: String,
+    #[serde(default = "default_voice_model_size")]
+    pub voice_model_size: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -357,6 +367,8 @@ pub struct SaveSettingsInput {
     pub gdrive_last_synced_at: Option<String>,
     pub gdrive_remote_folder_id: Option<String>,
     pub gdrive_remote_folder_name: Option<String>,
+    pub voice_engine_url: Option<String>,
+    pub voice_model_size: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -648,6 +660,8 @@ pub struct CharacterProfile {
     #[serde(default = "default_voice_pitch")]
     pub voice_pitch: f64,
     #[serde(default)]
+    pub voice_sample_id: String,
+    #[serde(default)]
     pub affinity: i64,
     #[serde(default)]
     pub relationship_note: String,
@@ -669,6 +683,7 @@ pub struct UpsertCharacterInput {
     pub is_protagonist: Option<bool>,
     pub voice_name: Option<String>,
     pub voice_pitch: Option<f64>,
+    pub voice_sample_id: Option<String>,
     pub affinity: Option<i64>,
     pub relationship_note: Option<String>,
 }
@@ -839,4 +854,90 @@ pub struct GoogleDriveOAuthResult {
 pub struct GoogleDriveRemoteFolder {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceEngineStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub url: String,
+    pub device: String,
+    pub cuda_available: bool,
+    pub loaded_model: String,
+    pub loaded_mode: String,
+    pub busy: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceEngineProgressPayload {
+    pub status: String,
+    pub step: String,
+    pub percent: u8,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceSample {
+    pub id: String,
+    pub name: String,
+    pub mode: String, // "clone" | "custom" | "design"
+    pub ref_audio_path: String,
+    pub ref_text: String,
+    pub speaker: String,
+    pub instruct: String,
+    pub language: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateVoiceSampleInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub mode: String,
+    pub source_audio_path: Option<String>,
+    pub audio_data_base64: Option<String>,
+    pub audio_ext: Option<String>,
+    pub ref_text: Option<String>,
+    pub speaker: Option<String>,
+    pub instruct: Option<String>,
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioVoice {
+    pub id: String,
+    pub file_path: String,
+    pub text: String,
+    pub mode: String,
+    pub model_variant: String,
+    pub sample_id: String,
+    pub sample_name: String,
+    pub speaker: String,
+    pub instruct: String,
+    pub language: String,
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub is_favorite: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateVoiceInput {
+    pub text: String,
+    pub mode: String, // "clone" | "custom" | "design"
+    pub model_size: Option<String>, // "0.6b" | "1.7b"
+    pub sample_id: Option<String>,
+    pub ref_audio_path: Option<String>,
+    pub ref_text: Option<String>,
+    pub speaker: Option<String>,
+    pub instruct: Option<String>,
+    pub language: Option<String>,
+    pub save_to_studio: Option<bool>,
 }

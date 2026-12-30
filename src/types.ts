@@ -260,6 +260,8 @@ export interface AppSettings {
   gdriveLastSyncedAt?: string;
   gdriveRemoteFolderId?: string;
   gdriveRemoteFolderName?: string;
+  voiceEngineUrl?: string;
+  voiceModelSize?: "0.6b" | "1.7b" | string;
 }
 
 export interface SaveSettingsInput {
@@ -311,6 +313,8 @@ export interface SaveSettingsInput {
   gdriveLastSyncedAt?: string;
   gdriveRemoteFolderId?: string;
   gdriveRemoteFolderName?: string;
+  voiceEngineUrl?: string;
+  voiceModelSize?: "0.6b" | "1.7b" | string;
 }
 
 export interface ComfyUiStatus {
@@ -702,6 +706,7 @@ export interface CharacterProfile {
   avatarImagePath: string | null;
   voiceName?: string;
   voicePitch?: number;
+  voiceSampleId?: string;
   affinity?: number;
   relationshipNote?: string;
   createdAt: string;
@@ -720,6 +725,7 @@ export interface UpsertCharacterInput {
   isProtagonist?: boolean;
   voiceName?: string;
   voicePitch?: number;
+  voiceSampleId?: string;
   affinity?: number;
   relationshipNote?: string;
 }
@@ -1356,6 +1362,98 @@ export interface GoogleDriveRemoteFolder {
   id: string;
   name: string;
 }
+
+export interface VoiceEngineStatus {
+  installed: boolean;
+  running: boolean;
+  url: string;
+  device: string;
+  cudaAvailable: boolean;
+  loadedModel: string;
+  loadedMode: string;
+  busy: boolean;
+  message: string;
+}
+
+export interface VoiceEngineProgressPayload {
+  status: string;
+  step: string;
+  percent: number;
+  detail: string;
+}
+
+export type VoiceMode = "clone" | "custom" | "design";
+
+export interface VoiceSample {
+  id: string;
+  name: string;
+  mode: VoiceMode | string;
+  refAudioPath: string;
+  refText: string;
+  speaker: string;
+  instruct: string;
+  language: string;
+  createdAt: string;
+}
+
+export interface CreateVoiceSampleInput {
+  id?: string | null;
+  name: string;
+  mode: VoiceMode;
+  sourceAudioPath?: string | null;
+  audioDataBase64?: string | null;
+  audioExt?: string | null;
+  refText?: string;
+  speaker?: string;
+  instruct?: string;
+  language?: string;
+}
+
+export interface StudioVoice {
+  id: string;
+  filePath: string;
+  text: string;
+  mode: VoiceMode | string;
+  modelVariant: string;
+  sampleId: string;
+  sampleName: string;
+  speaker: string;
+  instruct: string;
+  language: string;
+  durationSec: number;
+  isFavorite?: boolean;
+  createdAt: string;
+}
+
+export interface GenerateVoiceInput {
+  text: string;
+  mode: VoiceMode;
+  modelSize?: "0.6b" | "1.7b";
+  sampleId?: string | null;
+  refAudioPath?: string | null;
+  refText?: string;
+  speaker?: string;
+  instruct?: string;
+  language?: string;
+  saveToStudio?: boolean;
+}
+
+export const QWEN3_CUSTOM_SPEAKERS: Array<{
+  id: string;
+  label: string;
+  lang: string;
+  desc: string;
+}> = [
+  { id: "Sohee", label: "소희 (Sohee · 한국어 여성)", lang: "Korean", desc: "따뜻하고 감정이 풍부한 한국어 여성" },
+  { id: "Ono_Anna", label: "안나 (Ono_Anna · 경쾌한 여성)", lang: "Korean", desc: "발랄하고 맑은 젊은 여성 톤" },
+  { id: "Serena", label: "세레나 (Serena · 차분한 여성)", lang: "Korean", desc: "부드럽고 안정적인 여성 톤" },
+  { id: "Vivian", label: "비비안 (Vivian · 또렷한 여성)", lang: "Korean", desc: "명쾌하고 개성 있는 젊은 여성" },
+  { id: "Ryan", label: "라이언 (Ryan · 중저음 남성)", lang: "Korean", desc: "힘 있고 안정적인 남성 보이스" },
+  { id: "Aiden", label: "에이든 (Aiden · 부드러운 남성)", lang: "Korean", desc: "자연스럽고 친근한 청년 남성" },
+  { id: "Uncle_Fu", label: "푸 (Uncle_Fu · 묵직한 남성)", lang: "Korean", desc: "깊고 무게감 있는 성숙한 남성" },
+  { id: "Dylan", label: "딜런 (Dylan · 청년 남성)", lang: "Korean", desc: "자연스러운 젊은 남성 톤" },
+  { id: "Eric", label: "에릭 (Eric · 개성 남성)", lang: "Korean", desc: "리듬감 있는 중음 남성" },
+];
 
 export interface GoogleDriveSyncResult {
   status: "idle" | "syncing" | "ok" | "error" | string;

@@ -1,7 +1,7 @@
 use crate::models::{
     AppSettings, Book, CharacterProfile, CreateBookInput, LibraryImage, LorebookEntry, Message,
-    SaveSettingsInput, StudioGenerationParams, StudioImage, UpdateBookInput, UpsertCharacterInput,
-    UpsertLorebookEntryInput, Work,
+    SaveSettingsInput, StudioGenerationParams, StudioImage, StudioVoice, UpdateBookInput,
+    UpsertCharacterInput, UpsertLorebookEntryInput, VoiceSample, Work,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -154,6 +154,37 @@ impl Database {
                 uploaded_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS voice_samples (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'clone',
+                ref_audio_path TEXT NOT NULL DEFAULT '',
+                ref_text TEXT NOT NULL DEFAULT '',
+                speaker TEXT NOT NULL DEFAULT 'Sohee',
+                instruct TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT 'Korean',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS studio_voices (
+                id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                text TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'clone',
+                model_variant TEXT NOT NULL DEFAULT '',
+                sample_id TEXT NOT NULL DEFAULT '',
+                sample_name TEXT NOT NULL DEFAULT '',
+                speaker TEXT NOT NULL DEFAULT '',
+                instruct TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT 'Korean',
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_studio_voices_created
+                ON studio_voices(created_at DESC);
+
             CREATE INDEX IF NOT EXISTS idx_book_characters_book
                 ON book_characters(book_id, created_at);
 
@@ -213,6 +244,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE studio_images ADD COLUMN generation_params TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE book_characters ADD COLUMN voice_sample_id TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -402,6 +437,8 @@ impl Database {
             gdrive_last_synced_at: String::new(),
             gdrive_remote_folder_id: String::new(),
             gdrive_remote_folder_name: String::new(),
+            voice_engine_url: "http://127.0.0.1:8192".to_string(),
+            voice_model_size: "0.6b".to_string(),
         }
     }
 
@@ -650,6 +687,30 @@ impl Database {
                 .unwrap_or(current.gdrive_remote_folder_name)
                 .trim()
                 .to_string(),
+            voice_engine_url: {
+                let raw = input
+                    .voice_engine_url
+                    .unwrap_or(current.voice_engine_url)
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
+                if raw.is_empty() {
+                    "http://127.0.0.1:8192".to_string()
+                } else {
+                    raw
+                }
+            },
+            voice_model_size: match input
+                .voice_model_size
+                .as_deref()
+                .unwrap_or(&current.voice_model_size)
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
+                "1.7b" => "1.7b".to_string(),
+                _ => "0.6b".to_string(),
+            },
         };
 
         self.write_settings_json(&next)?;
@@ -1725,7 +1786,8 @@ impl Database {
                     || name.starts_with("storychat_restore_")
                     || name.starts_with("storychat_gdrive_pull_")
                     || name.starts_with("storychat_mask_")
-                    || name.starts_with("storychat_comfy_");
+                    || name.starts_with("storychat_comfy_")
+                    || name.starts_with("storychat_chat_tts_");
                 if !is_storychat_tmp {
                     continue;
                 }
@@ -2396,7 +2458,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, affinity, relationship_note, created_at, updated_at
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, COALESCE(voice_sample_id, ''), affinity, relationship_note, created_at, updated_at
                  FROM book_characters
                  WHERE book_id = ?1
                  ORDER BY is_protagonist DESC, created_at ASC",
@@ -2420,10 +2482,11 @@ impl Database {
                     avatar_image_path: row.get(9)?,
                     voice_name: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     voice_pitch: row.get::<_, Option<f64>>(11)?.unwrap_or(1.0),
-                    affinity: row.get::<_, Option<i64>>(12)?.unwrap_or(0),
-                    relationship_note: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
-                    created_at: row.get(14)?,
-                    updated_at: row.get(15)?,
+                    voice_sample_id: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    affinity: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
+                    relationship_note: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                    created_at: row.get(15)?,
+                    updated_at: row.get(16)?,
                 })
             })
             .map_err(|e| format!("Failed to query characters: {e}"))?;
@@ -2452,7 +2515,7 @@ impl Database {
     pub fn get_character(&self, character_id: &str) -> Result<CharacterProfile, String> {
         self.conn
             .query_row(
-                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, affinity, relationship_note, created_at, updated_at
+                "SELECT id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, COALESCE(voice_sample_id, ''), affinity, relationship_note, created_at, updated_at
                  FROM book_characters
                  WHERE id = ?1",
                 [character_id],
@@ -2472,10 +2535,11 @@ impl Database {
                         avatar_image_path: row.get(9)?,
                         voice_name: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
                         voice_pitch: row.get::<_, Option<f64>>(11)?.unwrap_or(1.0),
-                        affinity: row.get::<_, Option<i64>>(12)?.unwrap_or(0),
-                        relationship_note: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
-                        created_at: row.get(14)?,
-                        updated_at: row.get(15)?,
+                        voice_sample_id: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                        affinity: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
+                        relationship_note: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                        created_at: row.get(15)?,
+                        updated_at: row.get(16)?,
                     })
                 },
             )
@@ -2539,6 +2603,11 @@ impl Database {
                 .voice_pitch
                 .unwrap_or(current.voice_pitch)
                 .clamp(0.6, 1.5);
+            let voice_sample_id = input
+                .voice_sample_id
+                .unwrap_or(current.voice_sample_id)
+                .trim()
+                .to_string();
             let affinity = input.affinity.unwrap_or(current.affinity).clamp(-100, 100);
             let relationship_note = input
                 .relationship_note
@@ -2549,8 +2618,8 @@ impl Database {
             self.conn
                 .execute(
                     "UPDATE book_characters
-                     SET name = ?1, gender = ?2, role_summary = ?3, visual_design = ?4, seed = ?5, lock_design = ?6, is_protagonist = ?7, voice_name = ?8, voice_pitch = ?9, affinity = ?10, relationship_note = ?11, updated_at = ?12
-                     WHERE id = ?13",
+                     SET name = ?1, gender = ?2, role_summary = ?3, visual_design = ?4, seed = ?5, lock_design = ?6, is_protagonist = ?7, voice_name = ?8, voice_pitch = ?9, voice_sample_id = ?10, affinity = ?11, relationship_note = ?12, updated_at = ?13
+                     WHERE id = ?14",
                     params![
                         clean_name,
                         gender,
@@ -2561,6 +2630,7 @@ impl Database {
                         protag_int,
                         voice_name,
                         voice_pitch,
+                        voice_sample_id,
                         affinity,
                         relationship_note,
                         now,
@@ -2607,6 +2677,7 @@ impl Database {
         let protag_int = if is_protagonist { 1 } else { 0 };
         let voice_name = input.voice_name.unwrap_or_default().trim().to_string();
         let voice_pitch = input.voice_pitch.unwrap_or(1.0).clamp(0.6, 1.5);
+        let voice_sample_id = input.voice_sample_id.unwrap_or_default().trim().to_string();
         let affinity = input.affinity.unwrap_or(0).clamp(-100, 100);
         let relationship_note = input
             .relationship_note
@@ -2617,8 +2688,8 @@ impl Database {
         self.conn
             .execute(
                 "INSERT INTO book_characters (
-                    id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, affinity, relationship_note, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    id, book_id, name, gender, role_summary, visual_design, seed, lock_design, is_protagonist, avatar_image_path, voice_name, voice_pitch, voice_sample_id, affinity, relationship_note, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     id,
                     input.book_id,
@@ -2631,6 +2702,7 @@ impl Database {
                     protag_int,
                     voice_name,
                     voice_pitch,
+                    voice_sample_id,
                     affinity,
                     relationship_note,
                     now,
@@ -2932,6 +3004,283 @@ impl Database {
             .ok()
     }
 
+    // -----------------------------------------------------------------------
+    // Local AI Voice Samples & Voice Studio Clips
+    // -----------------------------------------------------------------------
+
+    pub fn voice_samples_dir(&self) -> Result<PathBuf, String> {
+        let dir = self.data_dir.join("voice_samples");
+        fs::create_dir_all(&dir).map_err(|e| format!("음성 샘플 폴더 생성 실패: {e}"))?;
+        Ok(dir)
+    }
+
+    pub fn studio_voices_dir(&self) -> Result<PathBuf, String> {
+        let dir = self.data_dir.join("studio_voices");
+        fs::create_dir_all(&dir).map_err(|e| format!("음성 스튜디오 폴더 생성 실패: {e}"))?;
+        Ok(dir)
+    }
+
+    pub fn list_voice_samples(&self) -> Result<Vec<VoiceSample>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, mode, ref_audio_path, ref_text, speaker, instruct, language, created_at
+                 FROM voice_samples
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(VoiceSample {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    mode: r.get(2)?,
+                    ref_audio_path: r.get(3)?,
+                    ref_text: r.get(4)?,
+                    speaker: r.get(5)?,
+                    instruct: r.get(6)?,
+                    language: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_voice_sample(&self, id: &str) -> Result<VoiceSample, String> {
+        self.conn
+            .query_row(
+                "SELECT id, name, mode, ref_audio_path, ref_text, speaker, instruct, language, created_at
+                 FROM voice_samples WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(VoiceSample {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        mode: r.get(2)?,
+                        ref_audio_path: r.get(3)?,
+                        ref_text: r.get(4)?,
+                        speaker: r.get(5)?,
+                        instruct: r.get(6)?,
+                        language: r.get(7)?,
+                        created_at: r.get(8)?,
+                    })
+                },
+            )
+            .map_err(|_| "저장된 목소리 프로필을 찾지 못했어요.".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_voice_sample(
+        &self,
+        id: &str,
+        name: &str,
+        mode: &str,
+        ref_audio_path: &str,
+        ref_text: &str,
+        speaker: &str,
+        instruct: &str,
+        language: &str,
+    ) -> Result<VoiceSample, String> {
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO voice_samples (
+                    id, name, mode, ref_audio_path, ref_text, speaker, instruct, language, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    mode = excluded.mode,
+                    ref_audio_path = excluded.ref_audio_path,
+                    ref_text = excluded.ref_text,
+                    speaker = excluded.speaker,
+                    instruct = excluded.instruct,
+                    language = excluded.language",
+                params![
+                    id,
+                    name,
+                    mode,
+                    ref_audio_path,
+                    ref_text,
+                    speaker,
+                    instruct,
+                    language,
+                    now
+                ],
+            )
+            .map_err(|e| format!("목소리 프로필 저장 실패: {e}"))?;
+        self.get_voice_sample(id)
+    }
+
+    pub fn delete_voice_sample(&self, id: &str) -> Result<(), String> {
+        if let Ok(sample) = self.get_voice_sample(id) {
+            if !sample.ref_audio_path.trim().is_empty() {
+                let p = Path::new(&sample.ref_audio_path);
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let _ = self.conn.execute(
+            "UPDATE book_characters SET voice_sample_id = '' WHERE voice_sample_id = ?1",
+            [id],
+        );
+        self.conn
+            .execute("DELETE FROM voice_samples WHERE id = ?1", [id])
+            .map_err(|e| format!("목소리 프로필 삭제 실패: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_studio_voices(&self) -> Result<Vec<StudioVoice>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, file_path, text, mode, model_variant, sample_id, sample_name, speaker, instruct, language, duration_sec, COALESCE(is_favorite, 0), created_at
+                 FROM studio_voices
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StudioVoice {
+                    id: r.get(0)?,
+                    file_path: r.get(1)?,
+                    text: r.get(2)?,
+                    mode: r.get(3)?,
+                    model_variant: r.get(4)?,
+                    sample_id: r.get(5)?,
+                    sample_name: r.get(6)?,
+                    speaker: r.get(7)?,
+                    instruct: r.get(8)?,
+                    language: r.get(9)?,
+                    duration_sec: r.get(10)?,
+                    is_favorite: r.get::<_, i64>(11)? != 0,
+                    created_at: r.get(12)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_studio_voice(
+        &self,
+        id: &str,
+        file_path: &str,
+        text: &str,
+        mode: &str,
+        model_variant: &str,
+        sample_id: &str,
+        sample_name: &str,
+        speaker: &str,
+        instruct: &str,
+        language: &str,
+        duration_sec: f64,
+    ) -> Result<StudioVoice, String> {
+        let now = Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO studio_voices (
+                    id, file_path, text, mode, model_variant, sample_id, sample_name, speaker, instruct, language, duration_sec, is_favorite, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)",
+                params![
+                    id,
+                    file_path,
+                    text,
+                    mode,
+                    model_variant,
+                    sample_id,
+                    sample_name,
+                    speaker,
+                    instruct,
+                    language,
+                    duration_sec,
+                    now
+                ],
+            )
+            .map_err(|e| format!("음성 클립 저장 실패: {e}"))?;
+        Ok(StudioVoice {
+            id: id.to_string(),
+            file_path: file_path.to_string(),
+            text: text.to_string(),
+            mode: mode.to_string(),
+            model_variant: model_variant.to_string(),
+            sample_id: sample_id.to_string(),
+            sample_name: sample_name.to_string(),
+            speaker: speaker.to_string(),
+            instruct: instruct.to_string(),
+            language: language.to_string(),
+            duration_sec,
+            is_favorite: false,
+            created_at: now,
+        })
+    }
+
+    pub fn toggle_studio_voice_favorite(&self, id: &str) -> Result<bool, String> {
+        let cur: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(is_favorite, 0) FROM studio_voices WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "음성 파일을 찾지 못했어요.".to_string())?;
+        let next = if cur == 0 { 1 } else { 0 };
+        self.conn
+            .execute(
+                "UPDATE studio_voices SET is_favorite = ?1 WHERE id = ?2",
+                params![next, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(next != 0)
+    }
+
+    pub fn delete_studio_voice(&self, id: &str) -> Result<(), String> {
+        let fp: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT file_path FROM studio_voices WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute("DELETE FROM studio_voices WHERE id = ?1", [id])
+            .map_err(|e| e.to_string())?;
+        if let Some(path) = fp {
+            let p = Path::new(&path);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_all_studio_voices(&self) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path FROM studio_voices")
+            .map_err(|e| e.to_string())?;
+        let paths: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        drop(stmt);
+        let count = self
+            .conn
+            .execute("DELETE FROM studio_voices", [])
+            .map_err(|e| e.to_string())?;
+        for fp in paths {
+            let p = Path::new(&fp);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        Ok(count)
+    }
+
     fn delete_character_internal(
         &self,
         character_id: &str,
@@ -3034,6 +3383,8 @@ mod tests {
                 gdrive_last_synced_at: None,
                 gdrive_remote_folder_id: None,
                 gdrive_remote_folder_name: None,
+                voice_engine_url: None,
+                voice_model_size: None,
             })
             .expect("save settings");
 

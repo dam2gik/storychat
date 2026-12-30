@@ -11,9 +11,14 @@ import {
   Volume2,
   Wand2,
 } from "lucide-react";
-import { toAssetUrl } from "@/api";
+import { api, toAssetUrl } from "@/api";
 import { getKoreanVoices, ttsEngine, VOICE_PRESETS } from "@/lib/audioEngine";
-import type { CharacterGender, CharacterProfile, UpsertCharacterInput } from "@/types";
+import type {
+  CharacterGender,
+  CharacterProfile,
+  UpsertCharacterInput,
+  VoiceSample,
+} from "@/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -65,6 +70,9 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
   const [lockDesign, setLockDesign] = useState(true);
   const [voiceName, setVoiceName] = useState("auto");
   const [voicePitch, setVoicePitch] = useState(1.0);
+  const [voiceSampleId, setVoiceSampleId] = useState("");
+  const [aiVoiceSamples, setAiVoiceSamples] = useState<VoiceSample[]>([]);
+  const [previewingAi, setPreviewingAi] = useState(false);
   const [affinity, setAffinity] = useState(0);
   const [relationshipNote, setRelationshipNote] = useState("");
   const [systemVoices, setSystemVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -85,6 +93,10 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    void api
+      .listVoiceSamples()
+      .then(setAiVoiceSamples)
+      .catch(() => {});
     if (character) {
       setName(character.name);
       setGender(character.gender || "");
@@ -94,6 +106,7 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
       setLockDesign(character.lockDesign);
       setVoiceName(character.voiceName || "auto");
       setVoicePitch(character.voicePitch ?? 1.0);
+      setVoiceSampleId(character.voiceSampleId || "");
       setAffinity(character.affinity ?? 0);
       setRelationshipNote(character.relationshipNote || "");
     } else {
@@ -105,6 +118,7 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
       setLockDesign(true);
       setVoiceName("auto");
       setVoicePitch(1.0);
+      setVoiceSampleId("");
       setAffinity(0);
       setRelationshipNote("");
     }
@@ -127,6 +141,7 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
         lockDesign,
         voiceName: voiceName === "auto" ? "" : voiceName,
         voicePitch,
+        voiceSampleId,
         affinity,
         relationshipNote: relationshipNote.trim(),
       });
@@ -467,19 +482,53 @@ export const CharacterSheetDialog: React.FC<CharacterSheetDialogProps> = ({
                   type="button"
                   size="xs"
                   variant="secondary"
-                  onClick={() =>
-                    ttsEngine.previewVoice(
-                      voiceName,
-                      voicePitch,
-                      gender,
-                      `${name.trim() || "나"}의 목소리예요. 오늘 이야기도 함께 만들어 갈까요?`
-                    )
-                  }
+                  disabled={previewingAi}
+                  onClick={async () => {
+                    const line = `${name.trim() || "나"}의 목소리예요. 오늘 이야기도 함께 만들어 갈까요?`;
+                    if (voiceSampleId) {
+                      setPreviewingAi(true);
+                      try {
+                        const ok = await ttsEngine.previewAiVoice(voiceSampleId, line);
+                        if (!ok) ttsEngine.previewVoice(voiceName, voicePitch, gender, line);
+                      } finally {
+                        setPreviewingAi(false);
+                      }
+                    } else {
+                      ttsEngine.previewVoice(voiceName, voicePitch, gender, line);
+                    }
+                  }}
                   className="h-7 px-2.5 shrink-0"
                 >
-                  <Volume2 className="w-3 h-3 text-sky-300" />
-                  <span>미리 듣기</span>
+                  {previewingAi ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-emerald-300" />
+                  ) : (
+                    <Volume2 className="w-3 h-3 text-sky-300" />
+                  )}
+                  <span>{previewingAi ? "생성 중..." : "미리 듣기"}</span>
                 </Button>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px] text-emerald-300 font-medium">
+                  로컬 AI 복제·커스텀 목소리 프로필 (Qwen3-TTS 우선 적용)
+                </label>
+                <select
+                  value={voiceSampleId}
+                  onChange={(e) => setVoiceSampleId(e.target.value)}
+                  className="w-full rounded-lg border border-emerald-500/25 bg-[#18181D] px-2.5 py-1.5 text-[12px] text-zinc-100 focus-visible:outline-emerald-300"
+                >
+                  <option value="">사용 안 함 (아래 기본 시스템 음성 사용)</option>
+                  {aiVoiceSamples.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.mode === "clone" ? "복제" : s.mode === "design" ? "디자인" : s.speaker})
+                    </option>
+                  ))}
+                </select>
+                {aiVoiceSamples.length === 0 && (
+                  <p className="text-[10px] text-zinc-500">
+                    사이드바 상단 전환 메뉴 → <b>Voice Studio</b>에서 목소리 프로필을 저장하면 여기서 바로 선택할 수 있어요.
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AudioLines,
   BookOpen,
   Check,
   ChevronsUpDown,
@@ -24,6 +25,7 @@ interface SidebarProps {
   books: Book[];
   selectedBookId: string | null;
   isImageStudioMode: boolean;
+  isVoiceStudioMode: boolean;
   studioImageCount: number;
   agyStatus: AgyStatus | null;
   blurMedia: boolean;
@@ -31,6 +33,7 @@ interface SidebarProps {
   onSelectBook: (bookId: string) => void;
   onOpenStoryChat: () => void;
   onOpenImageStudio: () => void;
+  onOpenVoiceStudio: () => void;
   onNewBook: () => void;
   onDeleteBook: (book: Book) => void;
   onOpenSettings: () => void;
@@ -56,6 +59,7 @@ export const Sidebar = React.memo<SidebarProps>(({
   books,
   selectedBookId,
   isImageStudioMode,
+  isVoiceStudioMode,
   studioImageCount,
   agyStatus,
   blurMedia,
@@ -63,6 +67,7 @@ export const Sidebar = React.memo<SidebarProps>(({
   onSelectBook,
   onOpenStoryChat,
   onOpenImageStudio,
+  onOpenVoiceStudio,
   onNewBook,
   onDeleteBook,
   onOpenSettings,
@@ -103,6 +108,8 @@ export const Sidebar = React.memo<SidebarProps>(({
                 ? "bg-white/[0.08] border-amber-300/40 shadow-lg"
                 : isImageStudioMode
                 ? "bg-gradient-to-r from-amber-500/[0.14] via-amber-400/[0.05] to-transparent border-amber-400/30 hover:border-amber-300/55"
+                : isVoiceStudioMode
+                ? "bg-gradient-to-r from-emerald-500/[0.14] via-emerald-400/[0.05] to-transparent border-emerald-400/30 hover:border-emerald-300/55"
                 : "bg-gradient-to-r from-white/[0.05] via-amber-400/[0.03] to-transparent border-white/[0.08] hover:border-amber-300/35 hover:bg-white/[0.06]"
             )}
           >
@@ -113,12 +120,18 @@ export const Sidebar = React.memo<SidebarProps>(({
                   "absolute -inset-1 rounded-xl blur-md transition duration-300",
                   isImageStudioMode
                     ? "bg-amber-400/30 opacity-85"
+                    : isVoiceStudioMode
+                    ? "bg-emerald-400/30 opacity-85"
                     : "bg-amber-400/20 opacity-55 group-hover:opacity-90"
                 )}
               />
               {isImageStudioMode ? (
                 <div className="relative w-9 h-9 rounded-lg bg-gradient-to-br from-amber-300/25 to-amber-600/25 border border-amber-300/40 flex items-center justify-center shadow-md">
                   <Palette className="w-4 h-4 text-amber-200" />
+                </div>
+              ) : isVoiceStudioMode ? (
+                <div className="relative w-9 h-9 rounded-lg bg-gradient-to-br from-emerald-300/25 to-emerald-600/25 border border-emerald-300/40 flex items-center justify-center shadow-md">
+                  <AudioLines className="w-4 h-4 text-emerald-200" />
                 </div>
               ) : (
                 <img
@@ -137,13 +150,23 @@ export const Sidebar = React.memo<SidebarProps>(({
                   "font-serif text-[15px] font-semibold tracking-tight leading-tight bg-clip-text text-transparent truncate",
                   isImageStudioMode
                     ? "bg-gradient-to-r from-amber-100 via-amber-200 to-amber-400"
+                    : isVoiceStudioMode
+                    ? "bg-gradient-to-r from-emerald-100 via-emerald-200 to-emerald-400"
                     : "bg-gradient-to-r from-[#FFFDF7] via-[#F4E6C8] to-[#D4B883]"
                 )}
               >
-                {isImageStudioMode ? "Image Studio" : "StoryChat"}
+                {isImageStudioMode
+                  ? "Image Studio"
+                  : isVoiceStudioMode
+                  ? "Voice Studio"
+                  : "StoryChat"}
               </div>
               <div className="text-[10px] text-zinc-400 mt-0.5 truncate">
-                {isImageStudioMode ? "이미지 · 모션 스튜디오" : "인터랙티브 스토리"}
+                {isImageStudioMode
+                  ? "이미지 · 모션 스튜디오"
+                  : isVoiceStudioMode
+                  ? "AI 음성 · 목소리 복제"
+                  : "인터랙티브 스토리"}
               </div>
             </div>
 
@@ -165,7 +188,7 @@ export const Sidebar = React.memo<SidebarProps>(({
                 }}
                 className={cn(
                   "w-full flex items-center gap-2.5 px-2 py-2 rounded-lg text-left transition cursor-pointer",
-                  !isImageStudioMode
+                  !isImageStudioMode && !isVoiceStudioMode
                     ? "bg-white/[0.09] text-white"
                     : "text-zinc-300 hover:bg-white/[0.05] hover:text-white"
                 )}
@@ -187,7 +210,7 @@ export const Sidebar = React.memo<SidebarProps>(({
                     AI 스토리 대화 · 서재 · 작품 엮기
                   </div>
                 </div>
-                {!isImageStudioMode && (
+                {!isImageStudioMode && !isVoiceStudioMode && (
                   <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                 )}
               </button>
@@ -225,6 +248,35 @@ export const Sidebar = React.memo<SidebarProps>(({
                   <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                 )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenVoiceStudio();
+                  setSwitcherOpen(false);
+                }}
+                className={cn(
+                  "w-full flex items-center gap-2.5 px-2 py-2 rounded-lg text-left transition cursor-pointer",
+                  isVoiceStudioMode
+                    ? "bg-emerald-400/12 text-emerald-100"
+                    : "text-zinc-300 hover:bg-white/[0.05] hover:text-white"
+                )}
+              >
+                <div className="w-7 h-7 rounded-md bg-emerald-400/15 border border-emerald-300/30 flex items-center justify-center shrink-0">
+                  <AudioLines className="w-3.5 h-3.5 text-emerald-300" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-semibold leading-tight flex items-center gap-1.5">
+                    <span>Voice Studio</span>
+                  </div>
+                  <div className="text-[10px] text-zinc-400 truncate mt-0.5">
+                    로컬 AI 목소리 복제 · 감정 연기
+                  </div>
+                </div>
+                {isVoiceStudioMode && (
+                  <Check className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                )}
+              </button>
             </div>
           )}
         </div>
@@ -240,7 +292,7 @@ export const Sidebar = React.memo<SidebarProps>(({
           onClick={onOpenStoryChat}
           className={cn(
             "w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition cursor-pointer",
-            !isImageStudioMode && selectedBookId === null
+            !isImageStudioMode && !isVoiceStudioMode && selectedBookId === null
               ? "bg-amber-400/14 text-amber-100 border border-amber-300/30"
               : "text-zinc-300 hover:bg-white/[0.06] hover:text-white border border-transparent"
           )}
@@ -285,7 +337,8 @@ export const Sidebar = React.memo<SidebarProps>(({
           </div>
         ) : (
           books.map((book) => {
-            const active = !isImageStudioMode && book.id === selectedBookId;
+            const active =
+              !isImageStudioMode && !isVoiceStudioMode && book.id === selectedBookId;
             const coverUrl = toAssetUrl(book.coverImagePath);
             return (
               <div

@@ -201,6 +201,7 @@ mod lorebook_tests {
             avatar_image_path: None,
             voice_name: String::new(),
             voice_pitch: 1.0,
+            voice_sample_id: String::new(),
             affinity: 55,
             relationship_note: "마음을 열기 시작한 사이".to_string(),
             created_at: String::new(),

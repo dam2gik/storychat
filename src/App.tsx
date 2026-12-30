@@ -30,6 +30,9 @@ const ImageLibrary = lazy(() =>
 const ImageStudio = lazy(() =>
   import("./components/ImageStudio").then((m) => ({ default: m.ImageStudio }))
 );
+const VoiceStudio = lazy(() =>
+  import("./components/VoiceStudio").then((m) => ({ default: m.VoiceStudio }))
+);
 const LibraryHome = lazy(() =>
   import("./components/LibraryHome").then((m) => ({ default: m.LibraryHome }))
 );
@@ -75,6 +78,7 @@ export const App: React.FC = () => {
   const selectedBookIdRef = useRef<string | null>(null);
   selectedBookIdRef.current = selectedBookId;
   const [isImageStudioMode, setIsImageStudioMode] = useState(false);
+  const [isVoiceStudioMode, setIsVoiceStudioMode] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
 
   const [messages, setMessages] = useState<Message[]>([]);
@@ -209,6 +213,7 @@ export const App: React.FC = () => {
 
   const handleGoHome = useCallback(() => {
     setIsImageStudioMode(false);
+    setIsVoiceStudioMode(false);
     setSelectedBookId(null);
     setErrorBanner(null);
   }, []);
@@ -715,6 +720,7 @@ export const App: React.FC = () => {
       const created = await api.createBook(input);
       await refreshBooks();
       setIsImageStudioMode(false);
+      setIsVoiceStudioMode(false);
       setSelectedBookId(created.id);
       setActiveTab("chat");
     } catch (e) {
@@ -1021,11 +1027,11 @@ export const App: React.FC = () => {
   }, [selectedBookId]);
 
   useEffect(() => {
-    if (activeTab !== "chat" || isImageStudioMode) {
+    if (activeTab !== "chat" || isImageStudioMode || isVoiceStudioMode) {
       setAutoPlayActive(false);
       setAutoPlayStatus("");
     }
-  }, [activeTab, isImageStudioMode]);
+  }, [activeTab, isImageStudioMode, isVoiceStudioMode]);
 
   const handleStartOpening = useCallback(
     async (fromAutoPlay = false) => {
@@ -1128,7 +1134,7 @@ export const App: React.FC = () => {
   // Auto-Chat Loop: smoothly waits for streaming & scene image, then advances to the next beat
   const pendingImgCount = Object.keys(generatingImageMsgIds).length;
   useEffect(() => {
-    if (!autoPlayActive || !selectedBook || activeTab !== "chat" || isImageStudioMode) {
+    if (!autoPlayActive || !selectedBook || activeTab !== "chat" || isImageStudioMode || isVoiceStudioMode) {
       return;
     }
     if (errorBanner) {
@@ -1772,6 +1778,7 @@ export const App: React.FC = () => {
       <TitleBar
         selectedBook={selectedBook}
         isImageStudioMode={isImageStudioMode}
+        isVoiceStudioMode={isVoiceStudioMode}
         activeTab={activeTab}
         imageCount={images.length}
         workCount={works.length}
@@ -1798,18 +1805,26 @@ export const App: React.FC = () => {
           books={books}
           selectedBookId={selectedBookId}
           isImageStudioMode={isImageStudioMode}
+          isVoiceStudioMode={isVoiceStudioMode}
           studioImageCount={studioImages.length}
           agyStatus={agyStatus}
           blurMedia={blurMedia}
           onToggleBlurMedia={() => handleToggleBlurMedia(!blurMedia)}
           onSelectBook={(id) => {
             setIsImageStudioMode(false);
+            setIsVoiceStudioMode(false);
             setSelectedBookId(id);
             setErrorBanner(null);
           }}
           onOpenStoryChat={handleGoHome}
           onOpenImageStudio={() => {
+            setIsVoiceStudioMode(false);
             setIsImageStudioMode(true);
+            setErrorBanner(null);
+          }}
+          onOpenVoiceStudio={() => {
+            setIsImageStudioMode(false);
+            setIsVoiceStudioMode(true);
             setErrorBanner(null);
           }}
           onNewBook={() => {
@@ -1836,7 +1851,11 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {isImageStudioMode ? (
+          {isVoiceStudioMode ? (
+            <Suspense fallback={<div className="flex-1 bg-[#0F0F11]" />}>
+              <VoiceStudio onOpenInExplorer={handleOpenInExplorer} />
+            </Suspense>
+          ) : isImageStudioMode ? (
             <Suspense fallback={<div className="flex-1 bg-[#0F0F11]" />}>
               <ImageStudio
                 settings={settings}
@@ -2009,6 +2028,7 @@ export const App: React.FC = () => {
                 blurMedia={blurMedia}
                 onSelectBook={(id) => {
                   setIsImageStudioMode(false);
+                  setIsVoiceStudioMode(false);
                   setSelectedBookId(id);
                   setActiveTab("chat");
                   setErrorBanner(null);
@@ -2023,6 +2043,7 @@ export const App: React.FC = () => {
                 }}
                 onDeleteBook={(b) => void handleDeleteBook(b)}
                 onOpenImageStudio={() => {
+                  setIsVoiceStudioMode(false);
                   setIsImageStudioMode(true);
                   setErrorBanner(null);
                 }}

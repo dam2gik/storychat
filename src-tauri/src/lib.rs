@@ -11,18 +11,20 @@ mod lorebook;
 mod models;
 mod story_helpers;
 mod updater;
+mod voice_tts;
 
 use db::Database;
 use models::{
     AgyStatus, AnimateImageInput, AnimateImageResult, AppSettings, BackupEntry, BackupResult,
-    Book, CharacterProfile, ChatTurnResult, ComfyUiStatus, CreateBookInput, EditImageInput,
-    EditImageResult, EmbeddedPromptEngineStatus, EngineDiagnostics, EnhancedStudioPrompt, ExportImagesResult,
-    ExportResult, FaceLockStatus, GenerateStudioImageInput, GoogleDriveDetectedFolder,
+    Book, CharacterProfile, ChatTurnResult, ComfyUiStatus, CreateBookInput, CreateVoiceSampleInput,
+    EditImageInput, EditImageResult, EmbeddedPromptEngineStatus, EngineDiagnostics,
+    EnhancedStudioPrompt, ExportImagesResult, ExportResult, FaceLockStatus,
+    GenerateStudioImageInput, GenerateVoiceInput, GoogleDriveDetectedFolder,
     GoogleDriveOAuthResult, GoogleDriveRemoteFolder, GoogleDriveSyncResult, LibraryImage,
-    LlmStatus, LocalArtEngineStatus,
-    LorebookEntry, Message, RestoreResult, SaveSettingsInput, StoryIdea, StudioGenerationParams,
-    StudioImage, ThemeSuggestion, UpdateBookInput, UpdateInfo, UpsertCharacterInput,
-    UpsertLorebookEntryInput, Work,
+    LlmStatus, LocalArtEngineStatus, LorebookEntry, Message, RestoreResult, SaveSettingsInput,
+    StoryIdea, StudioGenerationParams, StudioImage, StudioVoice, ThemeSuggestion, UpdateBookInput,
+    UpdateInfo, UpsertCharacterInput, UpsertLorebookEntryInput, VoiceEngineStatus, VoiceSample,
+    Work,
 };
 use story_helpers::{
     build_scene_character_consistency, character_matches_text, enrich_book_with_character_sheets,
@@ -2812,6 +2814,113 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+#[tauri::command]
+async fn get_voice_engine_status(state: State<'_, AppState>) -> Result<VoiceEngineStatus, String> {
+    let (data_dir, url) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let s = db.get_settings()?;
+        (db.data_dir.clone(), s.voice_engine_url)
+    };
+    Ok(voice_tts::get_voice_engine_status(&data_dir, &url).await)
+}
+
+#[tauri::command]
+async fn install_local_voice_engine(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<VoiceEngineStatus, String> {
+    let (data_dir, url) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let s = db.get_settings()?;
+        (db.data_dir.clone(), s.voice_engine_url)
+    };
+    voice_tts::install_local_voice_engine(&app, &data_dir, &url).await
+}
+
+#[tauri::command]
+async fn start_local_voice_engine(
+    state: State<'_, AppState>,
+) -> Result<VoiceEngineStatus, String> {
+    let (data_dir, url) = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let s = db.get_settings()?;
+        (db.data_dir.clone(), s.voice_engine_url)
+    };
+    voice_tts::start_local_voice_engine(&data_dir, &url).await
+}
+
+#[tauri::command]
+async fn free_voice_engine_memory(state: State<'_, AppState>) -> Result<String, String> {
+    let url = {
+        let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        db.get_settings()?.voice_engine_url
+    };
+    voice_tts::free_voice_engine_memory(&url).await
+}
+
+#[tauri::command]
+async fn pick_audio_file() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(voice_tts::pick_audio_file_dialog)
+        .await
+        .map_err(|_| "파일 선택 작업이 중단되었어요.".to_string())?
+}
+
+#[tauri::command]
+fn list_voice_samples(state: State<'_, AppState>) -> Result<Vec<VoiceSample>, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.list_voice_samples()
+}
+
+#[tauri::command]
+fn create_voice_sample(
+    state: State<'_, AppState>,
+    input: CreateVoiceSampleInput,
+) -> Result<VoiceSample, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    voice_tts::create_voice_sample(&db, input)
+}
+
+#[tauri::command]
+fn delete_voice_sample(state: State<'_, AppState>, sample_id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_voice_sample(&sample_id)
+}
+
+#[tauri::command]
+fn list_studio_voices(state: State<'_, AppState>) -> Result<Vec<StudioVoice>, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.list_studio_voices()
+}
+
+#[tauri::command]
+async fn generate_voice(
+    state: State<'_, AppState>,
+    input: GenerateVoiceInput,
+) -> Result<StudioVoice, String> {
+    voice_tts::synthesize_voice(&state.db, input).await
+}
+
+#[tauri::command]
+fn toggle_studio_voice_favorite(
+    state: State<'_, AppState>,
+    voice_id: String,
+) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.toggle_studio_voice_favorite(&voice_id)
+}
+
+#[tauri::command]
+fn delete_studio_voice(state: State<'_, AppState>, voice_id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_studio_voice(&voice_id)
+}
+
+#[tauri::command]
+fn delete_all_studio_voices(state: State<'_, AppState>) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    db.delete_all_studio_voices()
+}
+
 fn show_and_focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -3080,6 +3189,19 @@ pub fn run() {
             sync_gdrive_now,
             open_in_explorer,
             quit_app,
+            get_voice_engine_status,
+            install_local_voice_engine,
+            start_local_voice_engine,
+            free_voice_engine_memory,
+            pick_audio_file,
+            list_voice_samples,
+            create_voice_sample,
+            delete_voice_sample,
+            list_studio_voices,
+            generate_voice,
+            toggle_studio_voice_favorite,
+            delete_studio_voice,
+            delete_all_studio_voices,
         ])
         .build(tauri::generate_context!())
         .expect("error while building StoryChat")
@@ -3092,6 +3214,7 @@ pub fn run() {
                 }
                 comfyui::shutdown_cleanup_comfyui_on_exit();
                 local_llm::shutdown_embedded_llm();
+                voice_tts::shutdown_local_voice_engine();
             }
         });
 }
